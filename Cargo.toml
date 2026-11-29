@@ -279,7 +279,7 @@ markup5ever_rcdom = "0.38.0"
 nucleo-matcher = "0.3.1"
 # Filesystem events behind the stale-read watcher: a file read this session
 # and then changed outside it is flagged before the next turn trusts it.
-notify = "8.2.2"
+notify = "9.0.0"
 # RFC 3986 percent-coding, already in the tree under `url`: the hand decoder
 # it replaces read high bytes as Latin-1 (`%E2%9C%93` decoded to mojibake),
 # and the hand encoder was one drift away from the same class. The one
