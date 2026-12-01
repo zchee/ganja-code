@@ -33,7 +33,7 @@ TCP (`tcp_routes`), behind the credential when one is configured, except exactly
 | GET | `/readyz`, `/global/health`, `/config`, `/path`, `/agent`, `/command`, `/event`, `/session`, `/session/{id}`, `/session/{id}/message`, `/permission`, `/team` |
 | POST | `/session`, `/session/{id}/message`, `/session/{id}/prompt_async`, `/session/{id}/abort`, `/session/{id}/summarize`, `/session/{id}/command`, `/session/{id}/shell`, `/session/{id}/revert`, `/session/{id}/unrevert`, `/session/{id}/agent`, `/session/{id}/model`, `/permission/{id}/reply` |
 
-`GET /session/{id}/message` reads the stored transcript in id order. Optional `?after=<message id>` returns only ids that sort strictly after the bound, even if the bound names no stored message. `after=` uses the empty string as the bound; an undecodable value is ignored. The server still reads the full transcript from storage.
+`GET /session/{id}/message` reads the stored transcript in id order. Optional `?after=<message id>` returns only ids that sort strictly after the bound, even if the bound names no stored message. `after=` uses the empty string as the bound. The first `after` wins; an undecodable first value or an undecodable query key before it ends the lookup without applying a bound. The server still reads the full transcript from storage.
 
 Every TCP response, including refusals and SSE headers, carries `ganja-serve-epoch: <UUIDv7>`. It is the journal epoch, identical to the epoch in `connected.head`; the pre-engine init listener has its own epoch. A proxy-generated response has no such provenance header.
 

@@ -473,6 +473,8 @@ fn unstored(id: &str) -> ApiError {
 /// transcript, oldest first, read-only. `after` is an exclusive lexical
 /// bound, not a lookup. `after=` uses the empty string as the bound; an
 /// undecodable query value is treated as absent, just like `directory`.
+/// The first `after` wins; an undecodable first value or an undecodable query
+/// key before it ends the lookup without applying a bound.
 async fn messages(
     State(state): State<AppState>,
     Path(id): Path<String>,

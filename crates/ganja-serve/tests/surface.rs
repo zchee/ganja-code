@@ -271,6 +271,46 @@ async fn empty_and_invalid_bounds_are_distinct_from_absent_and_literal_bounds() 
 }
 
 #[tokio::test]
+async fn the_first_message_bound_wins_when_the_query_repeats_it() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message?after=msg-c&after=msg-e", fixture.seeded.as_str());
+    let (status, body) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let ids: Vec<_> = body
+        .as_array()
+        .expect("transcript")
+        .iter()
+        .map(|m| m["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["msg-e"]);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn an_invalid_first_message_bound_prevents_a_second_bound() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let (status, body) = get_json(&fixture, &format!("{path}?after=msg-z%ZZ&after=msg-c")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, full);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn an_invalid_query_key_before_the_message_bound_prevents_filtering() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let (status, body) = get_json(&fixture, &format!("{path}?bad%ZZ=value&after=msg-c")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, full);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
 async fn a_message_bound_does_not_change_the_missing_session_refusal() {
     let fixture = history_fixture().await;
     let path = "/session/not-a-stored-session/message";
