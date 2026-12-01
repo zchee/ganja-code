@@ -22,8 +22,9 @@ use rcgen::{CertificateParams, CertificateSigningRequestParams, IsCa, Issuer, Ke
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 // The lifecycle fixture shares this binary's fake Kubernetes control plane.
 #[path = "ateapi_stub/lifecycle.rs"]
@@ -53,8 +54,11 @@ impl Pause {
         (Self { entered: Arc::new(Semaphore::new(0)), release: wait }, release)
     }
 
-    async fn entered(&self) {
-        self.entered.acquire().await.expect("fixture pause remains open").forget();
+    async fn entered(&self, barrier: &str) {
+        watchdog(barrier, self.entered.acquire())
+            .await
+            .expect("fixture pause remains open")
+            .forget();
     }
 
     async fn wait(mut self) {
@@ -70,6 +74,8 @@ struct RouterBehavior {
     fail_tls: bool,
     connect_pause: Option<Pause>,
     connect_reply: Option<&'static [u8]>,
+    ingress_exchange: bool,
+    captured: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 struct KubeState {
@@ -82,7 +88,7 @@ struct KubeState {
     objects: Mutex<BTreeMap<String, Value>>,
     certificate_events: watch::Sender<Vec<CertificateEvent>>,
     router_enabled: AtomicBool,
-    control_target: Mutex<Option<SocketAddr>>,
+    control_target: Mutex<Option<(SocketAddr, CancellationToken)>>,
     pod_lookups: AtomicUsize,
     service_lookups: AtomicUsize,
     next_router_lookup: Mutex<Option<(Pause, bool)>>,
@@ -547,13 +553,18 @@ async fn router_upgrade(
         .unwrap_or_default();
     state.forwarded_pods.lock().expect("forwarded pods lock").push(pod);
     if query.get("ports") == Some(&443) {
-        let target = *state.control_target.lock().expect("control target lock");
-        let Some(target) = target else { return StatusCode::NOT_FOUND.into_response() };
+        let target = state.control_target.lock().expect("control target lock").clone();
+        let Some((target, disconnect)) = target else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         return upgrade
             .protocols(["v4.channel.k8s.io"])
             .on_upgrade(move |socket| async move {
                 let stream = TcpStream::connect(target).await.expect("dial loopback control");
-                bridge_port_forward(socket, stream, 443).await;
+                tokio::select! {
+                    () = disconnect.cancelled() => {},
+                    () = bridge_port_forward(socket, stream, 443, false) => {},
+                }
             })
             .into_response();
     }
@@ -631,30 +642,47 @@ async fn router_socket(
         if let Some(pause) = behavior.connect_pause {
             pause.wait().await;
         }
+        let mut received = Vec::new();
         if let Some(reply) = behavior.connect_reply {
-            if stream.write_all(reply).await.is_ok() {
-                let _ = stream.shutdown().await;
-            }
-            return;
+            let _ = stream.write_all(reply).await;
+        } else {
+            let (answer, expected, reply): (&[u8], &[u8], &[u8]) = if behavior.ingress_exchange {
+                (
+                    b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                    INGRESS_INNER_REQUEST,
+                    INGRESS_REPLY,
+                )
+            } else {
+                (b"HTTP/1.1 200 Connection Established\r\n\r\nbuffered", b"inner", b"reply")
+            };
+            stream.write_all(answer).await.expect("accept CONNECT");
+            received.resize(expected.len(), 0);
+            stream.read_exact(&mut received).await.expect("read inner bytes");
+            assert_eq!(received, expected);
+            state.inner_requests.fetch_add(1, Ordering::SeqCst);
+            stream.write_all(reply).await.expect("write inner response");
         }
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nbuffered")
-            .await
-            .expect("accept CONNECT");
-        let mut request = [0; 5];
-        stream.read_exact(&mut request).await.expect("read inner bytes");
-        assert_eq!(&request, b"inner");
-        state.inner_requests.fetch_add(1, Ordering::SeqCst);
-        stream.write_all(b"reply").await.expect("write inner response");
-        stream.shutdown().await.expect("finish router stream");
+        let _ = stream.shutdown().await;
+        // Port-forward drop does not send a TLS close-notify. The TLS reader
+        // still returns all decrypted bytes delivered before the transport EOF.
+        let drained =
+            watchdog("router reading until client disconnect", stream.read_to_end(&mut received))
+                .await;
+        if let Err(error) = drained {
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        if let Some(captured) = behavior.captured {
+            let _ = captured.send(received);
+        }
     };
-    tokio::join!(serve, bridge_port_forward(socket, bridge_side, port));
+    tokio::join!(serve, bridge_port_forward(socket, bridge_side, port, true));
 }
 
 async fn bridge_port_forward(
     mut socket: WebSocket,
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     port: u16,
+    drain_client: bool,
 ) {
     // kube's port-forward protocol initializes both data and error channels.
     let port = port.to_le_bytes();
@@ -665,6 +693,7 @@ async fn bridge_port_forward(
             .expect("initialize port-forward channel");
     }
     let (mut read, mut write) = tokio::io::split(stream);
+    let mut response_open = true;
     let mut bytes = [0; 4096];
     loop {
         tokio::select! {
@@ -676,9 +705,17 @@ async fn bridge_port_forward(
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {},
             },
-            length = read.read(&mut bytes) => {
+            length = read.read(&mut bytes), if response_open => {
                 let Ok(length) = length else { break };
-                if length == 0 { let _ = socket.send(Message::Close(None)).await; break; }
+                if length == 0 {
+                    if !drain_client {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                    // TLS close-notify ended the response, not the incoming byte capture.
+                    response_open = false;
+                    continue;
+                }
                 let mut data = Vec::with_capacity(length + 1);
                 data.push(0);
                 data.extend_from_slice(&bytes[..length]);
@@ -720,7 +757,7 @@ async fn router_fixture_can_fail_before_or_after_receiving_connect() {
     assert!(connect().await.is_err(), "TLS failure");
     assert!(connect().await.is_err(), "CONNECT refusal");
     let (response, ()) = tokio::join!(connect(), async {
-        paused.entered().await;
+        paused.entered("fixture receives truncated CONNECT").await;
         release.send_replace(true);
     });
     assert!(response.is_err(), "truncated CONNECT answer");
@@ -790,6 +827,18 @@ impl KubeFixture {
     }
 }
 
+async fn watchdog<T>(barrier: &str, future: impl Future<Output = T>) -> T {
+    let (stop, timer) = std::sync::mpsc::channel::<()>();
+    let expired = tokio::task::spawn_blocking(move || timer.recv_timeout(Duration::from_secs(10)));
+    tokio::select! {
+        result = future => {
+            drop(stop);
+            result
+        }
+        _ = expired => panic!("fixture watchdog: {barrier}"),
+    }
+}
+
 // Loopback I/O waits must not advance Tokio's clock to unrelated timers.
 async fn inhibit_clock_auto_advance() -> oneshot::Sender<()> {
     let (started, ready) = oneshot::channel();
@@ -820,12 +869,27 @@ async fn an_actor_cache_hit_skips_both_lookups_and_preserves_connect_bytes() {
 async fn actor_route_expires_after_three_seconds_even_with_sustained_hits() {
     let _clock = inhibit_clock_auto_advance().await;
     let (fixture, tunnel) = actor_tunnel().await;
-    exchange_actor(&tunnel).await;
-    for hit in 1..=2 {
+    let (lookup, release_lookup) = fixture.pause_next_router_lookup(false);
+    let (connect, release_connect) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { connect_pause: Some(connect.clone()), ..Default::default() },
+    );
+    let coordinator = async {
+        lookup.entered("expiry test holds Service GET").await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        release_lookup.send_replace(true);
+        connect.entered("expiry test holds first CONNECT response").await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        exchange_actor(&tunnel).await;
-        fixture.assert_routing_counts((1, 1, hit + 1), (hit + 1, hit + 1));
-    }
+        release_connect.send_replace(true);
+    };
+    tokio::join!(exchange_actor(&tunnel), coordinator);
+    fixture.set_router_behavior("router-1", RouterBehavior::default());
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((1, 1, 2), (2, 2));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((1, 1, 3), (3, 3));
     tokio::time::advance(Duration::from_secs(1)).await;
     exchange_actor(&tunnel).await;
     fixture.assert_routing_counts((2, 2, 4), (4, 4));
@@ -836,21 +900,34 @@ async fn actor_route_expires_after_three_seconds_even_with_sustained_hits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn concurrent_actor_misses_share_one_successful_resolution() {
+async fn concurrent_misses_share_resolution_but_only_the_waiter_retries() {
     let _clock = inhibit_clock_auto_advance().await;
     let (fixture, tunnel) = actor_tunnel().await;
-    let (lookup, release) = fixture.pause_next_router_lookup(false);
-    let first = exchange_actor(&tunnel);
+    let (lookup, release_lookup) = fixture.pause_next_router_lookup(false);
+    let (upgrade, release_upgrade) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { gone: true, upgrade_pause: Some(upgrade.clone()), ..Default::default() },
+    );
+    let actor = worker_ref();
+    let resolver = tunnel.actor(&actor);
     let second = async {
-        lookup.entered().await;
+        lookup.entered("cold resolver reaches Service GET").await;
         let mut waiter = Box::pin(exchange_actor(&tunnel));
-        assert!(futures::poll!(&mut waiter).is_pending(), "wait for the active resolution");
+        assert!(futures::poll!(&mut waiter).is_pending(), "queue behind the active resolution");
         fixture.assert_routing_counts((1, 0, 0), (0, 0));
-        release.send_replace(true);
+        release_lookup.send_replace(true);
         waiter.await;
     };
-    tokio::join!(first, second);
-    fixture.assert_routing_counts((1, 1, 2), (2, 2));
+    let coordinator = async {
+        upgrade.entered("first cold upgrade reaches the barrier").await;
+        upgrade.entered("second cold upgrade reaches the barrier before the first finishes").await;
+        fixture.assert_routing_counts((1, 1, 2), (0, 0));
+        release_upgrade.send_replace(true);
+    };
+    let (first, (), ()) = tokio::join!(resolver, second, coordinator);
+    assert!(first.is_err(), "the resolving caller cannot retry");
+    fixture.assert_routing_counts((2, 2, 3), (1, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -860,7 +937,7 @@ async fn a_waiting_actor_call_resolves_for_itself_after_a_failed_lookup() {
     let (lookup, release) = fixture.pause_next_router_lookup(true);
     let actor = worker_ref();
     let second = async {
-        lookup.entered().await;
+        lookup.entered("Service GET enters the fixture").await;
         let mut waiter = Box::pin(exchange_actor(&tunnel));
         assert!(futures::poll!(&mut waiter).is_pending(), "wait for the active resolution");
         release.send_replace(true);
@@ -878,18 +955,21 @@ async fn dropping_the_resolver_allows_an_actor_waiter_to_resolve() {
     let (lookup, release) = fixture.pause_next_router_lookup(false);
     let mut resolver = Box::pin(exchange_actor(&tunnel));
     tokio::select! {
-        () = lookup.entered() => {},
+        () = lookup.entered("Service GET enters the fixture") => {},
         () = &mut resolver => panic!("the resolver finished before the blocked lookup"),
     }
     let mut waiter = Box::pin(exchange_actor(&tunnel));
     assert!(futures::poll!(&mut waiter).is_pending(), "wait for the active resolution");
     drop(resolver);
-    waiter.await;
+    watchdog("queued actor proceeds after the resolver is dropped", waiter).await;
     release.send_replace(true);
     fixture.assert_routing_counts((2, 1, 1), (1, 1));
 }
 
 const CONNECT_REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\n\r\n";
+const INGRESS_INNER_REQUEST: &[u8] =
+    b"POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nturn";
+const INGRESS_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
 #[tokio::test(start_paused = true)]
 async fn a_cached_pod_that_is_gone_is_replaced_before_connect() {
@@ -920,11 +1000,19 @@ async fn assert_connect_failure_invalidates_without_retry(reply: &'static [u8]) 
     let _clock = inhibit_clock_auto_advance().await;
     let (fixture, tunnel) = actor_tunnel().await;
     exchange_actor(&tunnel).await;
+    let (captured, mut wire) = mpsc::unbounded_channel();
     fixture.set_router_behavior(
         "router-1",
-        RouterBehavior { connect_reply: Some(reply), ..Default::default() },
+        RouterBehavior {
+            connect_reply: Some(reply),
+            captured: Some(captured),
+            ..Default::default()
+        },
     );
     assert!(tunnel.actor(&worker_ref()).await.is_err(), "the CONNECT failure must surface");
+    let trailing =
+        watchdog("failed CONNECT stream drained", wire.recv()).await.expect("router wire capture");
+    assert!(trailing.is_empty(), "the failed stream must carry only its CONNECT header");
     fixture.assert_routing_counts((1, 1, 2), (2, 1));
     exchange_actor(&tunnel).await;
     fixture.assert_routing_counts((2, 2, 3), (3, 2));
@@ -953,17 +1041,33 @@ async fn a_newly_resolved_route_that_fails_is_invalidated_without_retry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn two_transport_failures_do_not_send_connect_or_try_a_third_dial() {
+async fn two_cached_transport_failures_do_not_send_connect_or_try_a_third_dial() {
     let _clock = inhibit_clock_auto_advance().await;
     let (fixture, tunnel) = actor_tunnel().await;
     exchange_actor(&tunnel).await;
-    for pod in ["router-1", "router-2"] {
-        fixture.set_router_behavior(pod, RouterBehavior { gone: true, ..Default::default() });
+    let (upgrade, release) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { gone: true, upgrade_pause: Some(upgrade.clone()), ..Default::default() },
+    );
+    let actor = worker_ref();
+    let mut parked = Box::pin(tunnel.actor(&actor));
+    tokio::select! {
+        () = upgrade.entered("parked caller reaches its first cached upgrade") => {},
+        _ = &mut parked => panic!("the first upgrade escaped the barrier"),
     }
-    assert!(tunnel.actor(&worker_ref()).await.is_err());
-    fixture.assert_routing_counts((2, 2, 3), (1, 1));
-    exchange_actor(&tunnel).await;
-    fixture.assert_routing_counts((3, 3, 4), (2, 2));
+    fixture.set_router_behavior("router-1", RouterBehavior { gone: true, ..Default::default() });
+    watchdog("another caller replaces the parked route", exchange_actor(&tunnel)).await;
+    fixture.assert_routing_counts((2, 2, 4), (2, 2));
+    fixture.set_router_behavior("router-2", RouterBehavior { gone: true, ..Default::default() });
+    release.send_replace(true);
+    let result = watchdog("parked caller finishes its second cached dial", parked).await;
+    assert!(result.is_err(), "two cached failures must not lead to a third dial");
+    fixture.assert_routing_counts((2, 2, 5), (2, 2));
+    assert_eq!(
+        *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
+        ["router-1", "router-1", "router-1", "router-2", "router-2"],
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -983,7 +1087,7 @@ async fn a_caller_deadline_invalidates_the_stalled_route_without_a_second_connec
     let actor = worker_ref();
     let mut attempt = Box::pin(tokio::time::timeout(Duration::from_secs(1), tunnel.actor(&actor)));
     tokio::select! {
-        () = connect.entered() => {},
+        () = connect.entered("router receives the stalled CONNECT line") => {},
         _ = &mut attempt => panic!("the dial finished before receiving CONNECT"),
     }
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -1010,7 +1114,7 @@ async fn a_late_failure_does_not_invalidate_a_newer_route() {
     let actor = worker_ref();
     let mut old = Box::pin(tunnel.actor(&actor));
     tokio::select! {
-        () = connect.entered() => {},
+        () = connect.entered("router receives the stalled CONNECT line") => {},
         _ = &mut old => panic!("the old dial finished before receiving CONNECT"),
     }
     tokio::time::advance(Duration::from_secs(3)).await;
@@ -1033,8 +1137,8 @@ async fn concurrent_failures_on_the_same_cached_route_share_one_replacement() {
         RouterBehavior { gone: true, upgrade_pause: Some(upgrade.clone()), ..Default::default() },
     );
     let coordinator = async {
-        upgrade.entered().await;
-        upgrade.entered().await;
+        upgrade.entered("first cached upgrade enters the fixture").await;
+        upgrade.entered("second cached upgrade enters the fixture").await;
         fixture.assert_routing_counts((1, 1, 3), (1, 1));
         release.send_replace(true);
     };
@@ -1057,10 +1161,14 @@ async fn a_stale_target_port_is_replaced_with_the_resolved_service_target() {
     fixture.assert_routing_counts((2, 2, 3), (2, 2));
 }
 
-async fn start_control_listener(fixture: &KubeFixture) -> (oneshot::Sender<()>, JoinHandle<()>) {
+async fn start_control_listener(
+    fixture: &KubeFixture,
+    disconnect: CancellationToken,
+    pending_rpc: Arc<Semaphore>,
+) -> (oneshot::Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind control fixture");
     *fixture.state.control_target.lock().expect("control target lock") =
-        Some(listener.local_addr().expect("control fixture address"));
+        Some((listener.local_addr().expect("control fixture address"), disconnect));
     let key = KeyPair::generate().expect("control serving key");
     let certificate = CertificateParams::new(vec!["api.ate-system.svc".to_owned()])
         .expect("control SAN")
@@ -1073,8 +1181,16 @@ async fn start_control_listener(fixture: &KubeFixture) -> (oneshot::Sender<()>, 
     });
     let (shutdown, wait) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let service = axum::Router::new()
-            .fallback(|| async { [("content-type", "application/grpc"), ("grpc-status", "12")] });
+        let service = axum::Router::new().fallback(move |uri: Uri| {
+            let pending_rpc = Arc::clone(&pending_rpc);
+            async move {
+                if uri.path().ends_with("/GetActorTemplate") {
+                    pending_rpc.add_permits(1);
+                    std::future::pending::<()>().await;
+                }
+                [("content-type", "application/grpc"), ("grpc-status", "12")]
+            }
+        });
         tonic::transport::Server::builder()
             .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
             .expect("control serving TLS")
@@ -1095,13 +1211,37 @@ async fn control_resolves_on_each_physical_connection_without_using_the_actor_ca
     let channel = tunnel.control().await.expect("control channel");
     let mut control = control_client::ControlClient::new(channel);
     for connection in 1..=2 {
-        let (shutdown, server) = start_control_listener(&fixture).await;
-        let status =
-            control.get_actor(GetActorRequest::default()).await.expect_err("fixture status");
+        let disconnect = CancellationToken::new();
+        let pending_rpc = Arc::new(Semaphore::new(0));
+        let (shutdown, server) =
+            start_control_listener(&fixture, disconnect.clone(), Arc::clone(&pending_rpc)).await;
+        let status = watchdog(
+            "control listener answers the probe",
+            control.get_actor(GetActorRequest::default()),
+        )
+        .await
+        .expect_err("fixture status");
         assert_eq!(status.code(), tonic::Code::Unimplemented, "response from control listener");
+        if connection == 1 {
+            let probe = control.get_actor_template(GetActorTemplateRequest::default());
+            let sever = async {
+                watchdog("second RPC reaches the first control connection", pending_rpc.acquire())
+                    .await
+                    .expect("fixture semaphore remains open")
+                    .forget();
+                disconnect.cancel();
+            };
+            let (error, ()) =
+                watchdog("client observes its in-flight control RPC disconnect", async {
+                    tokio::join!(probe, sever)
+                })
+                .await;
+            let error = error.expect_err("the in-flight RPC lost its physical connection");
+            assert_ne!(error.code(), tonic::Code::Unimplemented, "the held RPC never got a reply");
+        }
         fixture.assert_routing_counts((connection + 1, connection + 1, connection + 1), (1, 1));
-        shutdown.send(()).expect("signal control listener to close the connection");
-        server.await.expect("the physical control connection has closed");
+        shutdown.send(()).expect("signal control listener to stop");
+        watchdog("control listener shuts down", server).await.expect("control server exits");
     }
     exchange_actor(&tunnel).await;
     fixture.assert_routing_counts((3, 3, 4), (2, 2));
@@ -1111,15 +1251,7 @@ async fn control_resolves_on_each_physical_connection_without_using_the_actor_ca
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_cached_connect_refusal_returns_the_unchanged_bare_502_through_ingress() {
-    let _clock = inhibit_clock_auto_advance().await;
-    let (fixture, tunnel) = actor_tunnel().await;
-    exchange_actor(&tunnel).await;
-    fixture.set_router_behavior(
-        "router-1",
-        RouterBehavior { connect_reply: Some(CONNECT_REFUSED), ..Default::default() },
-    );
+async fn exchange_through_ingress(tunnel: KubeTunnel) -> Vec<u8> {
     let proxy = ActorProxy::bind("ganja", Arc::new(tunnel)).await.expect("bind real ingress");
     proxy.admit(&worker_ref()).expect("admit test actor");
     let token = proxy.token_header();
@@ -1128,15 +1260,60 @@ async fn a_cached_connect_refusal_returns_the_unchanged_bare_502_through_ingress
     let address = url.strip_prefix("http://").expect("loopback ingress URL");
     let mut client = TcpStream::connect(address).await.expect("connect to ingress");
     client.write_all(format!(
-        "POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\n"
-    ).as_bytes()).await.expect("send one request through ingress");
+        "POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\nturn\
+         POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\n"
+    ).as_bytes()).await.expect("send two requests on one ingress connection");
     let mut response = Vec::new();
-    client.read_to_end(&mut response).await.expect("read ingress failure");
+    watchdog("ingress returns its final response", client.read_to_end(&mut response))
+        .await
+        .expect("read ingress response");
+    response
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_connect_refusal_returns_the_unchanged_bare_502_through_ingress() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let (captured, mut wire) = mpsc::unbounded_channel();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior {
+            connect_reply: Some(CONNECT_REFUSED),
+            captured: Some(captured),
+            ..Default::default()
+        },
+    );
+    let response = exchange_through_ingress(tunnel).await;
     assert_eq!(
         response,
         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
+    let trailing =
+        watchdog("refused ingress stream drained", wire.recv()).await.expect("router wire capture");
+    assert!(trailing.is_empty(), "CONNECT refusal must not forward any inner bytes");
     fixture.assert_routing_counts((1, 1, 2), (2, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_ingress_dial_writes_only_one_complete_inner_request() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let (captured, mut wire) = mpsc::unbounded_channel();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { ingress_exchange: true, captured: Some(captured), ..Default::default() },
+    );
+    assert_eq!(exchange_through_ingress(tunnel).await, INGRESS_REPLY);
+    let request = watchdog("successful ingress stream drained", wire.recv())
+        .await
+        .expect("router wire capture");
+    assert_eq!(
+        request, INGRESS_INNER_REQUEST,
+        "one complete inner request, with no trailing bytes"
+    );
+    fixture.assert_routing_counts((1, 1, 2), (2, 2));
 }
 
 #[derive(Debug, Default)]
