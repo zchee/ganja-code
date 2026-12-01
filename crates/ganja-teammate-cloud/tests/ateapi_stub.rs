@@ -78,8 +78,19 @@ struct RouterBehavior {
     captured: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
+struct CertificateDiscovery {
+    trust_version: Option<&'static str>,
+    request_version: Option<&'static str>,
+    refuse_stable: bool,
+}
+
 struct KubeState {
-    version: &'static str,
+    discovery: CertificateDiscovery,
+    bearer_pause: Mutex<Option<Pause>>,
+    discovery_pause: Mutex<Option<Pause>>,
+    create_pause: Mutex<Option<Pause>>,
+    pending_reads: AtomicUsize,
+    status_reads: Mutex<Vec<tokio::time::Instant>>,
     mode: AtomicU8,
     requests: AtomicUsize,
     deletes: AtomicUsize,
@@ -119,12 +130,26 @@ impl Drop for KubeFixture {
 
 impl KubeFixture {
     async fn start(version: &'static str, mode: u8) -> Self {
+        let discovery = CertificateDiscovery {
+            trust_version: Some(version),
+            request_version: Some(version),
+            refuse_stable: false,
+        };
+        Self::with_discovery(discovery, mode).await
+    }
+
+    async fn with_discovery(discovery: CertificateDiscovery, mode: u8) -> Self {
         let key = KeyPair::generate().expect("generate local CA");
         let mut parameters = CertificateParams::default();
         parameters.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = parameters.self_signed(&key).expect("issue local CA");
         let state = Arc::new(KubeState {
-            version,
+            discovery,
+            bearer_pause: Mutex::new(None),
+            discovery_pause: Mutex::new(None),
+            create_pause: Mutex::new(None),
+            pending_reads: AtomicUsize::new(0),
+            status_reads: Mutex::new(Vec::new()),
             mode: AtomicU8::new(mode),
             requests: AtomicUsize::new(0),
             deletes: AtomicUsize::new(0),
@@ -241,6 +266,10 @@ async fn kube_request(
         assert_eq!(request["spec"]["audiences"], json!(["api.ate-system.svc"]));
         assert_eq!(request["spec"]["expirationSeconds"], 3600);
         let count = state.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+        let pause = state.bearer_pause.lock().expect("bearer pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
         let mode = state.token_mode.load(Ordering::SeqCst);
         if mode == 1 {
             return (
@@ -304,36 +333,56 @@ async fn kube_request(
             );
         }
     }
-    if path == "/apis/certificates.k8s.io/v1" || path == "/apis/certificates.k8s.io/v1beta1" {
+    let Some(suffix) = path.strip_prefix("/apis/certificates.k8s.io/") else {
+        return missing();
+    };
+    let (version, resource_path) = suffix.split_once('/').unwrap_or((suffix, ""));
+    let group_version = format!("certificates.k8s.io/{version}");
+    let has_trust = state.discovery.trust_version == Some(version);
+    let has_requests = state.discovery.request_version == Some(version);
+    if resource_path.is_empty() {
         state.discoveries.fetch_add(1, Ordering::SeqCst);
-    }
-    let discovery = format!("/apis/certificates.k8s.io/{}", state.version);
-    if path == discovery {
+        let pause = state.discovery_pause.lock().expect("discovery pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+        if version == "v1" && state.discovery.refuse_stable {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403,"message":CERT_CANARY}),
+                ),
+            );
+        }
+        let mut resources = Vec::new();
+        if has_trust {
+            resources.push(json!({"name":"clustertrustbundles","kind":"ClusterTrustBundle","namespaced":false,"verbs":["list"]}));
+        }
+        if has_requests {
+            resources.push(json!({"name":"podcertificaterequests","kind":"PodCertificateRequest","namespaced":true,"verbs":["create","get","delete"]}));
+        }
+        if resources.is_empty() {
+            return missing();
+        }
         return (
             StatusCode::OK,
             Json(
-                json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":format!("certificates.k8s.io/{}",state.version),"resources":[
-                    {"name":"clustertrustbundles","kind":"ClusterTrustBundle","namespaced":false,"verbs":["list"]},
-                    {"name":"podcertificaterequests","kind":"PodCertificateRequest","namespaced":true,"verbs":["create","get","delete"]}
-                ]}),
+                json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":group_version,"resources":resources}),
             ),
         );
     }
-    if !path.starts_with(&discovery) {
-        return missing();
-    }
-    if path.ends_with("/clustertrustbundles") {
+    if has_trust && resource_path == "clustertrustbundles" {
         assert!(uri.query().is_some_and(|query| query.contains("labelSelector=")));
         return (
             StatusCode::OK,
             Json(
-                json!({"apiVersion":format!("certificates.k8s.io/{}",state.version),"kind":"ClusterTrustBundleList","metadata":{},"items":[
-                    {"apiVersion":format!("certificates.k8s.io/{}",state.version),"kind":"ClusterTrustBundle","metadata":{"name":"serving"},"spec":{"signerName":"servicedns.podcert.ate.dev/identity","trustBundle":state.ca_pem}}
+                json!({"apiVersion":group_version,"kind":"ClusterTrustBundleList","metadata":{},"items":[
+                    {"apiVersion":group_version,"kind":"ClusterTrustBundle","metadata":{"name":"serving"},"spec":{"signerName":"servicedns.podcert.ate.dev/identity","trustBundle":state.ca_pem}}
                 ]}),
             ),
         );
     }
-    if !path.contains("/namespaces/ate-system/podcertificaterequests") {
+    if !has_requests || !resource_path.starts_with("namespaces/ate-system/podcertificaterequests") {
         return missing();
     }
     if method == Method::POST {
@@ -369,11 +418,24 @@ async fn kube_request(
         let name = object["metadata"]["name"].as_str().expect("request name").to_owned();
         state.objects.lock().expect("objects lock").insert(name.clone(), object.clone());
         state.certificate_events.send_modify(|events| events.push(CertificateEvent::Created(name)));
+        let pause = state.create_pause.lock().expect("create pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
         return (StatusCode::CREATED, Json(object));
     }
     let name = path.rsplit('/').next().expect("last path component");
     if method == Method::GET {
-        let object = state.objects.lock().expect("objects lock").get(name).cloned();
+        state.status_reads.lock().expect("status reads lock").push(tokio::time::Instant::now());
+        let mut object = state.objects.lock().expect("objects lock").get(name).cloned();
+        if state
+            .pending_reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+            && let Some(object) = object.as_mut()
+        {
+            object["status"] = json!({"conditions":[]});
+        }
         if object.as_ref().is_some_and(|object| object["status"]["conditions"] == json!([])) {
             state
                 .certificate_events
