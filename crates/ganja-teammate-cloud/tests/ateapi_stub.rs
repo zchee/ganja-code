@@ -1,7 +1,7 @@
 //! Loopback control-plane fixtures never use the operator's cluster or credentials.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +65,7 @@ impl Pause {
 #[derive(Clone, Default)]
 struct RouterBehavior {
     gone: bool,
+    upgrade_pause: Option<Pause>,
     fail_tls: bool,
     connect_pause: Option<Pause>,
     connect_reply: Option<&'static [u8]>,
@@ -86,7 +87,8 @@ struct KubeState {
     port_forwards: AtomicUsize,
     discoveries: AtomicUsize,
     forwarded_pods: Mutex<Vec<String>>,
-    actor_target_port: AtomicUsize,
+    actor_target_port: AtomicU16,
+    actor_listen_port: AtomicU16,
     router_behaviors: Mutex<BTreeMap<String, RouterBehavior>>,
     connect_headers: Mutex<Vec<String>>,
     inner_requests: AtomicUsize,
@@ -129,7 +131,8 @@ impl KubeFixture {
             port_forwards: AtomicUsize::new(0),
             discoveries: AtomicUsize::new(0),
             forwarded_pods: Mutex::new(Vec::new()),
-            actor_target_port: AtomicUsize::new(8444),
+            actor_target_port: AtomicU16::new(8444),
+            actor_listen_port: AtomicU16::new(8444),
             router_behaviors: Mutex::new(BTreeMap::new()),
             connect_headers: Mutex::new(Vec::new()),
             inner_requests: AtomicUsize::new(0),
@@ -521,7 +524,7 @@ async fn router_upgrade(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     state.port_forwards.fetch_add(1, Ordering::SeqCst);
-    let behavior = state
+    let mut behavior = state
         .router_behaviors
         .lock()
         .expect("router behaviors lock")
@@ -529,19 +532,28 @@ async fn router_upgrade(
         .cloned()
         .unwrap_or_default();
     state.forwarded_pods.lock().expect("forwarded pods lock").push(pod);
+    if let Some(pause) = behavior.upgrade_pause.take() {
+        pause.wait().await;
+    }
     if behavior.gone {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if query.get("ports") != Some(&8444) {
+    let port = state.actor_listen_port.load(Ordering::SeqCst);
+    if query.get("ports") != Some(&port) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     upgrade
         .protocols(["v4.channel.k8s.io"])
-        .on_upgrade(move |socket| router_socket(socket, state, behavior))
+        .on_upgrade(move |socket| router_socket(socket, state, behavior, port))
         .into_response()
 }
 
-async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>, behavior: RouterBehavior) {
+async fn router_socket(
+    mut socket: WebSocket,
+    state: Arc<KubeState>,
+    behavior: RouterBehavior,
+    port: u16,
+) {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -613,7 +625,7 @@ async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>, behavior: R
     };
     let bridge = async move {
         // kube's port-forward protocol initializes both data and error channels.
-        let port = 8444u16.to_le_bytes();
+        let port = port.to_le_bytes();
         for channel in [0, 1] {
             socket
                 .send(Message::Binary(vec![channel, port[0], port[1]].into()))
@@ -845,6 +857,174 @@ async fn dropping_the_resolver_allows_an_actor_waiter_to_resolve() {
     waiter.await;
     release.send_replace(true);
     fixture.assert_routing_counts((2, 1, 1), (1, 1));
+}
+
+const CONNECT_REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\n\r\n";
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_pod_that_is_gone_is_replaced_before_connect() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    fixture.set_router_behavior("router-1", RouterBehavior { gone: true, ..Default::default() });
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (2, 2));
+    assert_eq!(
+        *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
+        ["router-1", "router-1", "router-2"],
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_route_with_failed_tls_is_replaced_before_connect() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    fixture
+        .set_router_behavior("router-1", RouterBehavior { fail_tls: true, ..Default::default() });
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (2, 2));
+}
+
+async fn assert_connect_failure_invalidates_without_retry(reply: &'static [u8]) {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { connect_reply: Some(reply), ..Default::default() },
+    );
+    assert!(tunnel.actor(&worker_ref()).await.is_err(), "the CONNECT failure must surface");
+    fixture.assert_routing_counts((1, 1, 2), (2, 1));
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (3, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_connect_invalidates_the_route_without_retry() {
+    assert_connect_failure_invalidates_without_retry(CONNECT_REFUSED).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_truncated_connect_invalidates_the_route_without_retry() {
+    assert_connect_failure_invalidates_without_retry(b"HTTP/1.1 200 Connection Established\r\n")
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newly_resolved_route_that_fails_is_invalidated_without_retry() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    fixture.set_router_behavior("router-1", RouterBehavior { gone: true, ..Default::default() });
+    assert!(tunnel.actor(&worker_ref()).await.is_err(), "the first attempt used a fresh route");
+    fixture.assert_routing_counts((1, 1, 1), (0, 0));
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 2), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_transport_failures_do_not_send_connect_or_try_a_third_dial() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    for pod in ["router-1", "router-2"] {
+        fixture.set_router_behavior(pod, RouterBehavior { gone: true, ..Default::default() });
+    }
+    assert!(tunnel.actor(&worker_ref()).await.is_err());
+    fixture.assert_routing_counts((2, 2, 3), (1, 1));
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((3, 3, 4), (2, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_deadline_invalidates_the_stalled_route_without_a_second_connect() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let (connect, _release) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior {
+            connect_pause: Some(connect.clone()),
+            connect_reply: Some(CONNECT_REFUSED),
+            ..Default::default()
+        },
+    );
+    let actor = worker_ref();
+    let mut attempt = Box::pin(tokio::time::timeout(Duration::from_secs(1), tunnel.actor(&actor)));
+    tokio::select! {
+        () = connect.entered() => {},
+        _ = &mut attempt => panic!("the dial finished before receiving CONNECT"),
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(attempt.await.is_err(), "the caller's deadline expires before the route lifetime");
+    fixture.assert_routing_counts((1, 1, 2), (2, 1));
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (3, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_failure_does_not_invalidate_a_newer_route() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let (connect, release) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior {
+            connect_pause: Some(connect.clone()),
+            connect_reply: Some(CONNECT_REFUSED),
+            ..Default::default()
+        },
+    );
+    let actor = worker_ref();
+    let mut old = Box::pin(tunnel.actor(&actor));
+    tokio::select! {
+        () = connect.entered() => {},
+        _ = &mut old => panic!("the old dial finished before receiving CONNECT"),
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (3, 2));
+    release.send_replace(true);
+    assert!(old.await.is_err(), "the old route refused CONNECT");
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 4), (4, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_failures_on_the_same_cached_route_share_one_replacement() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let (upgrade, release) = Pause::new();
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { gone: true, upgrade_pause: Some(upgrade.clone()), ..Default::default() },
+    );
+    let coordinator = async {
+        upgrade.entered().await;
+        upgrade.entered().await;
+        fixture.assert_routing_counts((1, 1, 3), (1, 1));
+        release.send_replace(true);
+    };
+    tokio::join!(exchange_actor(&tunnel), exchange_actor(&tunnel), coordinator);
+    fixture.assert_routing_counts((2, 2, 5), (3, 3));
+    assert_eq!(
+        *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
+        ["router-1", "router-1", "router-1", "router-2", "router-2"],
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_target_port_is_replaced_with_the_resolved_service_target() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    fixture.state.actor_listen_port.store(8445, Ordering::SeqCst);
+    fixture.state.actor_target_port.store(8445, Ordering::SeqCst);
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((2, 2, 3), (2, 2));
 }
 
 #[derive(Debug, Default)]

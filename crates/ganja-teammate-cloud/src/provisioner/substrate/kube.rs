@@ -1,7 +1,7 @@
 //! Kubernetes service forwarding and serving trust for both tunnel modes.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
@@ -46,19 +46,64 @@ struct ServiceRoute {
 struct CachedRoute {
     route: ServiceRoute,
     expires: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct RouteState {
+    installed: Option<Arc<CachedRoute>>,
+    generation: u64,
 }
 
 #[derive(Default)]
 struct RouteCache {
     // The state lock never spans a lookup or a dial. Only misses join the resolution queue.
-    installed: Mutex<Option<Arc<CachedRoute>>>,
+    state: Mutex<RouteState>,
     resolve: tokio::sync::Mutex<()>,
 }
 
 impl RouteCache {
+    fn state(&self) -> MutexGuard<'_, RouteState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn current(&self) -> Option<Arc<CachedRoute>> {
-        let installed = self.installed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        installed.as_ref().filter(|entry| Instant::now() < entry.expires).map(Arc::clone)
+        self.state()
+            .installed
+            .as_ref()
+            .filter(|entry| Instant::now() < entry.expires)
+            .map(Arc::clone)
+    }
+
+    fn install(&self, route: ServiceRoute) -> Arc<CachedRoute> {
+        let mut state = self.state();
+        state.generation = state.generation.checked_add(1).expect("route generations exhausted");
+        let entry = Arc::new(CachedRoute {
+            route,
+            expires: Instant::now() + ROUTE_LIFETIME,
+            generation: state.generation,
+        });
+        state.installed = Some(Arc::clone(&entry));
+        entry
+    }
+}
+
+struct RouteDial<'a> {
+    cache: &'a RouteCache,
+    generation: u64,
+    connected: bool,
+}
+
+impl Drop for RouteDial<'_> {
+    fn drop(&mut self) {
+        if self.connected {
+            return;
+        }
+        // Cancellation bypasses error handlers, but must not leave the failed route installed.
+        let mut state = self.cache.state();
+        if state.installed.as_ref().is_some_and(|entry| entry.generation == self.generation) {
+            state.installed = None;
+        }
     }
 }
 
@@ -109,19 +154,16 @@ impl KubeTunnel {
         })
     }
 
-    async fn actor_route(&self) -> Result<Arc<CachedRoute>, ProvisionError> {
+    async fn actor_route(&self) -> Result<(Arc<CachedRoute>, bool), ProvisionError> {
         if let Some(route) = self.actor_route.current() {
-            return Ok(route);
+            return Ok((route, false));
         }
         let _resolving = self.actor_route.resolve.lock().await;
         if let Some(route) = self.actor_route.current() {
-            return Ok(route);
+            return Ok((route, false));
         }
         let route = resolve_service(&self.client, &self.router_service, ACTOR_PORT).await?;
-        let entry = Arc::new(CachedRoute { route, expires: Instant::now() + ROUTE_LIFETIME });
-        *self.actor_route.installed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(Arc::clone(&entry));
-        Ok(entry)
+        Ok((self.actor_route.install(route), true))
     }
 }
 
@@ -132,18 +174,38 @@ impl Tunnel for KubeTunnel {
     }
 
     async fn actor(&self, actor: &ObjectRef) -> Result<TunnelIo, ProvisionError> {
-        let config = self.identity.config().await?;
-        let route = self.actor_route().await?;
-        let stream = forward_route(&self.client, &route.route).await?;
-        let tls = tokio_rustls::TlsConnector::from(config)
-            .connect(
-                ServerName::try_from(ROUTER_NAME)
-                    .map_err(|_| failure("router name", ProvisionErrorKind::Refused))?,
-                stream,
-            )
-            .await
-            .map_err(|_| failure("router TLS", ProvisionErrorKind::Refused))?;
-        connect_actor(Box::new(tls), actor).await
+        let connector = tokio_rustls::TlsConnector::from(self.identity.config().await?);
+        let server_name = ServerName::try_from(ROUTER_NAME)
+            .map_err(|_| failure("router name", ProvisionErrorKind::Refused))?;
+        let mut retried = false;
+        loop {
+            let (route, resolved_here) = self.actor_route().await?;
+            let mut dial = RouteDial {
+                cache: &self.actor_route,
+                generation: route.generation,
+                connected: false,
+            };
+            let transport = async {
+                let stream = forward_route(&self.client, &route.route).await?;
+                connector
+                    .connect(server_name.clone(), stream)
+                    .await
+                    .map_err(|_| failure("router TLS", ProvisionErrorKind::Refused))
+            }
+            .await;
+            let tls = match transport {
+                Ok(tls) => tls,
+                Err(_) if !retried && !resolved_here => {
+                    retried = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // After attempting CONNECT, a retry could deliver a second wake to the actor.
+            let stream = connect_actor(Box::new(tls), actor).await?;
+            dial.connected = true;
+            return Ok(stream);
+        }
     }
 }
 
