@@ -140,7 +140,7 @@ async fn every_tcp_response_identifies_the_same_journal_epoch() {
 }
 
 /// A persistent engine over a scripted provider, its store seeded with one
-/// session holding one user message, served on a loopback socket.
+/// session, served on a loopback socket.
 struct Fixture {
     engine: Arc<Engine>,
     handle: ganja_serve::Handle,
@@ -152,10 +152,20 @@ async fn fixture(
     scripts: Vec<Vec<ganja_core::provider::ProviderEvent>>,
     tools: Registry,
 ) -> Fixture {
+    fixture_with_history(scripts, tools, &[Message::user("hello from the seed")]).await
+}
+
+async fn fixture_with_history(
+    scripts: Vec<Vec<ganja_core::provider::ProviderEvent>>,
+    tools: Registry,
+    messages: &[Message],
+) -> Fixture {
     let data = ganja_testkit::temp_dir();
     let storage = Storage::open(data.path().join("storage"));
     let seeded = ganja_testkit::seed_session(&storage, 0);
-    seed_message(&storage, &seeded, &Message::user("hello from the seed"));
+    for message in messages {
+        seed_message(&storage, &seeded, message);
+    }
 
     let (provider, _requests) = ScriptedProvider::new(scripts);
     let engine = Arc::new(Engine::persistent(
@@ -173,6 +183,37 @@ async fn fixture(
         .expect("a loopback server with no password comes up");
 
     Fixture { engine, handle, seeded, _data: data }
+}
+
+async fn history_fixture() -> Fixture {
+    let messages = ["msg-e", "msg-a", "msg-c"].map(|id| {
+        let mut message = Message::user(id);
+        message.id = id.to_owned().into();
+        message.parts[0].id = "part-text".to_owned().into();
+        message.time.created = 10;
+        message.time.completed = Some(10);
+        message
+    });
+    fixture_with_history(Vec::new(), Registry::new(Vec::new()), &messages).await
+}
+
+#[tokio::test]
+async fn a_message_read_without_a_bound_preserves_the_raw_history_body() {
+    let fixture = history_fixture().await;
+    let response =
+        reqwest::get(url(&fixture, &format!("/session/{}/message", fixture.seeded.as_str())))
+            .await
+            .expect("history response");
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.expect("raw history body");
+    let expected = concat!(
+        r#"[{"id":"msg-a","parts":[{"id":"part-text","text":"msg-a","type":"text"}],"role":"user","time":{"completed":10,"created":10}},"#,
+        r#"{"id":"msg-c","parts":[{"id":"part-text","text":"msg-c","type":"text"}],"role":"user","time":{"completed":10,"created":10}},"#,
+        r#"{"id":"msg-e","parts":[{"id":"part-text","text":"msg-e","type":"text"}],"role":"user","time":{"completed":10,"created":10}}]"#,
+    );
+    assert_eq!(body.as_ref(), expected.as_bytes(), "raw history: {body:?}");
+
+    fixture.handle.shutdown().await.expect("a clean stop");
 }
 
 fn url(fixture: &Fixture, path: &str) -> String {
