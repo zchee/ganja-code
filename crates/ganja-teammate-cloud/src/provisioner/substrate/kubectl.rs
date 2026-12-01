@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 
 use super::ateapi_v1::ObjectRef;
-use super::kube::{control_channel, serving_trust};
+use super::kube::{CertificateDiscovery, control_channel};
 use super::tunnel::{Tunnel, TunnelIo, failure, parse_actor};
 use crate::provisioner::{ProvisionError, ProvisionErrorKind};
 
@@ -54,7 +54,7 @@ impl KubectlTunnel {
             return Err(failure("proxy configuration", ProvisionErrorKind::Refused));
         }
         tracing::warn!("kubectl proxy local ports cannot be token-protected by ganja");
-        let trust = serving_trust(&client).await?;
+        let trust = CertificateDiscovery::new(&client).serving_trust().await?;
         let channel = control_channel(client, &trust, api_service).await?;
         Ok(Self { channel, executable, kubeconfig, context, proxies: Mutex::new(BTreeMap::new()) })
     }

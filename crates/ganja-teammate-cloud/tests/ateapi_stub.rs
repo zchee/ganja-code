@@ -534,8 +534,8 @@ async fn selecting_the_command_proxy_warns_once_about_its_unprotected_ports() {
 }
 
 #[tokio::test]
-async fn certificate_discovery_uses_stable_or_beta_and_refreshes_after_half_life() {
-    for version in ["v1", "v1beta1"] {
+async fn certificate_renewal_fetches_a_fresh_inventory_after_half_life() {
+    for (version, discoveries_per_lookup) in [("v1", 1), ("v1beta1", 2)] {
         let fixture = KubeFixture::start(version, 0).await;
         let tunnel = KubeTunnel::connect(fixture.client.clone())
             .await
@@ -545,9 +545,11 @@ async fn certificate_discovery_uses_stable_or_beta_and_refreshes_after_half_life
         // No fake pods exist: the actor dial fails after exercising renewal.
         assert!(tunnel.actor(&actor).await.is_err());
         assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2 * discoveries_per_lookup);
         fixture.state.mode.store(1, Ordering::SeqCst);
         assert!(tunnel.actor(&actor).await.is_err());
         assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 3 * discoveries_per_lookup);
         fixture.wait_for_cleanup(3).await;
     }
 }
@@ -831,14 +833,86 @@ async fn router_fixture_can_fail_before_or_after_receiving_connect() {
 }
 
 #[tokio::test]
-async fn startup_discovers_both_certificate_resources_separately() {
-    let fixture = KubeFixture::start("v1", 0).await;
-    let _tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
-    assert_eq!(
-        fixture.state.discoveries.load(Ordering::SeqCst),
-        2,
-        "certificate discovery requests at startup"
-    );
+async fn startup_fetches_each_certificate_inventory_at_most_once() {
+    for (version, expected) in [("v1", 1), ("v1beta1", 2)] {
+        let fixture = KubeFixture::start(version, 0).await;
+        let _tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+        assert_eq!(
+            fixture.state.discoveries.load(Ordering::SeqCst),
+            expected,
+            "{version} inventories at startup"
+        );
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn startup_selects_certificate_resources_in_different_versions() {
+    for (trust_version, request_version) in [("v1", "v1beta1"), ("v1beta1", "v1")] {
+        let fixture = KubeFixture::with_discovery(
+            CertificateDiscovery {
+                trust_version: Some(trust_version),
+                request_version: Some(request_version),
+                refuse_stable: false,
+            },
+            0,
+        )
+        .await;
+        let _tunnel = KubeTunnel::connect(fixture.client.clone())
+            .await
+            .expect("create tunnel with split versions");
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn startup_refuses_a_missing_certificate_request_resource_but_kubectl_does_not_need_it() {
+    use ganja_teammate_cloud::provisioner::substrate::kubectl::KubectlTunnel;
+
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1"),
+            request_version: None,
+            refuse_stable: false,
+        },
+        0,
+    )
+    .await;
+    let error =
+        KubeTunnel::connect(fixture.client.clone()).await.expect_err("no issuance resource");
+    assert!(error.to_string().contains("router certificate"));
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
+    let _tunnel = KubectlTunnel::connect(
+        fixture.client.clone(),
+        "/operator/kubectl".into(),
+        "/operator/kubeconfig".into(),
+        None,
+        "api",
+    )
+    .await
+    .expect("kubectl requires only serving trust");
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn startup_does_not_fall_back_to_beta_after_stable_discovery_is_refused() {
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1beta1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: true,
+        },
+        0,
+    )
+    .await;
+    let error =
+        KubeTunnel::connect(fixture.client.clone()).await.expect_err("forbidden is not missing");
+    assert!(error.to_string().contains("certificate discovery"));
+    assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
 }
 
 async fn actor_tunnel() -> (KubeFixture, KubeTunnel) {
