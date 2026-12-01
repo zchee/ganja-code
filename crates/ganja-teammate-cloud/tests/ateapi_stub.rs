@@ -996,6 +996,78 @@ async fn a_cached_route_with_failed_tls_is_replaced_before_connect() {
     fixture.assert_routing_counts((2, 2, 3), (2, 2));
 }
 
+#[tokio::test(start_paused = true)]
+async fn actor_route_decision_events_carry_only_the_service_name() {
+    use tracing::field::{Field, Visit};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    #[derive(Default)]
+    struct Fields(BTreeMap<String, String>);
+
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<Fields>>>);
+
+    impl<S: Subscriber> Layer<S> for Capture {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let metadata = event.metadata();
+            if metadata.target() == "ganja_teammate_cloud::provisioner::substrate::kube"
+                && *metadata.level() == Level::DEBUG
+            {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0.lock().expect("route decision capture").push(fields);
+            }
+        }
+    }
+
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    let capture = Capture::default();
+    async {
+        exchange_actor(&tunnel).await;
+        exchange_actor(&tunnel).await;
+        fixture
+            .set_router_behavior("router-1", RouterBehavior { gone: true, ..Default::default() });
+        exchange_actor(&tunnel).await;
+    }
+    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+    .await;
+    fixture.assert_routing_counts((2, 2, 4), (3, 3));
+
+    let events = capture.0.lock().expect("captured route decisions");
+    let expected = [
+        "actor route resolved",
+        "actor route cached",
+        "actor route cached",
+        "actor route invalidated",
+        "actor route resolved",
+        "second actor route dial",
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (event, message) in events.iter().zip(expected) {
+        assert_eq!(
+            event.0,
+            BTreeMap::from([
+                ("message".to_owned(), message.to_owned()),
+                ("service".to_owned(), "atenet-router".to_owned()),
+            ]),
+            "a route decision must carry no other fields",
+        );
+    }
+}
+
 async fn assert_connect_failure_invalidates_without_retry(reply: &'static [u8]) {
     let _clock = inhibit_clock_auto_advance().await;
     let (fixture, tunnel) = actor_tunnel().await;
