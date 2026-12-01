@@ -152,10 +152,19 @@ impl SubstrateProvisioner {
 
     /// Starts the configured tunnel for a caller that already has a Kubernetes client.
     ///
-    /// [`Self::connect`] delegates here after loading the operator configuration and building its client.
+    /// [`Self::connect`] delegates here after loading and validating settings, reading
+    /// kubeconfig and selecting its context, disallowing `insecure-skip-tls-verify`,
+    /// requiring an HTTPS server and nonempty `GANJA_CLOUD_PASSWORD`, and building the client.
+    /// Callers supplying their own client must enforce those two kubeconfig TLS checks;
+    /// this constructor does not repeat them.
+    ///
+    /// Before requesting the bearer or serving trust, this constructor validates the
+    /// settings and checks the service names in in-process mode. Kubectl mode requires
+    /// an explicit absolute executable and the `atenet-router` router service.
     ///
     /// # Errors
-    /// Refuses invalid settings, unavailable identities, missing serving trust, or a failed local bind.
+    /// Refuses invalid settings or endpoint credentials, unavailable identities, missing
+    /// serving trust, or a failed local bind.
     pub async fn with_kubernetes_client(
         settings: Settings,
         username: String,

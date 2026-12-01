@@ -40,8 +40,8 @@ const TOKEN_CANARY: &str = "synthetic-ateapi-bearer-canary";
 enum CertificateEvent {
     Created(String),
     Pending(String),
-    Cancelled(String, std::time::Instant),
-    DeleteReceived(String, std::time::Instant),
+    Cancelled(String),
+    DeleteReceived(String),
     Removed(String, bool),
 }
 
@@ -91,6 +91,7 @@ struct KubeState {
     discovery: CertificateDiscovery,
     bearer_pause: Mutex<Option<Pause>>,
     discovery_pause: Mutex<Option<Pause>>,
+    beta_discovery_pause: Mutex<Option<Pause>>,
     create_pause: Mutex<Option<Pause>>,
     pending_reads: AtomicUsize,
     status_reads: Mutex<Vec<tokio::time::Instant>>,
@@ -150,6 +151,7 @@ impl KubeFixture {
             discovery,
             bearer_pause: Mutex::new(None),
             discovery_pause: Mutex::new(None),
+            beta_discovery_pause: Mutex::new(None),
             create_pause: Mutex::new(None),
             pending_reads: AtomicUsize::new(0),
             status_reads: Mutex::new(Vec::new()),
@@ -353,7 +355,9 @@ async fn kube_request(
     let has_requests = state.discovery.request_version == Some(version);
     if resource_path.is_empty() {
         state.discoveries.fetch_add(1, Ordering::SeqCst);
-        let pause = state.discovery_pause.lock().expect("discovery pause lock").take();
+        let pause =
+            if version == "v1beta1" { &state.beta_discovery_pause } else { &state.discovery_pause };
+        let pause = pause.lock().expect("discovery pause lock").take();
         if let Some(pause) = pause {
             pause.wait().await;
         }
@@ -455,10 +459,9 @@ async fn kube_request(
         return object.map(|object| (StatusCode::OK, Json(object))).unwrap_or_else(missing);
     }
     if method == Method::DELETE {
-        state.certificate_events.send_modify(|events| {
-            events
-                .push(CertificateEvent::DeleteReceived(name.to_owned(), std::time::Instant::now()));
-        });
+        state
+            .certificate_events
+            .send_modify(|events| events.push(CertificateEvent::DeleteReceived(name.to_owned())));
         let removed = state.objects.lock().expect("objects lock").remove(name).is_some();
         state
             .certificate_events
@@ -589,22 +592,18 @@ async fn cancelled_issuance_deletes_the_request_without_waiting_for_the_signer()
         unreachable!("wait selected a pending request");
     };
     assert!(fixture.state.objects.lock().expect("objects lock").contains_key(&name));
-    let cancelled_at = std::time::Instant::now();
-    fixture
-        .state
-        .certificate_events
-        .send_modify(|events| events.push(CertificateEvent::Cancelled(name.clone(), cancelled_at)));
+    let cancelled = CertificateEvent::Cancelled(name.clone());
+    let deleted = CertificateEvent::DeleteReceived(name.clone());
+    fixture.state.certificate_events.send_modify(|events| events.push(cancelled.clone()));
     drop(connect);
-    let deleted = fixture
-        .wait_for_certificate_event(|event| matches!(event, CertificateEvent::DeleteReceived(deleted, _) if deleted == &name))
-        .await;
-    let CertificateEvent::DeleteReceived(_, received_at) = deleted else {
-        unreachable!("wait selected a delete request");
-    };
-    assert!(received_at >= cancelled_at, "cleanup must follow cancellation");
     fixture
         .wait_for_certificate_event(|event| *event == CertificateEvent::Removed(name.clone(), true))
         .await;
+    let events = fixture.state.certificate_events.borrow();
+    let cancelled_at =
+        events.iter().position(|event| *event == cancelled).expect("cancellation recorded");
+    let deleted_at = events.iter().position(|event| *event == deleted).expect("delete recorded");
+    assert!(cancelled_at < deleted_at, "cleanup must follow cancellation: {events:?}");
     assert!(
         fixture.state.objects.lock().expect("objects lock").is_empty(),
         "request remains after cleanup; events: {:?}",
@@ -1028,19 +1027,32 @@ async fn a_trust_failure_is_held_until_the_bearer_succeeds() {
     assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn cancelling_before_create_drops_the_requests_without_scheduling_cleanup() {
-    let fixture = KubeFixture::start("v1", 0).await;
-    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
-    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_before_create_drops_issuance_discovery_without_scheduling_cleanup() {
+    // Trust uses v1, so only issuance can enter the held beta discovery.
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: false,
+        },
+        0,
+    )
+    .await;
+    let (discovery, release_discovery) = pause_request(&fixture.state.beta_discovery_pause);
     let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
-    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
-    drop(bearer);
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before issuance discovery: {result:?}"),
+        () = discovery.entered("issuance discovery held") => {}
+    }
     drop(discovery);
-    drop(startup);
 
-    assert_eq!(release_bearer.receiver_count(), 0);
-    assert_eq!(release_discovery.receiver_count(), 0);
+    // Spawn registers a task immediately even though it cannot run on this thread yet.
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let tasks = metrics.num_alive_tasks();
+    drop(startup);
+    assert_eq!(metrics.num_alive_tasks(), tasks, "cancellation spawned a task before create");
+    assert_eq!(release_discovery.receiver_count(), 0, "issuance discovery was dropped");
     assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.state.deletes.load(Ordering::SeqCst), 0);
     assert!(fixture.state.certificate_events.borrow().is_empty());

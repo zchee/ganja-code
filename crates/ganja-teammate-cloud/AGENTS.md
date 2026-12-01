@@ -60,12 +60,12 @@ unsupported; snapshot fields and cursor ordering cannot identify one.
 
 `src/provisioner/substrate/` talks to the installed Agent Substrate release.
 
-- The wire is a verbatim v1.0.0 `ateapi.proto` plus Rust from `buf.gen.yaml`'s pinned plugins.
+- The checked-in wire is a verbatim v1.0.0 `ateapi.proto` plus Rust from `buf.gen.yaml`'s pinned plugins.
   Hash and regenerate-and-compare tests refuse drift; `buf generate` rewrites, not hand edits.
 - Separate credential boundaries: the `ate-users/ganja` TokenRequest bearer (audience
   `api.ate-system.svc`) goes only to ateapi. A locally keyed PodCertificateRequest certificate
-  for `atenet-client` admits the router mTLS CONNECT. Neither the control bearer nor the router
-  key enters an Actor. The template installs the worker Basic password in the Actor; it travels
+  for `atenet-client` admits the router mTLS CONNECT. Neither the control bearer nor the router client key
+  enters an Actor. The template installs the worker Basic password in the Actor; it travels
   inside the tunnel. Credentials stay out of ganja's logs, mail and errors under the shipped
   `info` and `info,ganja=debug` filters. Third-party HTTP/Kubernetes debug is unsupported:
   those targets can print remote response bodies containing credentials.
@@ -76,7 +76,7 @@ unsupported; snapshot fields and cursor ordering cannot identify one.
 - After configuration checks, startup overlaps the control bearer request and read-only serving-trust discovery.
   Bearer failure drops discovery; only bearer success lets the trust result be used or its error returned.
   After both succeed, in-process startup reuses each discovered certificate API inventory for issuance
-  (one read on stable, two on beta-only); renewal discovers afresh. Kubectl needs no issuance resource.
+  (one read when both are on stable, two on beta-only); renewal discovers afresh. Kubectl needs no issuance resource.
   Issuance reads status immediately, then waits 100, 200, 400, then 500 ms after pending reads only.
   Cancellation after create starts triggers bounded, best-effort deletion even without a create reply.
 - The in-process kube tunnel caches the actor router route for 3 s; it resolves the control route on every new connection.
