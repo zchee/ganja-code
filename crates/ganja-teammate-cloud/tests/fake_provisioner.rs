@@ -1858,6 +1858,42 @@ async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt()
 }
 
 #[tokio::test]
+async fn a_worker_that_ignores_the_bound_still_triggers_fallback_for_an_empty_suffix() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    hosted.server.ignore_message_after();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("retained history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let first_turn_end = hosted
+        .storage
+        .load_transcript(&hosted.session)
+        .expect("transcript")
+        .pop()
+        .expect("finished first turn")
+        .id;
+
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3)]);
+
+    hosted.cut_back_after(&first_turn_end);
+    hosted.send("third request");
+    hosted.wait_suspended(3).await;
+    assert_eq!(
+        hosted.message_request_counts(),
+        [Some(1), Some(3), Some(3), Some(3)],
+        "the unbounded reply is filtered to empty locally, so the full read follows it"
+    );
+    assert_eq!(hosted.prompts(), 3);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_launch_health_gap_does_not_disable_the_first_suspend() {
     let hosted = Hosted::new().await;
     hosted.server.reply_next("/global/health", 502);
