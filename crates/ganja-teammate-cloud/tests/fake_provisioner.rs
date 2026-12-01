@@ -815,16 +815,22 @@ async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
     hosted.start().await;
     hosted.wait_suspended(1).await;
     let requests = hosted.server.requests();
-    let prompt = requests
+    let message_path = format!("/session/{}/message", hosted.session.as_str());
+    let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let reads: Vec<_> = requests
         .iter()
-        .position(|request| request.method == "POST" && request.path.ends_with("/prompt_async"))
-        .expect("prompt request");
-    let reads: Vec<_> = requests[..prompt]
-        .iter()
-        .filter(|request| request.method == "GET" && request.path.ends_with("/message"))
+        .enumerate()
+        .filter(|(_, request)| request.method == "GET" && request.path == message_path)
         .collect();
-    assert_eq!(reads.len(), 1, "message-list requests before the prompt");
-    assert_eq!(reads[0].message_records, Some(3), "message records returned before the prompt");
+    let prompts: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.method == "POST" && request.path == prompt_path)
+        .collect();
+    assert_eq!(reads.len(), 1, "message-list requests during the turn");
+    assert_eq!(prompts.len(), 1, "prompt requests during the turn");
+    assert!(reads[0].0 < prompts[0].0, "message-list request precedes the prompt");
+    assert_eq!(reads[0].1.message_records, Some(3), "message records returned before the prompt");
     hosted.close().await;
 }
 
