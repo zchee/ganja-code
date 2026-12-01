@@ -1941,6 +1941,45 @@ async fn a_turn_that_loses_the_idle_compare_and_set_earns_no_suspend_debt() {
     assert_eq!(fixture.suspends(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_held_receipt_cannot_force_quiesce_before_its_full_observation_period() {
+    let fixture = Fixture::new().await;
+    let inbox = fixture.member.spec.inbox();
+    mailbox::seed(&inbox).expect("member inbox");
+    let (release, holder) = hold_inbox(inbox.clone());
+    let mut debt = Some(fixture.member.phase_epoch());
+    let mut observation =
+        std::pin::pin!(fixture.member.observe_io(Payload::prune(inbox, &[]), Some(&mut debt)));
+    let started = Instant::now();
+    assert!(futures::poll!(observation.as_mut()).is_pending());
+    wait_local_call(&fixture.member, "prune").await;
+    let receipt = fixture.member.inbound.watch("prune");
+    assert_eq!(receipt.snapshot().observation_budget, Some(Duration::from_millis(250)));
+
+    // Await a registered timer checkpoint, then poll the receipt in this task
+    // so the negative assertion does not race the runtime's ready queue.
+    let mut checkpoint =
+        tokio::time::interval_at(started + Duration::from_millis(248), Duration::from_millis(2));
+    assert!(futures::poll!(futures::future::poll_fn(|cx| checkpoint.poll_tick(cx))).is_pending());
+    tokio::time::advance(Duration::from_millis(249)).await;
+    checkpoint.tick().await;
+    assert!(futures::poll!(observation.as_mut()).is_pending());
+    assert_eq!(receipt.snapshot().observation, None);
+    assert_eq!(fixture.suspends(), 0);
+    assert_eq!(fixture.member.phase(), Phase::Idle);
+
+    assert!(futures::poll!(futures::future::poll_fn(|cx| checkpoint.poll_tick(cx))).is_pending());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    checkpoint.tick().await;
+    assert!(futures::poll!(observation.as_mut()).is_pending(), "same prune is still held");
+    assert_eq!(receipt.snapshot().observation, Some("Late"));
+    assert_eq!(fixture.suspends(), 1);
+    assert_eq!(fixture.member.phase(), Phase::Suspended);
+    release.send(()).expect("release prune");
+    holder.join().expect("inbox lock holder joins");
+    assert!(matches!(observation.await, Some(Value::Prune(Ok(_)))));
+}
+
 #[tokio::test]
 async fn a_healthy_stream_is_actively_ended_before_suspend() {
     let fixture = Fixture::new().await;
