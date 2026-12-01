@@ -1171,3 +1171,38 @@ Pinned by: `crates/ganja-cli/src/completions_tests.rs`
 (`completions_prints_only_the_script_and_leaves_no_log_directory`,
 `completions_ends_quietly_when_its_reader_stops_reading`,
 `completions_refuses_a_shell_it_has_no_script_for`)
+
+## D593 — reuse the in-process actor router route for three seconds (2026-12-01)
+
+Crate: ganja-teammate-cloud
+Amends: none
+
+The in-process actor tunnel retains one resolved pod name and target port for
+its router Service in `ate-system` on service port 8444. A monotonic three-second
+lifetime starts when resolution finishes; hits do not extend it. One caller
+runs the Service GET and Pod LIST at a time. Others wait only for resolution,
+not for the port-forward, TLS, or CONNECT. Failed or cancelled resolutions are
+not shared. Each physical control connection still resolves its own route;
+the kubectl actor transport does not use this cache.
+
+An unsuccessful dial, including one dropped or timed out, invalidates only the
+generation it used. A port-forward or TLS failure permits one second dial only
+if the first used a route resolved by another call. The second takes the
+installed route if it is still valid, or resolves through the same queue. The
+first attempt to write CONNECT ends retry eligibility: the tunnel sends at
+most one CONNECT line, and the ingress sends the inner request at most once.
+Once CONNECT succeeds, inner request or response failures do not invalidate
+the route. All waits fall within the caller's existing deadline.
+
+The two Kubernetes lookups per actor connection become zero on a hit; each
+connection still has a port-forward and mTLS CONNECT. Rejected: multiplexed
+long-lived actor tunnels, because an idle tunnel conflicts with suspend fencing;
+and a watch-based cache here, because the installed role does not grant watch.
+
+Accepted residual risk: a stale pod can accept the port-forward and TLS but
+refuse or drop CONNECT. The ingress then returns the same bare failure and an
+ordinary request latches uncertain. A stalled attempt can leave too little time
+for repair. Either can occur during replacement even with one router replica.
+The cache identifies the pod by name rather than UID, so an unexpired entry
+can name a replacement pod; a dial to that replacement must pass the same
+router TLS verification before CONNECT.

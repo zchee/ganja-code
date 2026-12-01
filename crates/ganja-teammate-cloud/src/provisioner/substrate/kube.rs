@@ -1,6 +1,7 @@
 //! Kubernetes service forwarding and serving trust for both tunnel modes.
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
@@ -14,6 +15,7 @@ use kube::api::{ApiResource, DynamicObject, ListParams, Portforwarder};
 use kube::{Api, Client, ResourceExt};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::time::Instant;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tower_service::Service as TowerService;
 
@@ -33,6 +35,86 @@ pub fn client_from_config(config: ::kube::Config) -> Result<Client, ProvisionErr
 const SYSTEM_NAMESPACE: &str = "ate-system";
 const API_NAME: &str = "api.ate-system.svc";
 const ROUTER_NAME: &str = "atenet-router.ate-system.svc";
+const ACTOR_PORT: i32 = 8444;
+const ROUTE_LIFETIME: Duration = Duration::from_secs(3);
+
+struct ServiceRoute {
+    pod: String,
+    port: u16,
+}
+
+struct CachedRoute {
+    route: ServiceRoute,
+    expires: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct RouteState {
+    installed: Option<Arc<CachedRoute>>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct RouteCache {
+    // The state lock never spans a lookup or a dial. Only misses join the resolution queue.
+    state: Mutex<RouteState>,
+    resolve: tokio::sync::Mutex<()>,
+}
+
+impl RouteCache {
+    fn state(&self) -> MutexGuard<'_, RouteState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current(&self) -> Option<Arc<CachedRoute>> {
+        self.state()
+            .installed
+            .as_ref()
+            .filter(|entry| Instant::now() < entry.expires)
+            .map(Arc::clone)
+    }
+
+    fn install(&self, route: ServiceRoute) -> Arc<CachedRoute> {
+        let mut state = self.state();
+        state.generation = state.generation.checked_add(1).expect("route generations exhausted");
+        let entry = Arc::new(CachedRoute {
+            route,
+            expires: Instant::now() + ROUTE_LIFETIME,
+            generation: state.generation,
+        });
+        state.installed = Some(Arc::clone(&entry));
+        entry
+    }
+}
+
+struct RouteDial<'a> {
+    cache: &'a RouteCache,
+    service: &'a str,
+    generation: u64,
+    connected: bool,
+}
+
+impl Drop for RouteDial<'_> {
+    fn drop(&mut self) {
+        if self.connected {
+            return;
+        }
+        // Cancellation bypasses error handlers, but must not leave the failed route installed.
+        let invalidated = {
+            let mut state = self.cache.state();
+            let matches =
+                state.installed.as_ref().is_some_and(|entry| entry.generation == self.generation);
+            if matches {
+                state.installed = None;
+            }
+            matches
+        };
+        if invalidated {
+            tracing::debug!(service = self.service, "actor route invalidated");
+        }
+    }
+}
 
 /// In-process service port-forwards, with separate router mutual TLS.
 pub struct KubeTunnel {
@@ -40,6 +122,8 @@ pub struct KubeTunnel {
     channel: Channel,
     identity: RouterIdentity,
     router_service: String,
+    // One immutable key: SYSTEM_NAMESPACE, router_service, ACTOR_PORT.
+    actor_route: RouteCache,
 }
 
 impl fmt::Debug for KubeTunnel {
@@ -70,7 +154,25 @@ impl KubeTunnel {
         let trust = serving_trust(&client).await?;
         let channel = control_channel(client.clone(), &trust, api_service).await?;
         let identity = RouterIdentity::new(client.clone(), trust).await?;
-        Ok(Self { client, channel, identity, router_service: router_service.to_owned() })
+        Ok(Self {
+            client,
+            channel,
+            identity,
+            router_service: router_service.to_owned(),
+            actor_route: RouteCache::default(),
+        })
+    }
+
+    async fn actor_route(&self) -> Result<(Arc<CachedRoute>, bool), ProvisionError> {
+        if let Some(route) = self.actor_route.current() {
+            return Ok((route, false));
+        }
+        let _resolving = self.actor_route.resolve.lock().await;
+        if let Some(route) = self.actor_route.current() {
+            return Ok((route, false));
+        }
+        let route = resolve_service(&self.client, &self.router_service, ACTOR_PORT).await?;
+        Ok((self.actor_route.install(route), true))
     }
 }
 
@@ -81,17 +183,48 @@ impl Tunnel for KubeTunnel {
     }
 
     async fn actor(&self, actor: &ObjectRef) -> Result<TunnelIo, ProvisionError> {
-        let config = self.identity.config().await?;
-        let stream = forward_service(self.client.clone(), &self.router_service, 8444).await?;
-        let tls = tokio_rustls::TlsConnector::from(config)
-            .connect(
-                ServerName::try_from(ROUTER_NAME)
-                    .map_err(|_| failure("router name", ProvisionErrorKind::Refused))?,
-                stream,
-            )
-            .await
-            .map_err(|_| failure("router TLS", ProvisionErrorKind::Refused))?;
-        connect_actor(Box::new(tls), actor).await
+        let connector = tokio_rustls::TlsConnector::from(self.identity.config().await?);
+        let server_name = ServerName::try_from(ROUTER_NAME)
+            .map_err(|_| failure("router name", ProvisionErrorKind::Refused))?;
+        let mut retried = false;
+        loop {
+            let (route, resolved_here) = self.actor_route().await?;
+            let service = self.router_service.as_str();
+            if resolved_here {
+                tracing::debug!(service, "actor route resolved");
+            } else {
+                tracing::debug!(service, "actor route cached");
+            }
+            if retried {
+                tracing::debug!(service, "second actor route dial");
+            }
+            let mut dial = RouteDial {
+                cache: &self.actor_route,
+                service,
+                generation: route.generation,
+                connected: false,
+            };
+            let transport = async {
+                let stream = forward_route(&self.client, &route.route).await?;
+                connector
+                    .connect(server_name.clone(), stream)
+                    .await
+                    .map_err(|_| failure("router TLS", ProvisionErrorKind::Refused))
+            }
+            .await;
+            let tls = match transport {
+                Ok(tls) => tls,
+                Err(_) if !retried && !resolved_here => {
+                    retried = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // After attempting CONNECT, a retry could deliver a second wake to the actor.
+            let stream = connect_actor(Box::new(tls), actor).await?;
+            dial.connected = true;
+            return Ok(stream);
+        }
     }
 }
 
@@ -127,7 +260,7 @@ impl TowerService<http::Uri> for KubeConnector {
     fn call(&mut self, _uri: http::Uri) -> Self::Future {
         let client = self.0.clone();
         let service = self.1.clone();
-        Box::pin(async move { forward_service(client, &service, 443).await.map(TokioIo::new) })
+        Box::pin(async move { forward_service(&client, &service, 443).await.map(TokioIo::new) })
     }
 }
 
@@ -195,10 +328,19 @@ pub(super) async fn serving_trust(client: &Client) -> Result<Vec<u8>, ProvisionE
 }
 
 async fn forward_service(
-    client: Client,
+    client: &Client,
     name: &str,
     port: i32,
 ) -> Result<TunnelIo, ProvisionError> {
+    let route = resolve_service(client, name, port).await?;
+    forward_route(client, &route).await
+}
+
+async fn resolve_service(
+    client: &Client,
+    name: &str,
+    port: i32,
+) -> Result<ServiceRoute, ProvisionError> {
     let services: Api<Service> = Api::namespaced(client.clone(), SYSTEM_NAMESPACE);
     let service = services
         .get(name)
@@ -220,7 +362,7 @@ async fn forward_service(
         .into_iter()
         .find(|entry| entry.port == port)
         .ok_or_else(|| failure("service port", ProvisionErrorKind::Refused))?;
-    let pods: Api<Pod> = Api::namespaced(client, SYSTEM_NAMESPACE);
+    let pods: Api<Pod> = Api::namespaced(client.clone(), SYSTEM_NAMESPACE);
     let pod = pods
         .list(&ListParams::default().labels(&selector))
         .await
@@ -255,12 +397,17 @@ async fn forward_service(
         .ok()
         .filter(|port| *port > 0)
         .ok_or_else(|| failure("pod port", ProvisionErrorKind::Refused))?;
+    Ok(ServiceRoute { pod: pod.name_any(), port })
+}
+
+async fn forward_route(client: &Client, route: &ServiceRoute) -> Result<TunnelIo, ProvisionError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), SYSTEM_NAMESPACE);
     let mut forward = pods
-        .portforward(&pod.name_any(), &[port])
+        .portforward(&route.pod, &[route.port])
         .await
         .map_err(|_| failure("port forward", ProvisionErrorKind::Transient))?;
     let stream = forward
-        .take_stream(port)
+        .take_stream(route.port)
         .ok_or_else(|| failure("port forward", ProvisionErrorKind::Transient))?;
     Ok(Box::new(ForwardedIo { stream, forward }))
 }
