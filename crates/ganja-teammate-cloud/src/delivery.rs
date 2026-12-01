@@ -53,9 +53,10 @@ impl Payload {
             Self::Prune { path, bytes, .. } => path.as_os_str().len() + bytes,
             Self::Write { path, envelope } => {
                 let mut counter = ByteCounter(0);
-                path.as_os_str().len()
-                    + serde_json::to_writer(&mut counter, envelope)
-                        .map_or(usize::MAX / 2, |()| counter.0)
+                path.as_os_str().len().saturating_add(
+                    serde_json::to_writer(&mut counter, envelope)
+                        .map_or(usize::MAX / 2, |()| counter.0),
+                )
             }
         }
     }
@@ -90,7 +91,7 @@ struct ByteCounter(usize);
 
 impl Write for ByteCounter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
+        self.0 = self.0.saturating_add(bytes.len());
         Ok(bytes.len())
     }
 
