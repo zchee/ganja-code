@@ -1300,22 +1300,44 @@ async fn inspection_that_observes_an_outside_transition_voids_old_suspend_debt()
     assert_owner_transition_survives_lookahead(Lookahead::Empty, true, false, false).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn a_bare_502_on_an_accepted_prompt_reports_uncertainty_before_the_next_turn_finishes() {
+async fn a_bare_502_on_an_accepted_prompt_reports_uncertainty_before_waiting_on_the_extra_read() {
+    let (delivery, _log_scope) = ganja_testkit::LogCapture::install(tracing::Level::DEBUG);
     let hosted = Hosted::new().await;
     let path = format!("/session/{}/prompt_async", hosted.session.as_str());
     let first = hosted.server.hold_next_response(&path, 502);
     let second = hosted.server.hold_next(&path);
-    hosted.start_with_queue(&["second request"]).await;
+    hosted.start().await;
     hosted.wait_for("first request reaches the router", || hosted.prompts() == 1).await;
+    hosted.send("second request");
+    let queued = std::fs::read(hosted.inbox()).expect("saved turn row");
+    let mut read = HeldInbox::install(hosted.inbox());
+    let clock = ManualClock::pause();
     first.notify_one();
-    hosted.wait_for("second prompt enters its hold", || hosted.prompts() == 2).await;
+    read.wait_paired().await;
     hosted
-        .wait_for("first turn reports the latch without quiescing", || {
+        .wait_for("first turn reports the latch before the read completes", || {
             hosted.mail_containing("earlier request") == 1
         })
         .await;
+    let log = delivery.logged();
+    let admitted: Vec<_> =
+        log.lines().filter(|line| line.contains("cloud delivery admitted")).collect();
+    let read_admission = admitted
+        .iter()
+        .rposition(|line| line.contains("kind=\"read\""))
+        .expect("extra read admitted");
+    assert_eq!(
+        admitted[..read_admission].iter().filter(|line| line.contains("kind=\"write\"")).count(),
+        3,
+        "reply, idle, and uncertainty notice all precede the extra read: {log}"
+    );
     assert_eq!(hosted.suspends(), 0);
+    assert_eq!(hosted.prompts(), 1, "FIFO still holds the extra read");
+    read.finish(queued.clone(), &queued);
+    drop(clock);
+    hosted.wait_for("second prompt enters its hold", || hosted.prompts() == 2).await;
     second.notify_one();
     hosted.wait_idle(2).await;
     assert_eq!(hosted.mail_containing("earlier request"), 1);
