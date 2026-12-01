@@ -242,7 +242,7 @@ pub struct WorkerRequest {
     /// Control-plane state when the request was admitted.
     pub state: WorkerState,
     /// Number of records returned by a successful message-list response.
-    /// Remains `None` unless counting is enabled.
+    /// Remains `None` unless [`FakeServer::count_message_records`] was called.
     pub message_records: Option<usize>,
     headers: axum::http::HeaderMap,
 }
