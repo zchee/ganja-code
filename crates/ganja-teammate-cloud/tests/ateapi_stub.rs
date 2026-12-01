@@ -573,25 +573,32 @@ async fn an_actor_connection_resolves_the_service_and_pod_before_forwarding() {
     let fixture = KubeFixture::start("v1", 0).await;
     fixture.state.router_enabled.store(true, Ordering::SeqCst);
     let tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+    let before_service = fixture.state.service_lookups.load(Ordering::SeqCst);
+    let before_pods = fixture.state.pod_lookups.load(Ordering::SeqCst);
+    let before_forwards = fixture.state.port_forwards.load(Ordering::SeqCst);
     let actor = ObjectRef { atespace: "ganja".to_owned(), name: "worker".to_owned() };
-    let mut stream = tunnel.actor(&actor).await.expect("connect actor");
-    let mut prefix = [0; 8];
-    stream.read_exact(&mut prefix).await.expect("read prefix");
-    stream.write_all(b"inner").await.expect("send request");
-    let mut response = [0; 5];
-    stream.read_exact(&mut response).await.expect("read response");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tunnel.actor(&actor).await.expect("connect actor");
+        let mut prefix = [0; 8];
+        stream.read_exact(&mut prefix).await.expect("read prefix");
+        stream.write_all(b"inner").await.expect("send request");
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).await.expect("read response");
+    })
+    .await
+    .expect("actor exchange completes");
     assert_eq!(
-        fixture.state.service_lookups.load(Ordering::SeqCst),
+        fixture.state.service_lookups.load(Ordering::SeqCst) - before_service,
         1,
         "service GETs per actor connection"
     );
     assert_eq!(
-        fixture.state.pod_lookups.load(Ordering::SeqCst),
+        fixture.state.pod_lookups.load(Ordering::SeqCst) - before_pods,
         1,
         "pod LISTs per actor connection"
     );
     assert_eq!(
-        fixture.state.port_forwards.load(Ordering::SeqCst),
+        fixture.state.port_forwards.load(Ordering::SeqCst) - before_forwards,
         1,
         "port-forward upgrades per actor connection"
     );
