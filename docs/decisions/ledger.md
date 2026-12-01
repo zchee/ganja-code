@@ -1217,27 +1217,39 @@ order, with shutdown taking priority over every row in that snapshot. After a
 successful turn it keeps the worker running if the snapshot still has a row
 that starts another turn. When it reaches the end, it reads the inbox once more
 and takes queued turns or shutdown without sleeping first. An empty, failed, or
-control-only read ends the burst; the next ordinary poll handles any unread
-control rows. There is no idle linger. The request fence and permanent
-uncertainty latch still apply, and the member reports the latch once even if it
-does not quiesce between turns.
+control-only read ends the burst; unread control rows stay for the ordinary
+poll. A failed or unsubmitted prune ends processing of that snapshot and
+settles any pending suspend before the ordinary poll. There is no idle linger.
+The request fence and permanent uncertainty latch still apply. The member
+queues the uncertainty notice once on a best-effort basis, even if it does not
+quiesce between turns.
 
 An automatic suspend is owed only when the successful turn still owns the move
 from `Turning` to `Idle`. The member settles that debt before sleeping. It
-checks the saved phase epoch under the transition lock: an owner action or any
-other later phase write voids the debt. Cancellation, retirement, and selected
-shutdown void it too. A failed turn clears the debt and marks recovery required
-only if its last phase epoch still matches. If an owner transition won, the
-failure notice says whether a prompt was sent instead of claiming recovery is
-required. A stalled extra read, or a stalled control prune with no known turn
-remaining, can defer suspend for only one 250 ms receipt observation. The
-member then settles the debt and keeps waiting on the same receipt. The prune
-of a known queued turn never suspends the worker while the receipt is pending.
+checks the saved phase epoch under the transition lock: an owner action that
+writes a phase, or any other later phase write, voids the debt. Cancellation,
+retirement, and selected shutdown void it too. A failed turn always drops the
+debt. If the member is still active, it marks recovery required only if the
+turn's last phase epoch still matches. If an owner transition won, the notice
+says whether a prompt was sent instead of claiming recovery is required.
 
-The snapshot moves from every successful turn to the end of the burst. A lead
-that keeps sending messages faster than turns complete keeps the worker running
-and unsnapshotted for as long as it does so. Crashes or evictions can lose the
-burst's changes on the worker disk; pushed commits are unaffected.
+For a stalled extra read or a stalled control prune with no known turn
+remaining, the member waits one 250 ms receipt observation before it starts
+settling the debt. That interval does not bound quiescence itself. The member
+then keeps waiting on the same receipt. An unresolved extra read establishes
+nothing about its contents, including whether shutdown takes priority, until
+it completes. A pending prune of a known queued turn never triggers suspend.
+
+On the normal path, the automatic suspend attempt and its snapshot move from
+every successful turn to the end of the burst. While turn rows are observed and
+processable at the snapshot boundaries, and absent shutdown or another
+interruption, the member attempts no automatic suspend and takes no new
+suspend snapshot. A late extra read or a failed prune can still start
+quiescence. Crashes or evictions can lose the burst's changes on the worker
+disk; pushed commits are unaffected. In the loopback fixture with three
+turn-starting rows in one snapshot and all turns successful, confirmed
+suspends and between-turn resumes went from 3 and 2 to 1 and 0, excluding
+launch; those counts are not a production guarantee.
 
 Pinned by: `crates/ganja-teammate-cloud/tests/fake_provisioner.rs` and
 `crates/ganja-teammate-cloud/src/member_tests.rs`.
