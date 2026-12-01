@@ -246,6 +246,31 @@ async fn a_message_bound_returns_only_ids_that_sort_after_it() {
 }
 
 #[tokio::test]
+async fn empty_and_invalid_bounds_are_distinct_from_absent_and_literal_bounds() {
+    let messages = ["", "msg-a", "msg-c"].map(|id| {
+        let mut message = Message::user(id);
+        message.id = id.to_owned().into();
+        message
+    });
+    let fixture = fixture_with_history(Vec::new(), Registry::new(Vec::new()), &messages).await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let full = full.as_array().expect("unbounded transcript");
+    let ids: Vec<_> = full.iter().map(|message| message["id"].as_str().expect("id")).collect();
+    assert_eq!(ids, ["", "msg-a", "msg-c"]);
+
+    let (status, bounded) = get_json(&fixture, &format!("{path}?after=")).await;
+    assert_eq!(status, 200);
+    assert_eq!(bounded, serde_json::json!(full[1..]));
+
+    let (status, invalid) = get_json(&fixture, &format!("{path}?after=msg-z%ZZ")).await;
+    assert_eq!(status, 200);
+    assert_eq!(invalid, serde_json::json!(full));
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
 async fn a_message_bound_does_not_change_the_missing_session_refusal() {
     let fixture = history_fixture().await;
     let path = "/session/not-a-stored-session/message";
