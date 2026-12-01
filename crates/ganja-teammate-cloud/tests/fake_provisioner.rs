@@ -754,6 +754,32 @@ async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
 }
 
 #[tokio::test]
+async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
+    let hosted = Hosted::new().await;
+    for text in ["history one", "history two", "history three"] {
+        ganja_testkit::seed_message(
+            &hosted.storage,
+            &hosted.session,
+            &ganja_protocol::Message::user(text),
+        );
+    }
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let requests = hosted.server.requests();
+    let prompt = requests
+        .iter()
+        .position(|request| request.method == "POST" && request.path.ends_with("/prompt_async"))
+        .expect("prompt request");
+    let reads: Vec<_> = requests[..prompt]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.ends_with("/message"))
+        .collect();
+    assert_eq!(reads.len(), 1, "message-list requests before the prompt");
+    assert_eq!(reads[0].message_records, Some(3), "message records returned before the prompt");
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_launch_health_gap_does_not_disable_the_first_suspend() {
     let hosted = Hosted::new().await;
     hosted.server.reply_next("/global/health", 502);
