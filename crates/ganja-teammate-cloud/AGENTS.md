@@ -79,8 +79,8 @@ unsupported; snapshot fields and cursor ordering cannot identify one.
   `GANJA_CLOUD_PASSWORD` only, never a file key.
   Like the main configuration, location-only settings and the selected kubectl
   executable have no extra owner/mode check; the operator owns their permissions.
-- Both tunnels sit behind one seam: in-process kube port-forwards, or the
-  explicitly selected `tunnel = "kubectl"` running the released `kubectl ate proxy actor`
+- The in-process kube tunnel caches the actor router route for 3 s; it resolves the control route on every new connection.
+  The explicitly selected `tunnel = "kubectl"` uses the released `kubectl ate proxy actor`
   child. The latter requires an absolute executable path and `router_service = "atenet-router"`;
   it is not an automatic fallback. `--kubeconfig=...` and optional `--context=...`
   follow the plugin name; startup has a 120-second budget and bounded child reaping.
