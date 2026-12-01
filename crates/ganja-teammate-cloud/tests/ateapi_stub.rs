@@ -1073,6 +1073,64 @@ async fn cancelling_with_a_create_reply_held_still_deletes_the_request() {
     assert!(fixture.state.objects.lock().expect("objects lock").is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_certificate_issuance_backs_off_and_then_polls_at_the_cap() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    fixture.state.pending_reads.store(5, Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    let _provisioner = start_substrate(fixture.in_process_client(), TunnelMode::InProcess)
+        .await
+        .expect("signer issues after five pending reads");
+    let reads = fixture.state.status_reads.lock().expect("status reads lock");
+    assert_eq!(reads.first(), Some(&start), "the first status read is immediate");
+    assert_eq!(
+        reads.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<_>>(),
+        [100, 200, 400, 500, 500].map(Duration::from_millis),
+    );
+    assert_eq!(reads.last().copied(), Some(tokio::time::Instant::now()), "no wait after issuance");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_certificate_status_on_the_first_read_never_waits() {
+    for mode in [0, 1] {
+        let fixture = KubeFixture::start("v1", mode).await;
+        let start = tokio::time::Instant::now();
+        let result = start_substrate(fixture.in_process_client(), TunnelMode::InProcess).await;
+        if mode == 0 {
+            result.expect("signer issues immediately");
+        } else {
+            let error = result.expect_err("signer denies immediately");
+            assert!(error.to_string().contains("router certificate"));
+        }
+        let reads = fixture.state.status_reads.lock().expect("status reads lock");
+        assert_eq!(reads.as_slice(), &[start]);
+        assert_eq!(tokio::time::Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outer_startup_deadline_stops_pending_issuance_and_cleans_up() {
+    let fixture = KubeFixture::start("v1", 3).await;
+    let start = tokio::time::Instant::now();
+    let budget = Duration::from_millis(250);
+    tokio::time::timeout(
+        budget,
+        start_substrate(fixture.in_process_client(), TunnelMode::InProcess),
+    )
+    .await
+    .expect_err("outer deadline must expire before certificate issuance does");
+    assert_eq!(tokio::time::Instant::now(), start + budget);
+    assert_eq!(
+        fixture.state.status_reads.lock().expect("status reads lock").as_slice(),
+        &[start, start + Duration::from_millis(100)],
+    );
+    fixture
+        .wait_for_certificate_event(|event| matches!(event, CertificateEvent::Removed(_, true)))
+        .await;
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    assert!(fixture.state.objects.lock().expect("objects lock").is_empty());
+}
+
 async fn actor_tunnel() -> (KubeFixture, KubeTunnel) {
     let fixture = KubeFixture::start("v1", 0).await;
     fixture.state.router_enabled.store(true, Ordering::SeqCst);

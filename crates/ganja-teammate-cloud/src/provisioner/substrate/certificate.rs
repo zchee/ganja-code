@@ -161,6 +161,7 @@ async fn request(
     if object.name_any() != cleanup.name {
         return Err(refused());
     }
+    let mut poll_delay = Duration::from_millis(100);
     let chain = loop {
         let object = api.get(&cleanup.name).await.map_err(|_| refused())?;
         let status = &object.data["status"];
@@ -178,7 +179,9 @@ async fn request(
                 break status["certificateChain"].as_str().ok_or_else(refused)?.to_owned();
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Check promptly for fast issuance while preserving the long-run polling rate.
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(500));
     };
     // Drop always schedules deletion, including cancellation during polling.
     drop(cleanup);
