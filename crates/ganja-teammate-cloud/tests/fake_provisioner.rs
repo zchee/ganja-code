@@ -37,32 +37,52 @@ fn fixture(name: &str) -> (FakeProvisioner, WorkerSpec) {
 }
 
 #[cfg(unix)]
-async fn blocked_runner_read(
-    hosted: &Hosted,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
-    let name = MemberName::parse(&hosted.name).expect("name");
-    let inbox = hosted.root.inbox_path(&hosted.team, &name);
-    std::fs::remove_file(&inbox).expect("remove drained inbox");
-    assert!(
-        std::process::Command::new("/usr/bin/mkfifo")
-            .args(["-m", "600"])
-            .arg(&inbox)
-            .status()
-            .expect("mkfifo")
-            .success()
-    );
-    let (paired, paired_rx) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        let _writer = std::fs::OpenOptions::new().write(true).open(inbox).expect("FIFO paired");
-        paired.send(()).expect("paired signal");
-        released.recv().expect("release writer");
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(3), paired_rx)
-        .await
-        .expect("runner opens FIFO read-only")
-        .expect("paired");
-    (release, writer)
+struct HeldInbox {
+    paired: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<Vec<u8>>,
+    writer: std::thread::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl HeldInbox {
+    fn install(path: std::path::PathBuf) -> Self {
+        std::fs::remove_file(&path).expect("remove inbox before installing FIFO");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&path)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        let (paired, reader) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write as _;
+
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).expect("FIFO paired");
+            if paired.send(()).is_ok()
+                && let Ok(contents) = released.recv()
+            {
+                file.write_all(&contents).expect("deliver inbox contents");
+            }
+        });
+        Self { paired: reader, release, writer }
+    }
+
+    async fn wait_paired(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), &mut self.paired)
+            .await
+            .expect("runner opens FIFO read-only")
+            .expect("paired");
+    }
+}
+
+#[cfg(unix)]
+async fn blocked_runner_read(hosted: &Hosted) -> HeldInbox {
+    let mut inbox = HeldInbox::install(hosted.inbox());
+    inbox.wait_paired().await;
+    inbox
 }
 
 #[cfg(unix)]
@@ -72,7 +92,7 @@ async fn a_cloud_runner_exits_without_retaining_its_registry() {
     hosted.start().await;
     hosted.wait_finished().await;
     let weak = Arc::downgrade(&hosted.registry);
-    let (release, writer) = blocked_runner_read(&hosted).await;
+    let HeldInbox { release, writer, .. } = blocked_runner_read(&hosted).await;
     let worker = hosted.provisioner.worker(&hosted.name).expect("worker before deletion");
     tokio::time::timeout(std::time::Duration::from_secs(3), hosted.registry.shutdown())
         .await
@@ -81,7 +101,7 @@ async fn a_cloud_runner_exits_without_retaining_its_registry() {
     let Hosted { home, registry, door, server, .. } = hosted;
     drop((door, registry));
     assert!(weak.upgrade().is_none(), "blocked payload must not retain registry");
-    release.send(()).expect("release FIFO");
+    release.send(Vec::new()).expect("release FIFO");
     writer.join().expect("writer");
     server.close().await.expect("server close");
     drop(home);
@@ -97,7 +117,7 @@ fn the_process_exits_after_bounded_cloud_cleanup() {
             let hosted = Hosted::new().await;
             hosted.start().await;
             hosted.wait_finished().await;
-            let (release, writer) = blocked_runner_read(&hosted).await;
+            let HeldInbox { release, writer, .. } = blocked_runner_read(&hosted).await;
             std::mem::forget(release);
             drop(writer);
             let worker = hosted.provisioner.worker(&hosted.name).expect("worker before deletion");
@@ -612,10 +632,14 @@ impl Hosted {
         });
     }
 
-    fn send(&self, text: &str) {
+    fn inbox(&self) -> std::path::PathBuf {
         let name = MemberName::parse(&self.name).expect("member");
+        self.root.inbox_path(&self.team, &name)
+    }
+
+    fn send(&self, text: &str) {
         ganja_team::mailbox::write(
-            &self.root.inbox_path(&self.team, &name),
+            &self.inbox(),
             ganja_team::MailboxMessage::new("team-lead", text, ganja_team::record::now_iso8601()),
         )
         .expect("inbox delivery");
