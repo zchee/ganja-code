@@ -1615,35 +1615,34 @@ async fn a_stream_gap_inside_a_burst_is_reconciled_before_the_worker_suspends() 
 }
 
 #[tokio::test]
-async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
+async fn the_first_turn_reads_all_history_and_the_next_reads_only_the_suffix() {
     let hosted = Hosted::new().await;
     hosted.server.count_message_records();
-    for text in ["history one", "history two", "history three"] {
+    for _ in 0..200 {
         ganja_testkit::seed_message(
             &hosted.storage,
             &hosted.session,
-            &ganja_protocol::Message::user(text),
+            &ganja_protocol::Message::user("stored history"),
         );
     }
     hosted.start().await;
     hosted.wait_suspended(1).await;
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+
     let requests = hosted.server.requests();
     let message_path = format!("/session/{}/message", hosted.session.as_str());
     let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
-    let reads: Vec<_> = requests
+    let relevant: Vec<_> = requests
         .iter()
-        .enumerate()
-        .filter(|(_, request)| request.method == "GET" && request.path == message_path)
+        .filter(|request| request.path == message_path || request.path == prompt_path)
+        .map(|request| (request.method.as_str(), request.message_records))
         .collect();
-    let prompts: Vec<_> = requests
-        .iter()
-        .enumerate()
-        .filter(|(_, request)| request.method == "POST" && request.path == prompt_path)
-        .collect();
-    assert_eq!(reads.len(), 1, "message-list requests during the turn");
-    assert_eq!(prompts.len(), 1, "prompt requests during the turn");
-    assert!(reads[0].0 < prompts[0].0, "message-list request precedes the prompt");
-    assert_eq!(reads[0].1.message_records, Some(3), "message records returned before the prompt");
+    assert_eq!(
+        relevant,
+        [("GET", Some(200)), ("POST", None), ("GET", Some(2)), ("POST", None)],
+        "the two warm records are the first turn's user message and assistant reply"
+    );
     hosted.close().await;
 }
 

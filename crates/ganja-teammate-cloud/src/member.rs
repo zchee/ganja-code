@@ -231,9 +231,17 @@ impl CloudControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhaseEpoch(u64);
 
+#[derive(Clone, Default)]
+struct HistoryMark {
+    generation: u64,
+    last: Option<MessageId>,
+}
+
 struct PhaseVersion {
     phase: Phase,
     epoch: PhaseEpoch,
+    // A pre-prompt read must not publish a mark or take phase ownership over a revert.
+    history: HistoryMark,
 }
 
 impl PhaseVersion {
@@ -363,7 +371,11 @@ impl CloudMember {
             gate,
             transition: AsyncMutex::new(()),
             control_task: AsyncMutex::new(None),
-            phase: Mutex::new(PhaseVersion { phase: Phase::Creating, epoch: PhaseEpoch(0) }),
+            phase: Mutex::new(PhaseVersion {
+                phase: Phase::Creating,
+                epoch: PhaseEpoch(0),
+                history: HistoryMark::default(),
+            }),
             session: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             alive: AtomicBool::new(true),
@@ -1164,10 +1176,27 @@ impl CloudMember {
             resumed?;
             let client = self.client()?;
             let session = self.session()?;
-            let before = self.rest(client.messages(&session)).await?;
-            let last = before.last().map(|message| message.id.clone());
+            let history = {
+                let state = self.phase.lock().expect("member phase lock");
+                if state.epoch != epoch {
+                    return Err("worker phase changed before reading history");
+                }
+                state.history.clone()
+            };
+            let mut before = match &history.last {
+                Some(mark) => self.rest(client.messages_after(&session, mark)).await?,
+                None => self.rest(client.messages(&session)).await?,
+            };
+            let last = before.pop().map(|message| message.id).or(history.last);
+            {
+                let mut state = self.phase.lock().expect("member phase lock");
+                if state.history.generation != history.generation {
+                    return Err("worker history changed before the prompt");
+                }
+                state.history.last.clone_from(&last);
+                epoch = state.set(Phase::Prompting);
+            }
             let prompt_text = runner::envelope(from, text);
-            epoch = self.set_phase(Phase::Prompting);
             let prompt = async {
                 // Closed admission does not poll this future or send a prompt.
                 prompt_sent = true;
