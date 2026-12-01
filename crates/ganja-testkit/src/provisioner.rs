@@ -268,6 +268,7 @@ enum InitStep {
 #[derive(Default)]
 struct HttpScript {
     requests: Vec<WorkerRequest>,
+    count_message_records: bool,
     routes: VecDeque<(String, RouteStep)>,
     bootstrap: VecDeque<InitStep>,
     bootstrap_calls: usize,
@@ -341,6 +342,11 @@ impl FakeServer {
     /// Every routed request in arrival order, with redacting Debug output.
     pub fn requests(&self) -> Vec<WorkerRequest> {
         self.script.lock().expect("HTTP script lock").requests.clone()
+    }
+
+    /// Enables buffering successful message-list replies to record their lengths.
+    pub fn count_message_records(&self) {
+        self.script.lock().expect("HTTP script lock").count_message_records = true;
     }
 
     /// Counts admitted clone operations, not POST attempts.
@@ -501,7 +507,7 @@ async fn routed(
         }
         observed
     };
-    let (step, request_index) = {
+    let (step, request_index, count_message_records) = {
         let mut script = state.script.lock().expect("HTTP script lock");
         let request_index = script.requests.len();
         script.requests.push(WorkerRequest {
@@ -518,7 +524,7 @@ async fn routed(
             .position(|(match_path, _)| *match_path == path)
             .and_then(|position| script.routes.remove(position))
             .map(|(_, step)| step);
-        (step, request_index)
+        (step, request_index, script.count_message_records)
     };
     if observed == WorkerState::Gone {
         return plain_response(404);
@@ -553,7 +559,7 @@ async fn routed(
     let mut headers = response.headers().clone();
     headers.remove(axum::http::header::TRANSFER_ENCODING);
     headers.remove(axum::http::header::CONTENT_LENGTH);
-    let body = if is_message_list && status.is_success() {
+    let body = if count_message_records && is_message_list && status.is_success() {
         let Ok(bytes) = response.bytes().await else { return plain_response(502) };
         let count = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()

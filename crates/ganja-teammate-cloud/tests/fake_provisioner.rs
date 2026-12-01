@@ -756,6 +756,7 @@ async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
 #[tokio::test]
 async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
     let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
     for text in ["history one", "history two", "history three"] {
         ganja_testkit::seed_message(
             &hosted.storage,
