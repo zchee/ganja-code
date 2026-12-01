@@ -883,7 +883,10 @@ async fn actor_route_expires_after_three_seconds_even_with_sustained_hits() {
         tokio::time::advance(Duration::from_secs(1)).await;
         release_connect.send_replace(true);
     };
-    tokio::join!(exchange_actor(&tunnel), coordinator);
+    watchdog("first exchange completes after the lookup and CONNECT barriers", async {
+        tokio::join!(exchange_actor(&tunnel), coordinator);
+    })
+    .await;
     fixture.set_router_behavior("router-1", RouterBehavior::default());
     exchange_actor(&tunnel).await;
     fixture.assert_routing_counts((1, 1, 2), (2, 2));
@@ -925,7 +928,11 @@ async fn concurrent_misses_share_resolution_but_only_the_waiter_retries() {
         fixture.assert_routing_counts((1, 1, 2), (0, 0));
         release_upgrade.send_replace(true);
     };
-    let (first, (), ()) = tokio::join!(resolver, second, coordinator);
+    let (first, (), ()) =
+        watchdog("cold resolver and waiter finish after the upgrade barrier", async {
+            tokio::join!(resolver, second, coordinator)
+        })
+        .await;
     assert!(first.is_err(), "the resolving caller cannot retry");
     fixture.assert_routing_counts((2, 2, 3), (1, 1));
 }
@@ -943,7 +950,10 @@ async fn a_waiting_actor_call_resolves_for_itself_after_a_failed_lookup() {
         release.send_replace(true);
         waiter.await;
     };
-    let (first, ()) = tokio::join!(tunnel.actor(&actor), second);
+    let (first, ()) = watchdog("queued caller finishes after the failed lookup", async {
+        tokio::join!(tunnel.actor(&actor), second)
+    })
+    .await;
     assert!(first.is_err(), "the failed lookup belongs only to the resolving caller");
     fixture.assert_routing_counts((2, 1, 1), (1, 1));
 }
@@ -1136,9 +1146,11 @@ async fn two_cached_transport_failures_do_not_send_connect_or_try_a_third_dial()
     let result = watchdog("parked caller finishes its second cached dial", parked).await;
     assert!(result.is_err(), "two cached failures must not lead to a third dial");
     fixture.assert_routing_counts((2, 2, 5), (2, 2));
+    watchdog("next caller resolves after the failed second dial", exchange_actor(&tunnel)).await;
+    fixture.assert_routing_counts((3, 3, 6), (3, 3));
     assert_eq!(
         *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
-        ["router-1", "router-1", "router-1", "router-2", "router-2"],
+        ["router-1", "router-1", "router-1", "router-2", "router-2", "router-3"],
     );
 }
 
@@ -1214,7 +1226,10 @@ async fn concurrent_failures_on_the_same_cached_route_share_one_replacement() {
         fixture.assert_routing_counts((1, 1, 3), (1, 1));
         release.send_replace(true);
     };
-    tokio::join!(exchange_actor(&tunnel), exchange_actor(&tunnel), coordinator);
+    watchdog("both cached callers finish after the shared upgrade barrier", async {
+        tokio::join!(exchange_actor(&tunnel), exchange_actor(&tunnel), coordinator);
+    })
+    .await;
     fixture.assert_routing_counts((2, 2, 5), (3, 3));
     assert_eq!(
         *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
@@ -1323,7 +1338,7 @@ async fn control_resolves_on_each_physical_connection_without_using_the_actor_ca
     );
 }
 
-async fn exchange_through_ingress(tunnel: KubeTunnel) -> Vec<u8> {
+async fn exchange_through_ingress(tunnel: KubeTunnel, body: &str) -> Vec<u8> {
     let proxy = ActorProxy::bind("ganja", Arc::new(tunnel)).await.expect("bind real ingress");
     proxy.admit(&worker_ref()).expect("admit test actor");
     let token = proxy.token_header();
@@ -1332,9 +1347,9 @@ async fn exchange_through_ingress(tunnel: KubeTunnel) -> Vec<u8> {
     let address = url.strip_prefix("http://").expect("loopback ingress URL");
     let mut client = TcpStream::connect(address).await.expect("connect to ingress");
     client.write_all(format!(
-        "POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\nturn\
-         POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\n"
-    ).as_bytes()).await.expect("send two requests on one ingress connection");
+        "POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\n{body}", body.len()
+    ).as_bytes()).await.expect("send one complete ingress request");
+    client.shutdown().await.expect("finish sending the local request");
     let mut response = Vec::new();
     watchdog("ingress returns its final response", client.read_to_end(&mut response))
         .await
@@ -1356,7 +1371,7 @@ async fn a_cached_connect_refusal_returns_the_unchanged_bare_502_through_ingress
             ..Default::default()
         },
     );
-    let response = exchange_through_ingress(tunnel).await;
+    let response = exchange_through_ingress(tunnel, "").await;
     assert_eq!(
         response,
         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1377,7 +1392,7 @@ async fn a_cached_ingress_dial_writes_only_one_complete_inner_request() {
         "router-1",
         RouterBehavior { ingress_exchange: true, captured: Some(captured), ..Default::default() },
     );
-    assert_eq!(exchange_through_ingress(tunnel).await, INGRESS_REPLY);
+    assert_eq!(exchange_through_ingress(tunnel, "turn").await, INGRESS_REPLY);
     let request = watchdog("successful ingress stream drained", wire.recv())
         .await
         .expect("router wire capture");
