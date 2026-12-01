@@ -1203,3 +1203,6 @@ Accepted residual risk: a stale pod can accept the port-forward and TLS but
 refuse or drop CONNECT. The ingress then returns the same bare failure and an
 ordinary request latches uncertain. A stalled attempt can leave too little time
 for repair. Either can occur during replacement even with one router replica.
+The route names the pod, not its UID: if a replacement takes that name within
+three seconds, the next dial reaches it and still requires the same router TLS
+verification before CONNECT, part of the accepted stale-route risk.
