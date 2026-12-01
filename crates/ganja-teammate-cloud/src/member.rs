@@ -1360,9 +1360,12 @@ impl CloudMember {
                     return;
                 }
                 let mut queued_turns = messages.iter().filter(|row| starts_turn(row)).count();
-                if carried && queued_turns == 0 {
-                    // A control-only lookahead must not keep this poll awake.
-                    break;
+                if carried {
+                    if queued_turns == 0 {
+                        // A control-only lookahead must not keep this poll awake.
+                        break;
+                    }
+                    trace_suspend_deferred(debt, queued_turns);
                 }
                 let mut turn_succeeded = false;
                 for message in messages {
@@ -1399,6 +1402,7 @@ impl CloudMember {
                             if self.gate.state().uncertain {
                                 self.report_uncertainty().await;
                             }
+                            trace_suspend_deferred(debt, queued_turns);
                         }
                         Err(failure) => {
                             turn_succeeded = false;
@@ -1421,6 +1425,12 @@ impl CloudMember {
             }
             tokio::select! { () = self.lent.cancel.cancelled() => break, () = tokio::time::sleep(runner::POLL) => {} }
         }
+    }
+}
+
+fn trace_suspend_deferred(debt: Option<PhaseEpoch>, queued_turns: usize) {
+    if debt.is_some() && queued_turns > 0 {
+        tracing::debug!(queued_turns, "cloud suspend deferred for queued turns");
     }
 }
 
