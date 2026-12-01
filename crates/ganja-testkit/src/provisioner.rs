@@ -259,6 +259,7 @@ impl WorkerRequest {
 enum RouteStep {
     Reply(u16),
     Hold(Arc<Notify>),
+    HoldResponse { release: Arc<Notify>, replacement: u16 },
 }
 enum InitStep {
     Fail(ganja_serve::bootstrap::Stage),
@@ -371,6 +372,16 @@ impl FakeServer {
             .expect("HTTP script lock")
             .routes
             .push_back((path.to_owned(), RouteStep::Hold(Arc::clone(&release))));
+        release
+    }
+
+    /// Forwards the next matching request, then waits before replacing its reply.
+    pub fn hold_next_response(&self, path: &str, replacement: u16) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        self.script.lock().expect("HTTP script lock").routes.push_back((
+            path.to_owned(),
+            RouteStep::HoldResponse { release: Arc::clone(&release), replacement },
+        ));
         release
     }
 
@@ -529,13 +540,15 @@ async fn routed(
     if observed == WorkerState::Gone {
         return plain_response(404);
     }
-    match step {
+    let response_barrier = match step {
         Some(RouteStep::Reply(status)) => return plain_response(status),
         Some(RouteStep::Hold(release)) => {
             tokio::select! { () = release.notified() => {}, () = state.cancel.cancelled() => return plain_response(503) }
+            None
         }
-        None => {}
-    }
+        Some(RouteStep::HoldResponse { release, replacement }) => Some((release, replacement)),
+        None => None,
+    };
     if !state.control.lock().expect("fake control lock").workers.contains_key(&worker) {
         return plain_response(404);
     }
@@ -555,6 +568,12 @@ async fn routed(
         .send()
         .await;
     let Ok(response) = response else { return plain_response(502) };
+    if let Some((release, replacement)) = response_barrier {
+        tokio::select! {
+            () = release.notified() => return plain_response(replacement),
+            () = state.cancel.cancelled() => return plain_response(503),
+        }
+    }
     let status = response.status();
     let mut headers = response.headers().clone();
     headers.remove(axum::http::header::TRANSFER_ENCODING);
