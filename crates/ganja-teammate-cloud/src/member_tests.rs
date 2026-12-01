@@ -1361,6 +1361,25 @@ async fn a_cut_back_transcript_rebases_a_legacy_mark_that_sorts_above_new_ids() 
     server.shutdown().await.expect("join fixture server");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_recovering_resume_clears_history_even_if_invalidation_times_out() {
+    let fixture = Fixture::new().await;
+    fixture.member.set_phase(Phase::RecoveryRequired);
+    fixture.member.phase.lock().expect("state").history.last = Some(MessageId::ascending());
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    let mut resume = std::pin::pin!(fixture.member.resume());
+    tokio::select! {
+        _ = &mut resume => panic!("resume must still be invalidating its event source"),
+        () = fixture.source.hold_started.notified() => {},
+    }
+
+    let history = fixture.member.phase.lock().expect("state").history.clone();
+    assert!(history.last.is_none(), "the mark is cleared before gap recovery");
+    assert_eq!(history.generation, 1);
+    tokio::time::advance(delivery::OBSERVATION).await;
+    assert_eq!(resume.await.1, Err("worker event invalidation timed out"));
+}
+
 #[tokio::test]
 async fn terminal_resume_failures_deliver_exactly_one_notice_after_the_lane_drains() {
     for (kind, phase, sentence) in [

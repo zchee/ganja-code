@@ -1733,7 +1733,7 @@ impl ganja_core::provider::Provider for HeldFinish {
 
     async fn stream(
         &self,
-        _: ganja_core::provider::ChatRequest,
+        request: ganja_core::provider::ChatRequest,
         _: tokio_util::sync::CancellationToken,
     ) -> Result<
         futures::stream::BoxStream<'static, ganja_core::provider::ProviderEvent>,
@@ -1742,6 +1742,9 @@ impl ganja_core::provider::Provider for HeldFinish {
         use futures::StreamExt as _;
         use ganja_core::provider::ProviderEvent;
 
+        if ganja_testkit::transcript(&request).contains("a warm request after the gap") {
+            return Ok(futures::stream::iter(ganja_testkit::says("warm reply")).boxed());
+        }
         let finish = Arc::clone(&self.finish);
         let delta = futures::stream::iter([ProviderEvent::TextDelta(self.text.clone())]);
         Ok(delta
@@ -1783,6 +1786,12 @@ async fn a_finish_after_a_gap_recovers_the_assistant_already_found_by_resync() {
     hosted.wait_suspended(1).await;
     assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2)]);
     assert_eq!(hosted.mail_containing(&text), 1, "the exact assistant is recovered once");
+
+    hosted.send("a warm request after the gap");
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2), Some(3)]);
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.mail_containing("warm reply"), 1);
     hosted.close().await;
 }
 
