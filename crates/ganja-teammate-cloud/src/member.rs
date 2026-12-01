@@ -648,10 +648,10 @@ impl CloudMember {
             WorkerState::Crashed => {
                 self.observed_crash.store(true, Ordering::SeqCst);
                 self.gate.close();
+                self.set_phase(Phase::RecoveryRequired);
                 timeout(delivery::OBSERVATION, self.events()?.hold())
                     .await
                     .map_err(|_| "worker event barrier timed out")?;
-                self.set_phase(Phase::RecoveryRequired);
                 Err("worker is crashed; inspect after owner recovery")
             }
             WorkerState::Gone => {

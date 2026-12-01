@@ -1869,6 +1869,27 @@ async fn a_crashed_state_followed_by_external_recovery_invalidates_before_reconn
     assert_eq!(fixture.member.phase(), Phase::RecoveryRequired);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_crash_inspection_voids_suspend_debt_even_if_its_barrier_times_out() {
+    let fixture = Fixture::new().await;
+    let turning = fixture.member.set_phase(Phase::Turning);
+    let debt = fixture.member.suspend_debt(turning).await.expect("successful turn earns debt");
+    *fixture.provisioner.state.lock().expect("state") = WorkerState::Crashed;
+    *fixture.source.hold_release.lock().expect("hold release") = Some(Arc::new(Notify::new()));
+
+    let result = {
+        let _transition = fixture.member.transition.lock().await;
+        fixture.member.inspect_state().await
+    };
+    assert_eq!(result, Err("worker event barrier timed out"));
+    fixture.member.quiesce(debt).await;
+
+    assert_eq!(fixture.suspends(), 0, "the stale debt cannot suspend a crashed worker");
+    assert_eq!(fixture.member.phase(), Phase::RecoveryRequired);
+    let gate = fixture.member.gate.state();
+    assert!(!gate.stream_open && !gate.rest_open, "owner admission remains closed");
+}
+
 #[tokio::test]
 async fn an_unexpected_resumed_transition_keeps_uncertainty_and_requires_new_inspection() {
     let fixture = Fixture::new().await;
