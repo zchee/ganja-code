@@ -1642,6 +1642,21 @@ async fn a_reported_revert_never_calls_the_provisioner() {
 }
 
 #[tokio::test]
+async fn an_owner_revert_clears_the_history_mark_before_the_next_resume() {
+    let fixture = Fixture::new().await;
+    {
+        let mut state = fixture.member.phase.lock().expect("phase");
+        state.history.last = Some(MessageId::ascending());
+    }
+
+    CloudControl(Arc::clone(&fixture.member)).report_external_revert().await;
+
+    let state = fixture.member.phase.lock().expect("phase");
+    assert!(state.history.last.is_none(), "the revert itself must clear the published mark");
+    assert_eq!(state.phase, Phase::Suspended);
+}
+
+#[tokio::test]
 async fn outcomes_never_carry_server_text() {
     const CANARY: &str = "endpoint-header-token-server-text-canary";
     for action in [ControlAction::ResumeForInspection, ControlAction::Retire] {
