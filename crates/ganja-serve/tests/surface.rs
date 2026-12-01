@@ -216,6 +216,49 @@ async fn a_message_read_without_a_bound_preserves_the_raw_history_body() {
     fixture.handle.shutdown().await.expect("a clean stop");
 }
 
+#[tokio::test]
+async fn a_message_bound_returns_only_ids_that_sort_after_it() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let full = full.as_array().expect("unbounded transcript");
+    for (after, first) in [
+        ("msg-e", 3),
+        ("msg-c", 2),
+        ("msg-0", 0),
+        ("msg-b", 1),
+        ("msg-z", 3),
+        ("msg%2Dc", 2),
+        ("", 0),
+        ("%zz", 0),
+    ] {
+        let response = reqwest::get(url(&fixture, &format!("{path}?after={after}")))
+            .await
+            .expect("bounded history response");
+        assert_eq!(response.status(), 200, "after={after}");
+        let body = response.bytes().await.expect("raw history body");
+        let expected = serde_json::to_vec(&full[first..]).expect("encoded suffix");
+        assert_eq!(body.as_ref(), expected.as_slice(), "after={after}: {body:?}");
+    }
+
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_message_bound_does_not_change_the_missing_session_refusal() {
+    let fixture = history_fixture().await;
+    let path = "/session/not-a-stored-session/message";
+    let unbounded = reqwest::get(url(&fixture, path)).await.expect("unbounded refusal");
+    let bounded =
+        reqwest::get(url(&fixture, &format!("{path}?after=msg-c"))).await.expect("bounded refusal");
+    assert_eq!(unbounded.status(), 404);
+    assert_eq!(bounded.status(), 404);
+    assert_eq!(bounded.bytes().await.expect("body"), unbounded.bytes().await.expect("body"));
+
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
 fn url(fixture: &Fixture, path: &str) -> String {
     format!("{}{path}", base_url(&fixture.handle))
 }
