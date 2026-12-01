@@ -1276,6 +1276,51 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_cut_back_transcript_rebases_a_legacy_mark_that_sorts_above_new_ids() {
+    let home = tempfile::tempdir().expect("history store");
+    let storage = ganja_core::Storage::open(home.path().join("storage"));
+    let session = ganja_testkit::seed_session(&storage, 0);
+    let (provider, _) = ganja_testkit::ScriptedProvider::new(Vec::new());
+    let engine = Arc::new(ganja_core::Engine::persistent(
+        provider,
+        "fake",
+        Arc::new(ganja_core::tool::Registry::new(Vec::new())),
+        ganja_core::permission::Permissions::default(),
+        storage.clone(),
+    ));
+    let mut config = ganja_serve::ServeConfig::in_directory(home.path().to_owned());
+    config.storage = Some(storage.clone());
+    let server = ganja_serve::serve(engine, config).await.expect("serve transcript");
+    let fixture = Fixture::with_endpoint(Endpoint {
+        base_url: format!("http://{}", server.address()),
+        headers: Default::default(),
+        username: "test".to_owned(),
+        password: secrecy::SecretString::from("test-password"),
+    })
+    .await;
+    let client = fixture.member.client().expect("loopback client");
+    let mut legacy = Message::user("legacy history");
+    legacy.id = MessageId::from("msg_legacy".to_owned());
+    ganja_testkit::seed_message(&storage, &session, &legacy);
+    let mark = fixture.member.read_turn_floor(client, &session, None).await.expect("initial floor");
+    assert_eq!(mark.as_ref(), Some(&legacy.id));
+
+    storage.delete_message(&session, &legacy.id).expect("cut back history without reporting it");
+    let new = Message::user("new history");
+    assert!(new.id < legacy.id, "the old-style mark sorts after minted IDs");
+    ganja_testkit::seed_message(&storage, &session, &new);
+    assert_eq!(
+        fixture
+            .member
+            .read_turn_floor(client, &session, mark.as_ref())
+            .await
+            .expect("rebased floor"),
+        Some(new.id)
+    );
+    server.shutdown().await.expect("join fixture server");
+}
+
+#[tokio::test]
 async fn terminal_resume_failures_deliver_exactly_one_notice_after_the_lane_drains() {
     for (kind, phase, sentence) in [
         (ProvisionErrorKind::Crashed, Phase::Crashed, "worker crashed"),

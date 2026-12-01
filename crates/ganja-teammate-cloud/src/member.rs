@@ -1169,6 +1169,21 @@ impl CloudMember {
         Ok(pending)
     }
 
+    async fn read_turn_floor(
+        &self,
+        client: &Client,
+        session: &SessionId,
+        mark: Option<&MessageId>,
+    ) -> Result<Option<MessageId>, &'static str> {
+        if let Some(mark) = mark
+            && let Some(message) = self.rest(client.messages_after(session, mark)).await?.pop()
+        {
+            return Ok(Some(message.id));
+        }
+        // An empty suffix cannot distinguish unchanged history from a cut-back transcript.
+        Ok(self.rest(client.messages(session)).await?.pop().map(|message| message.id))
+    }
+
     async fn turn(&self, from: &str, text: &str) -> Result<PhaseEpoch, TurnFailure> {
         let (mut epoch, resumed) = self.resume().await;
         let mut prompt_sent = false;
@@ -1183,11 +1198,7 @@ impl CloudMember {
                 }
                 state.history.clone()
             };
-            let mut before = match &history.last {
-                Some(mark) => self.rest(client.messages_after(&session, mark)).await?,
-                None => self.rest(client.messages(&session)).await?,
-            };
-            let last = before.pop().map(|message| message.id).or(history.last);
+            let last = self.read_turn_floor(client, &session, history.last.as_ref()).await?;
             {
                 let mut state = self.phase.lock().expect("member phase lock");
                 if state.history.generation != history.generation {

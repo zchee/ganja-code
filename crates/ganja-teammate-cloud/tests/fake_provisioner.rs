@@ -631,6 +631,16 @@ impl Hosted {
             .count()
     }
 
+    fn message_request_counts(&self) -> Vec<Option<usize>> {
+        let path = format!("/session/{}/message", self.session.as_str());
+        self.server
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path == path)
+            .map(|request| request.message_records)
+            .collect()
+    }
+
     fn resumes(&self) -> usize {
         self.provisioner
             .calls()
@@ -1643,6 +1653,27 @@ async fn the_first_turn_reads_all_history_and_the_next_reads_only_the_suffix() {
         [("GET", Some(200)), ("POST", None), ("GET", Some(2)), ("POST", None)],
         "the two warm records are the first turn's user message and assistant reply"
     );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_empty_history_suffix_is_followed_by_a_full_read_before_prompting() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    let kept = ganja_protocol::Message::user("retained history");
+    ganja_testkit::seed_message(&hosted.storage, &hosted.session, &kept);
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    for message in hosted.storage.load_transcript(&hosted.session).expect("transcript") {
+        if message.id > kept.id {
+            hosted.storage.delete_message(&hosted.session, &message.id).expect("cut back history");
+        }
+    }
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(0), Some(1)]);
+    assert_eq!(hosted.prompts(), 2);
     hosted.close().await;
 }
 
