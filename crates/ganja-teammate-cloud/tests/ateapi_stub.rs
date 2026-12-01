@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -21,7 +21,7 @@ use rcgen::{CertificateParams, CertificateSigningRequestParams, IsCa, Issuer, Ke
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 // The lifecycle fixture shares this binary's fake Kubernetes control plane.
@@ -40,6 +40,36 @@ enum CertificateEvent {
     Removed(String, bool),
 }
 
+#[derive(Clone)]
+struct Pause {
+    entered: Arc<Semaphore>,
+    release: watch::Receiver<bool>,
+}
+
+impl Pause {
+    fn new() -> (Self, watch::Sender<bool>) {
+        let (release, wait) = watch::channel(false);
+        (Self { entered: Arc::new(Semaphore::new(0)), release: wait }, release)
+    }
+
+    async fn entered(&self) {
+        self.entered.acquire().await.expect("fixture pause remains open").forget();
+    }
+
+    async fn wait(mut self) {
+        self.entered.add_permits(1);
+        let _ = self.release.wait_for(|released| *released).await;
+    }
+}
+
+#[derive(Clone, Default)]
+struct RouterBehavior {
+    gone: bool,
+    fail_tls: bool,
+    connect_pause: Option<Pause>,
+    connect_reply: Option<&'static [u8]>,
+}
+
 struct KubeState {
     version: &'static str,
     mode: AtomicU8,
@@ -55,7 +85,10 @@ struct KubeState {
     port_forwards: AtomicUsize,
     discoveries: AtomicUsize,
     forwarded_pods: Mutex<Vec<String>>,
+    actor_target_port: AtomicUsize,
+    router_behaviors: Mutex<BTreeMap<String, RouterBehavior>>,
     connect_headers: Mutex<Vec<String>>,
+    inner_requests: AtomicUsize,
     tokens: AtomicUsize,
     token_mode: AtomicU8,
     token_ttl: AtomicUsize,
@@ -94,7 +127,10 @@ impl KubeFixture {
             port_forwards: AtomicUsize::new(0),
             discoveries: AtomicUsize::new(0),
             forwarded_pods: Mutex::new(Vec::new()),
+            actor_target_port: AtomicUsize::new(8444),
+            router_behaviors: Mutex::new(BTreeMap::new()),
             connect_headers: Mutex::new(Vec::new()),
+            inner_requests: AtomicUsize::new(0),
             tokens: AtomicUsize::new(0),
             token_mode: AtomicU8::new(0),
             token_ttl: AtomicUsize::new(3600),
@@ -115,6 +151,14 @@ impl KubeFixture {
         let client = ganja_teammate_cloud::provisioner::substrate::kube::client_from_config(config)
             .expect("loopback Kubernetes client");
         Self { client, state, server }
+    }
+
+    fn set_router_behavior(&self, pod: &str, behavior: RouterBehavior) {
+        self.state
+            .router_behaviors
+            .lock()
+            .expect("router behaviors lock")
+            .insert(pod.to_owned(), behavior);
     }
 
     async fn wait_for_certificate_event(
@@ -203,10 +247,11 @@ async fn kube_request(
     if state.router_enabled.load(Ordering::SeqCst) {
         if path == "/api/v1/namespaces/ate-system/services/atenet-router" {
             state.service_lookups.fetch_add(1, Ordering::SeqCst);
+            let target = state.actor_target_port.load(Ordering::SeqCst);
             return (
                 StatusCode::OK,
                 Json(
-                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"atenet-router"},"spec":{"selector":{"app":"router"},"ports":[{"port":8444,"targetPort":8444}]}}),
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"atenet-router"},"spec":{"selector":{"app":"router"},"ports":[{"port":8444,"targetPort":target}]}}),
                 ),
             );
         }
@@ -456,20 +501,38 @@ async fn cancelled_issuance_deletes_the_request_without_waiting_for_the_signer()
 async fn router_upgrade(
     State(state): State<Arc<KubeState>>,
     Path(pod): Path<String>,
+    Query(query): Query<BTreeMap<String, u16>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     state.port_forwards.fetch_add(1, Ordering::SeqCst);
+    let behavior = state
+        .router_behaviors
+        .lock()
+        .expect("router behaviors lock")
+        .get(&pod)
+        .cloned()
+        .unwrap_or_default();
     state.forwarded_pods.lock().expect("forwarded pods lock").push(pod);
+    if behavior.gone {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if query.get("ports") != Some(&8444) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     upgrade
         .protocols(["v4.channel.k8s.io"])
-        .on_upgrade(move |socket| router_socket(socket, state))
+        .on_upgrade(move |socket| router_socket(socket, state, behavior))
         .into_response()
 }
 
-async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>) {
+async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>, behavior: RouterBehavior) {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+    if behavior.fail_tls {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
     let key = KeyPair::generate().expect("router serving key");
     let certificate = CertificateParams::new(vec!["atenet-router.ate-system.svc".to_owned()])
         .expect("router SAN")
@@ -512,6 +575,15 @@ async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>) {
             "CONNECT worker:8080 HTTP/1.1\r\nHost: worker:8080\r\nate-target-actor: ganja/worker\r\n\r\n"
         );
         state.connect_headers.lock().expect("CONNECT headers lock").push(header);
+        if let Some(pause) = behavior.connect_pause {
+            pause.wait().await;
+        }
+        if let Some(reply) = behavior.connect_reply {
+            if stream.write_all(reply).await.is_ok() {
+                let _ = stream.shutdown().await;
+            }
+            return;
+        }
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nbuffered")
             .await
@@ -519,6 +591,7 @@ async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>) {
         let mut request = [0; 5];
         stream.read_exact(&mut request).await.expect("read inner bytes");
         assert_eq!(&request, b"inner");
+        state.inner_requests.fetch_add(1, Ordering::SeqCst);
         stream.write_all(b"reply").await.expect("write inner response");
         stream.shutdown().await.expect("finish router stream");
     };
@@ -555,6 +628,46 @@ async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>) {
         }
     };
     tokio::join!(serve, bridge);
+}
+
+#[tokio::test]
+async fn router_fixture_can_fail_before_or_after_receiving_connect() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    fixture.state.router_enabled.store(true, Ordering::SeqCst);
+    let tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+    let actor = ObjectRef { atespace: "ganja".to_owned(), name: "worker".to_owned() };
+    fixture.set_router_behavior("router-1", RouterBehavior { gone: true, ..Default::default() });
+    fixture
+        .set_router_behavior("router-2", RouterBehavior { fail_tls: true, ..Default::default() });
+    fixture.set_router_behavior(
+        "router-3",
+        RouterBehavior {
+            connect_reply: Some(b"HTTP/1.1 403 Forbidden\r\n\r\n"),
+            ..Default::default()
+        },
+    );
+    let (paused, release) = Pause::new();
+    fixture.set_router_behavior(
+        "router-4",
+        RouterBehavior {
+            connect_pause: Some(paused.clone()),
+            connect_reply: Some(b"HTTP/1.1 200 Connection Established\r\n"),
+            ..Default::default()
+        },
+    );
+    assert!(tunnel.actor(&actor).await.is_err(), "gone pod");
+    assert!(tunnel.actor(&actor).await.is_err(), "TLS failure");
+    assert!(tunnel.actor(&actor).await.is_err(), "CONNECT refusal");
+    let (response, ()) = tokio::join!(tunnel.actor(&actor), async {
+        paused.entered().await;
+        release.send_replace(true);
+    });
+    assert!(response.is_err(), "truncated CONNECT answer");
+    fixture.state.actor_target_port.store(8445, Ordering::SeqCst);
+    assert!(tunnel.actor(&actor).await.is_err(), "wrong target port");
+    assert_eq!(fixture.state.port_forwards.load(Ordering::SeqCst), 5);
+    assert_eq!(fixture.state.connect_headers.lock().expect("CONNECT headers lock").len(), 2);
+    assert_eq!(fixture.state.inner_requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
