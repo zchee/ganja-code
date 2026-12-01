@@ -228,6 +228,60 @@ impl CloudControl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhaseEpoch(u64);
+
+#[derive(Clone, Default)]
+struct HistoryMark {
+    generation: u64,
+    last: Option<MessageId>,
+}
+
+impl HistoryMark {
+    fn clear(&mut self) {
+        self.last = None;
+        self.generation += 1;
+    }
+}
+
+struct PhaseVersion {
+    phase: Phase,
+    epoch: PhaseEpoch,
+    // A pre-prompt read must not publish a mark or take phase ownership over a revert.
+    history: HistoryMark,
+}
+
+impl PhaseVersion {
+    fn begin_prompt(
+        &mut self,
+        generation: u64,
+        epoch: PhaseEpoch,
+        floor: &Option<MessageId>,
+    ) -> Result<PhaseEpoch, &'static str> {
+        if self.history.generation != generation {
+            return Err("worker history changed before the prompt");
+        }
+        if self.epoch != epoch {
+            return Err("worker phase changed before the prompt");
+        }
+        self.history.last.clone_from(floor);
+        Ok(self.set(Phase::Prompting))
+    }
+
+    fn set(&mut self, phase: Phase) -> PhaseEpoch {
+        self.phase = phase;
+        self.epoch.0 += 1;
+        self.epoch
+    }
+}
+
+#[derive(Debug)]
+struct TurnFailure {
+    reason: &'static str,
+    epoch: PhaseEpoch,
+    prompt_sent: bool,
+}
+
 /// One hosted teammate with deduplicated terminal decisions and best-effort ordered mail.
 ///
 /// Inbound Read/Prune and outbound Write each have an independent FIFO lane;
@@ -244,7 +298,7 @@ pub struct CloudMember {
     gate: Arc<WorkerGate>,
     transition: AsyncMutex<()>,
     control_task: AsyncMutex<Option<JoinHandle<()>>>,
-    phase: Mutex<Phase>,
+    phase: Mutex<PhaseVersion>,
     session: Mutex<Option<SessionId>>,
     recent: Mutex<VecDeque<String>>,
     alive: AtomicBool,
@@ -340,7 +394,11 @@ impl CloudMember {
             gate,
             transition: AsyncMutex::new(()),
             control_task: AsyncMutex::new(None),
-            phase: Mutex::new(Phase::Creating),
+            phase: Mutex::new(PhaseVersion {
+                phase: Phase::Creating,
+                epoch: PhaseEpoch(0),
+                history: HistoryMark::default(),
+            }),
             session: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             alive: AtomicBool::new(true),
@@ -382,11 +440,60 @@ impl CloudMember {
 
     /// Current activity. A closed local record is not proof that the worker is gone.
     pub fn phase(&self) -> Phase {
-        *self.phase.lock().expect("member phase lock")
+        self.phase.lock().expect("member phase lock").phase
     }
 
-    fn set_phase(&self, phase: Phase) {
-        *self.phase.lock().expect("member phase lock") = phase;
+    fn phase_epoch(&self) -> PhaseEpoch {
+        self.phase.lock().expect("member phase lock").epoch
+    }
+
+    fn set_phase(&self, phase: Phase) -> PhaseEpoch {
+        self.phase.lock().expect("member phase lock").set(phase)
+    }
+
+    fn active(&self) -> bool {
+        !self.lent.cancel.is_cancelled() && self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn suspend_debt(&self, epoch: PhaseEpoch) -> Option<PhaseEpoch> {
+        let _transition = tokio::select! {
+            biased;
+            () = self.lent.cancel.cancelled() => return None,
+            transition = self.transition.lock() => transition,
+        };
+        if !self.active() {
+            return None;
+        }
+        let mut current = self.phase.lock().expect("member phase lock");
+        (current.phase == Phase::Turning && current.epoch == epoch)
+            .then(|| current.set(Phase::Idle))
+    }
+
+    async fn report_turn_failure(&self, failure: TurnFailure) {
+        let _transition = tokio::select! {
+            biased;
+            () = self.lent.cancel.cancelled() => return,
+            transition = self.transition.lock() => transition,
+        };
+        if !self.active() {
+            return;
+        }
+        let phase_unchanged = {
+            let mut current = self.phase.lock().expect("member phase lock");
+            let unchanged = current.epoch == failure.epoch;
+            if unchanged {
+                current.set(Phase::RecoveryRequired);
+            }
+            unchanged
+        };
+        let status = if phase_unchanged {
+            "recovery required"
+        } else if failure.prompt_sent {
+            "message was not completed (prompt sent; outcome unknown)"
+        } else {
+            "message was not completed (nothing was sent)"
+        };
+        self.mail(format!("{status}: {}", failure.reason)).await;
     }
 
     fn remember(&self, line: String) {
@@ -520,7 +627,11 @@ impl CloudMember {
         self.terminal.lock().expect("terminal decision lock").clear();
         self.observed_text.lock().expect("observed text lock").clear();
         self.needs_resync.store(true, Ordering::SeqCst);
-        self.set_phase(phase);
+        {
+            let mut state = self.phase.lock().expect("member phase lock");
+            state.history.clear();
+            state.set(phase);
+        }
         self.remember(reason.to_owned());
     }
 
@@ -576,10 +687,10 @@ impl CloudMember {
             WorkerState::Crashed => {
                 self.observed_crash.store(true, Ordering::SeqCst);
                 self.gate.close();
+                self.set_phase(Phase::RecoveryRequired);
                 timeout(delivery::OBSERVATION, self.events()?.hold())
                     .await
                     .map_err(|_| "worker event barrier timed out")?;
-                self.set_phase(Phase::RecoveryRequired);
                 Err("worker is crashed; inspect after owner recovery")
             }
             WorkerState::Gone => {
@@ -609,13 +720,14 @@ impl CloudMember {
         }
     }
 
-    async fn resume(&self) -> Result<(), &'static str> {
+    async fn resume(&self) -> (PhaseEpoch, Result<(), &'static str>) {
         let _transition = tokio::select! {
             biased;
-            () = self.lent.cancel.cancelled() => return Err("member shutdown started"),
+            () = self.lent.cancel.cancelled() => return (self.phase_epoch(), Err("member shutdown started")),
             transition = self.transition.lock() => transition,
         };
-        self.resume_locked().await
+        let result = self.resume_locked().await;
+        (self.phase_epoch(), result)
     }
 
     async fn resume_locked(&self) -> Result<(), &'static str> {
@@ -628,6 +740,7 @@ impl CloudMember {
         }
         if recovering {
             self.gate.close();
+            self.phase.lock().expect("member phase lock").history.clear();
             timeout(delivery::OBSERVATION, self.events()?.invalidate())
                 .await
                 .map_err(|_| "worker event invalidation timed out")?;
@@ -688,6 +801,7 @@ impl CloudMember {
                 };
                 self.gate.open_rest();
                 if let Some(pending) = self.recover_gap(&head, None, &BTreeMap::new()).await? {
+                    self.set_phase(Phase::Turning);
                     self.wait_for_terminal(None, Some(pending), true).await?;
                 }
                 self.needs_resync.store(false, Ordering::SeqCst);
@@ -722,13 +836,13 @@ impl CloudMember {
         self.announce_exit();
     }
 
-    async fn quiesce(&self) {
+    async fn quiesce(&self, epoch: PhaseEpoch) {
         let _transition = tokio::select! {
             biased;
             () = self.lent.cancel.cancelled() => return,
             transition = self.transition.lock() => transition,
         };
-        if !self.alive.load(Ordering::SeqCst) {
+        if !self.active() || self.phase_epoch() != epoch {
             return;
         }
         self.set_phase(Phase::Quiescing);
@@ -755,12 +869,7 @@ impl CloudMember {
         }
         if self.gate.state().uncertain {
             self.reopen();
-            if !self.uncertainty_reported.swap(true, Ordering::SeqCst) {
-                self.remember(
-                    "uncertain; automatic suspend off for this worker identity".to_owned(),
-                );
-                self.mail("an earlier request may still wake this worker; automatic suspend is off until it is retired and replaced".to_owned()).await;
-            }
+            self.report_uncertainty().await;
             return;
         }
         self.set_phase(Phase::Suspending);
@@ -786,6 +895,13 @@ impl CloudMember {
                 self.mail("worker suspension was not confirmed; admission reopened".to_owned())
                     .await;
             }
+        }
+    }
+
+    async fn report_uncertainty(&self) {
+        if !self.uncertainty_reported.swap(true, Ordering::SeqCst) {
+            self.remember("uncertain; automatic suspend off for this worker identity".to_owned());
+            self.mail("an earlier request may still wake this worker; automatic suspend is off until it is retired and replaced".to_owned()).await;
         }
     }
 
@@ -923,7 +1039,12 @@ impl CloudMember {
         }
     }
 
-    async fn observe_io(&self, mut receipt: Receipt) -> Option<Value> {
+    async fn observe_io(
+        &self,
+        payload: Payload,
+        mut debt: Option<&mut Option<PhaseEpoch>>,
+    ) -> Option<Value> {
+        let mut receipt = self.inbound.submit(payload).ok()?;
         loop {
             let observation = tokio::select! {
                 biased;
@@ -932,8 +1053,22 @@ impl CloudMember {
             };
             match observation {
                 Observation::Final(value) => return Some(value),
-                Observation::PendingQueued | Observation::Late => {}
+                Observation::PendingQueued | Observation::Late => {
+                    if let Some(epoch) = debt.take().and_then(Option::take) {
+                        self.quiesce(epoch).await;
+                    }
+                }
             }
+        }
+    }
+
+    async fn read_inbox(
+        &self,
+        debt: Option<&mut Option<PhaseEpoch>>,
+    ) -> Option<Vec<MailboxMessage>> {
+        match self.observe_io(Payload::Read { path: self.spec.inbox() }, debt).await? {
+            Value::Read(Ok(contents)) => Some(contents.valid),
+            _ => None,
         }
     }
 
@@ -1015,6 +1150,7 @@ impl CloudMember {
         after: Option<&MessageId>,
         observed: &BTreeMap<MessageId, usize>,
     ) -> Result<Option<MessageId>, &'static str> {
+        self.phase.lock().expect("member phase lock").history.clear();
         let cold = self
             .epoch
             .lock()
@@ -1062,33 +1198,86 @@ impl CloudMember {
         Ok(pending)
     }
 
-    async fn turn(&self, from: &str, text: &str) -> Result<(), &'static str> {
-        self.resume().await?;
-        let client = self.client()?;
-        let session = self.session()?;
-        let before = self.rest(client.messages(&session)).await?;
-        let last = before.last().map(|message| message.id.clone());
-        let prompt_text = runner::envelope(from, text);
-        self.set_phase(Phase::Prompting);
-        if self.rest(client.prompt(&session, &Prompt::new(&prompt_text))).await.is_err() {
-            let mut accepted = false;
-            for attempt in 0..2 {
-                if attempt != 0 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                let messages = self.rest(client.messages(&session)).await?;
-                accepted = messages.iter().any(|message| message.role == Role::User
-                    && last.as_ref().is_none_or(|last| message.id > *last)
-                    && message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == &prompt_text)));
-                if accepted {
-                    break;
-                }
-            }
-            if !accepted {
-                return Err("prompt acceptance is ambiguous; no prompt was resent");
-            }
+    async fn read_messages_after(
+        &self,
+        client: &Client,
+        session: &SessionId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, &'static str> {
+        match after {
+            Some(after) => self.rest(client.messages_after(session, after)).await,
+            None => self.rest(client.messages(session)).await,
         }
-        self.wait_for_terminal(last, None, false).await
+    }
+
+    async fn read_turn_floor<F>(
+        mark: Option<MessageId>,
+        mut read: impl FnMut(Option<MessageId>) -> F,
+    ) -> Result<Option<MessageId>, &'static str>
+    where
+        F: Future<Output = Result<Vec<Message>, &'static str>>,
+    {
+        let had_mark = mark.is_some();
+        let mut messages = read(mark).await?;
+        // An empty suffix cannot distinguish unchanged history from a cut-back transcript.
+        if had_mark && messages.is_empty() {
+            messages = read(None).await?;
+        }
+        Ok(messages.pop().map(|message| message.id))
+    }
+
+    async fn turn(&self, from: &str, text: &str) -> Result<PhaseEpoch, TurnFailure> {
+        let (mut epoch, resumed) = self.resume().await;
+        let mut prompt_sent = false;
+        let result = async {
+            resumed?;
+            let client = self.client()?;
+            let session = self.session()?;
+            let history = {
+                let state = self.phase.lock().expect("member phase lock");
+                if state.epoch != epoch {
+                    return Err("worker phase changed before reading history");
+                }
+                state.history.clone()
+            };
+            let last = Self::read_turn_floor(history.last, |after| {
+                let session = &session;
+                async move { self.read_messages_after(client, session, after.as_ref()).await }
+            })
+            .await?;
+            {
+                let mut state = self.phase.lock().expect("member phase lock");
+                epoch = state.begin_prompt(history.generation, epoch, &last)?;
+            }
+            let prompt_text = runner::envelope(from, text);
+            let prompt = async {
+                // Closed admission does not poll this future or send a prompt.
+                prompt_sent = true;
+                client.prompt(&session, &Prompt::new(&prompt_text)).await
+            };
+            if self.rest(prompt).await.is_err() {
+                let mut accepted = false;
+                for attempt in 0..2 {
+                    if attempt != 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    let messages = self.read_messages_after(client, &session, last.as_ref()).await?;
+                    accepted = messages.iter().any(|message| message.role == Role::User
+                        && last.as_ref().is_none_or(|last| message.id > *last)
+                        && message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == &prompt_text)));
+                    if accepted {
+                        break;
+                    }
+                }
+                if !accepted {
+                    return Err("prompt acceptance is ambiguous; no prompt was resent");
+                }
+            }
+            epoch = self.set_phase(Phase::Turning);
+            self.wait_for_terminal(last, None, false).await
+        }
+        .await;
+        result.map(|()| epoch).map_err(|reason| TurnFailure { reason, epoch, prompt_sent })
     }
 
     async fn wait_for_terminal(
@@ -1097,7 +1286,6 @@ impl CloudMember {
         mut current: Option<MessageId>,
         mut gap: bool,
     ) -> Result<(), &'static str> {
-        self.set_phase(Phase::Turning);
         let client = self.client()?;
         let session = self.session()?;
         let mut streamed = BTreeMap::<MessageId, Message>::new();
@@ -1203,7 +1391,7 @@ impl CloudMember {
                         let message = match message {
                             Some(message) => Some(message),
                             None => self
-                                .rest(client.messages(&session))
+                                .read_messages_after(client, &session, last.as_ref())
                                 .await?
                                 .into_iter()
                                 .find(|message| message.id == message_id),
@@ -1232,17 +1420,19 @@ impl CloudMember {
     }
 
     async fn run_inbox(&self) {
-        while !self.lent.cancel.is_cancelled() && self.alive.load(Ordering::SeqCst) {
-            let receipt = self.inbound.submit(Payload::Read { path: self.spec.inbox() });
-            if let Ok(receipt) = receipt
-                && let Some(Value::Read(Ok(contents))) = self.observe_io(receipt).await
-            {
-                if let Some((_, message, request)) = runner::shutdown_ahead(&contents.valid) {
-                    let request_id = request.request_id.clone();
+        while self.active() {
+            let mut snapshot = self.read_inbox(None).await;
+            let mut debt = None;
+            let mut carried = false;
+            'snapshots: while let Some(messages) = snapshot {
+                if !self.active() {
+                    return;
+                }
+                if let Some((_, message, request)) = runner::shutdown_ahead(&messages) {
                     self.cleanup_work().await;
                     self.enqueue(Payload::prune(self.spec.inbox(), std::slice::from_ref(message)));
                     self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
-                        request_id,
+                        request_id: request.request_id,
                         from: self.spec.name.as_str().to_owned(),
                         timestamp: record::now_iso8601(),
                         pane_id: None,
@@ -1251,45 +1441,83 @@ impl CloudMember {
                     self.observe_final().await;
                     return;
                 }
-                for message in contents.valid {
-                    let receipt = self
-                        .inbound
-                        .submit(Payload::prune(self.spec.inbox(), std::slice::from_ref(&message)));
-                    let Ok(receipt) = receipt else {
-                        break;
-                    };
-                    if !matches!(self.observe_io(receipt).await, Some(Value::Prune(Ok(_)))) {
+                let mut queued_turns = messages.iter().filter(|row| starts_turn(row)).count();
+                if carried {
+                    if queued_turns == 0 {
+                        // A control-only lookahead must not keep this poll awake.
                         break;
                     }
-                    if self.lent.cancel.is_cancelled() {
+                    trace_suspend_deferred(debt, queued_turns);
+                }
+                let mut turn_succeeded = false;
+                for message in messages {
+                    let starts_turn = starts_turn(&message);
+                    let prune = Payload::prune(self.spec.inbox(), std::slice::from_ref(&message));
+                    // Include the row being pruned in the count: if it can start
+                    // a turn, a late receipt must not trigger a suspend.
+                    let settle_if_late = (queued_turns == 0).then_some(&mut debt);
+                    if !matches!(
+                        self.observe_io(prune, settle_if_late).await,
+                        Some(Value::Prune(Ok(_)))
+                    ) {
+                        break 'snapshots;
+                    }
+                    if !self.active() {
                         return;
                     }
-                    if !matches!(
-                        Frame::classify(&message.text),
-                        Tagged::NotAnObject | Tagged::Untagged
-                    ) {
+                    if !starts_turn {
                         continue;
                     }
+                    queued_turns -= 1;
                     let result = tokio::select! {
                         biased;
                         () = self.lent.cancel.cancelled() => return,
                         result = self.turn(&message.from, &message.text) => result,
                     };
                     match result {
-                        Ok(()) => self.quiesce().await,
-                        Err(reason) => {
-                            if !self.alive.load(Ordering::SeqCst) {
+                        Ok(epoch) => {
+                            turn_succeeded = true;
+                            debt = self.suspend_debt(epoch).await;
+                            if !self.active() {
                                 return;
                             }
-                            self.set_phase(Phase::RecoveryRequired);
-                            self.mail(format!("recovery required: {reason}")).await;
+                            if self.gate.state().uncertain {
+                                self.report_uncertainty().await;
+                            }
+                            trace_suspend_deferred(debt, queued_turns);
+                        }
+                        Err(failure) => {
+                            turn_succeeded = false;
+                            debt = None;
+                            self.report_turn_failure(failure).await;
+                            if !self.active() {
+                                return;
+                            }
                         }
                     }
                 }
+                if !turn_succeeded {
+                    break;
+                }
+                snapshot = self.read_inbox(Some(&mut debt)).await;
+                carried = true;
+            }
+            if let Some(epoch) = debt {
+                self.quiesce(epoch).await;
             }
             tokio::select! { () = self.lent.cancel.cancelled() => break, () = tokio::time::sleep(runner::POLL) => {} }
         }
     }
+}
+
+fn trace_suspend_deferred(debt: Option<PhaseEpoch>, queued_turns: usize) {
+    if debt.is_some() && queued_turns > 0 {
+        tracing::debug!(queued_turns, "cloud suspend deferred for queued turns");
+    }
+}
+
+fn starts_turn(row: &MailboxMessage) -> bool {
+    matches!(Frame::classify(&row.text), Tagged::NotAnObject | Tagged::Untagged)
 }
 
 #[async_trait]

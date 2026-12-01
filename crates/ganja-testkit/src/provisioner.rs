@@ -104,10 +104,19 @@ impl FakeProvisioner {
 
     /// Models an owner's out-of-band suspend without cancelling any delayed wake.
     pub fn owner_recover(&self, worker: &Worker) {
+        self.set_out_of_band_state(worker, WorkerState::Suspended);
+    }
+
+    /// Models a crash independently of requests already admitted by the router.
+    pub fn crash(&self, worker: &Worker) {
+        self.set_out_of_band_state(worker, WorkerState::Crashed);
+    }
+
+    fn set_out_of_band_state(&self, worker: &Worker, observed: WorkerState) {
         if let Some(state) =
             self.control.lock().expect("fake control lock").workers.get_mut(worker.handle.as_str())
         {
-            *state = WorkerState::Suspended;
+            *state = observed;
         }
     }
 
@@ -233,6 +242,7 @@ pub struct WorkerRequest {
     /// Control-plane state when the request was admitted.
     pub state: WorkerState,
     /// Number of records returned by a successful message-list response.
+    /// Remains `None` unless counting is enabled.
     pub message_records: Option<usize>,
     headers: axum::http::HeaderMap,
 }
@@ -259,6 +269,7 @@ impl WorkerRequest {
 enum RouteStep {
     Reply(u16),
     Hold(Arc<Notify>),
+    HoldResponse { release: Arc<Notify>, replacement: u16 },
 }
 enum InitStep {
     Fail(ganja_serve::bootstrap::Stage),
@@ -269,6 +280,7 @@ enum InitStep {
 struct HttpScript {
     requests: Vec<WorkerRequest>,
     count_message_records: bool,
+    ignore_message_after: bool,
     routes: VecDeque<(String, RouteStep)>,
     bootstrap: VecDeque<InitStep>,
     bootstrap_calls: usize,
@@ -349,6 +361,11 @@ impl FakeServer {
         self.script.lock().expect("HTTP script lock").count_message_records = true;
     }
 
+    /// Emulates an older worker by forwarding message-list requests without `after`.
+    pub fn ignore_message_after(&self) {
+        self.script.lock().expect("HTTP script lock").ignore_message_after = true;
+    }
+
     /// Counts admitted clone operations, not POST attempts.
     pub fn bootstrap_calls(&self) -> usize {
         self.script.lock().expect("HTTP script lock").bootstrap_calls
@@ -371,6 +388,16 @@ impl FakeServer {
             .expect("HTTP script lock")
             .routes
             .push_back((path.to_owned(), RouteStep::Hold(Arc::clone(&release))));
+        release
+    }
+
+    /// Forwards the next matching request, then waits before replacing its reply.
+    pub fn hold_next_response(&self, path: &str, replacement: u16) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        self.script.lock().expect("HTTP script lock").routes.push_back((
+            path.to_owned(),
+            RouteStep::HoldResponse { release: Arc::clone(&release), replacement },
+        ));
         release
     }
 
@@ -507,7 +534,7 @@ async fn routed(
         }
         observed
     };
-    let (step, request_index, count_message_records) = {
+    let (step, request_index, count_message_records, ignore_message_after) = {
         let mut script = state.script.lock().expect("HTTP script lock");
         let request_index = script.requests.len();
         script.requests.push(WorkerRequest {
@@ -524,18 +551,20 @@ async fn routed(
             .position(|(match_path, _)| *match_path == path)
             .and_then(|position| script.routes.remove(position))
             .map(|(_, step)| step);
-        (step, request_index, script.count_message_records)
+        (step, request_index, script.count_message_records, script.ignore_message_after)
     };
     if observed == WorkerState::Gone {
         return plain_response(404);
     }
-    match step {
+    let response_barrier = match step {
         Some(RouteStep::Reply(status)) => return plain_response(status),
         Some(RouteStep::Hold(release)) => {
             tokio::select! { () = release.notified() => {}, () = state.cancel.cancelled() => return plain_response(503) }
+            None
         }
-        None => {}
-    }
+        Some(RouteStep::HoldResponse { release, replacement }) => Some((release, replacement)),
+        None => None,
+    };
     if !state.control.lock().expect("fake control lock").workers.contains_key(&worker) {
         return plain_response(404);
     }
@@ -547,14 +576,29 @@ async fn routed(
     let is_message_list = parts.method == axum::http::Method::GET
         && path.starts_with("/session/")
         && path.ends_with("/message");
-    let response = state
-        .client
-        .request(parts.method, format!("{target}{route}"))
-        .headers(parts.headers)
-        .body(body)
-        .send()
-        .await;
+    let Ok(mut url) = reqwest::Url::parse(&format!("{target}{route}")) else {
+        return plain_response(502);
+    };
+    if is_message_list && ignore_message_after && url.query().is_some() {
+        let pairs: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "after")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    let response =
+        state.client.request(parts.method, url).headers(parts.headers).body(body).send().await;
     let Ok(response) = response else { return plain_response(502) };
+    if let Some((release, replacement)) = response_barrier {
+        tokio::select! {
+            () = release.notified() => return plain_response(replacement),
+            () = state.cancel.cancelled() => return plain_response(503),
+        }
+    }
     let status = response.status();
     let mut headers = response.headers().clone();
     headers.remove(axum::http::header::TRANSFER_ENCODING);

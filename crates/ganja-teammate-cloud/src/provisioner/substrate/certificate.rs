@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer as _, X509Certificate};
 
-use super::kube::certificate_api;
+use super::kube::CertificateDiscovery;
 use super::tunnel::failure;
 use crate::provisioner::{ProvisionError, ProvisionErrorKind};
 
@@ -41,7 +41,11 @@ struct Issued {
 }
 
 impl RouterIdentity {
-    pub(super) async fn new(client: Client, trust: Vec<u8>) -> Result<Self, ProvisionError> {
+    pub(super) async fn new(
+        client: Client,
+        trust: Vec<u8>,
+        discovery: &CertificateDiscovery<'_>,
+    ) -> Result<Self, ProvisionError> {
         let identity = Self {
             client,
             trust: trust.into(),
@@ -49,7 +53,7 @@ impl RouterIdentity {
             renewal: Arc::new(Mutex::new(None)),
         };
         // Construction has no later caller that could use abandoned issuance.
-        identity.refresh().await?;
+        identity.refresh(discovery).await?;
         Ok(identity)
     }
 
@@ -69,7 +73,10 @@ impl RouterIdentity {
             } else {
                 let identity = self.clone();
                 // The task owns issuance beyond any individual connection's cap.
-                let task = tokio::spawn(async move { identity.refresh().await });
+                let task = tokio::spawn(async move {
+                    let discovery = CertificateDiscovery::new(&identity.client);
+                    identity.refresh(&discovery).await
+                });
                 let renewal = async move {
                     task.await
                         .map_err(|_| failure("router certificate", ProvisionErrorKind::Refused))?
@@ -83,7 +90,10 @@ impl RouterIdentity {
         renewal.await
     }
 
-    async fn refresh(&self) -> Result<Arc<ClientConfig>, ProvisionError> {
+    async fn refresh(
+        &self,
+        discovery: &CertificateDiscovery<'_>,
+    ) -> Result<Arc<ClientConfig>, ProvisionError> {
         let mut current = self.current.lock().await;
         let now = SystemTime::now();
         if let Some(issued) =
@@ -96,7 +106,7 @@ impl RouterIdentity {
         } else {
             ISSUE_BUDGET
         };
-        match tokio::time::timeout(budget, request(&self.client, &self.trust)).await {
+        match tokio::time::timeout(budget, request(discovery, &self.trust)).await {
             Ok(Ok(issued)) => {
                 let config = Arc::clone(&issued.config);
                 *current = Some(issued);
@@ -118,19 +128,18 @@ impl RouterIdentity {
     }
 }
 
-async fn request(client: &Client, trust: &[u8]) -> Result<Issued, ProvisionError> {
+async fn request(
+    discovery: &CertificateDiscovery<'_>,
+    trust: &[u8],
+) -> Result<Issued, ProvisionError> {
     let refused = || failure("router certificate", ProvisionErrorKind::Refused);
     let key = KeyPair::generate().map_err(|_| refused())?;
     let mut parameters = CertificateParams::default();
     parameters.distinguished_name = DistinguishedName::new();
     let csr = parameters.serialize_request(&key).map_err(|_| refused())?;
-    let (api, resource) = certificate_api(
-        client,
-        "podcertificaterequests",
-        "PodCertificateRequest",
-        Some("ate-system"),
-    )
-    .await?;
+    let (api, resource) = discovery
+        .api("podcertificaterequests", "PodCertificateRequest", Some("ate-system"))
+        .await?;
     let name = format!("ganja-{}", uuid::Uuid::now_v7());
     let mut object = DynamicObject::new(&name, &resource);
     object.metadata = ObjectMeta {
@@ -152,6 +161,7 @@ async fn request(client: &Client, trust: &[u8]) -> Result<Issued, ProvisionError
     if object.name_any() != cleanup.name {
         return Err(refused());
     }
+    let mut poll_delay = Duration::from_millis(100);
     let chain = loop {
         let object = api.get(&cleanup.name).await.map_err(|_| refused())?;
         let status = &object.data["status"];
@@ -169,7 +179,9 @@ async fn request(client: &Client, trust: &[u8]) -> Result<Issued, ProvisionError
                 break status["certificateChain"].as_str().ok_or_else(refused)?.to_owned();
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Check promptly for fast issuance while preserving the long-run polling rate.
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(500));
     };
     // Drop always schedules deletion, including cancellation during polling.
     drop(cleanup);

@@ -1171,3 +1171,85 @@ Pinned by: `crates/ganja-cli/src/completions_tests.rs`
 (`completions_prints_only_the_script_and_leaves_no_log_directory`,
 `completions_ends_quietly_when_its_reader_stops_reading`,
 `completions_refuses_a_shell_it_has_no_script_for`)
+
+## D593 — reuse the in-process actor router route for three seconds (2026-12-01)
+
+Crate: ganja-teammate-cloud
+Amends: none
+
+The in-process actor tunnel retains one resolved pod name and target port for
+its router Service in `ate-system` on service port 8444. A monotonic three-second
+lifetime starts when resolution finishes; hits do not extend it. One caller
+runs the Service GET and Pod LIST at a time. Others wait only for resolution,
+not for the port-forward, TLS, or CONNECT. Failed or cancelled resolutions are
+not shared. Each physical control connection still resolves its own route;
+the kubectl actor transport does not use this cache.
+
+An unsuccessful dial, including one dropped or timed out, invalidates only the
+generation it used. A port-forward or TLS failure permits one second dial only
+if the first used a route resolved by another call. The second takes the
+installed route if it is still valid, or resolves through the same queue. The
+first attempt to write CONNECT ends retry eligibility: the tunnel sends at
+most one CONNECT line, and the ingress sends the inner request at most once.
+Once CONNECT succeeds, inner request or response failures do not invalidate
+the route. All waits fall within the caller's existing deadline.
+
+The two Kubernetes lookups per actor connection become zero on a hit; each
+connection still has a port-forward and mTLS CONNECT. Rejected: multiplexed
+long-lived actor tunnels, because an idle tunnel conflicts with suspend fencing;
+and a watch-based cache here, because the installed role does not grant watch.
+
+Accepted residual risk: a stale pod can accept the port-forward and TLS but
+refuse or drop CONNECT. The ingress then returns the same bare failure and an
+ordinary request latches uncertain. A stalled attempt can leave too little time
+for repair. Either can occur during replacement even with one router replica.
+The cache identifies the pod by name rather than UID, so an unexpired entry
+can name a replacement pod; a dial to that replacement must pass the same
+router TLS verification before CONNECT.
+
+## D594 — suspend a cloud worker after queued turns finish (2026-12-01)
+
+Crate: ganja-teammate-cloud
+Amends: D577
+
+In both tunnel modes, the member processes one inbox snapshot at a time, in
+order, with shutdown taking priority over every row in that snapshot. After a
+successful turn it keeps the worker running if the snapshot still has a row
+that starts another turn. When it reaches the end, it reads the inbox once more
+and takes queued turns or shutdown without sleeping first. An empty, failed, or
+control-only read ends the burst; unread control rows stay for the ordinary
+poll. A failed or unsubmitted prune ends processing of that snapshot and
+settles any pending suspend before the ordinary poll. There is no idle linger.
+The request fence and permanent uncertainty latch still apply. The member
+queues the uncertainty notice once on a best-effort basis, even if it does not
+quiesce between turns.
+
+An automatic suspend is owed only when the successful turn still owns the move
+from `Turning` to `Idle`. The member settles that debt before sleeping. It
+checks the saved phase epoch under the transition lock: an owner action that
+writes a phase, or any other later phase write, voids the debt. Cancellation,
+retirement, and selected shutdown void it too. A failed turn always drops the
+debt. If the member is still active, it marks recovery required only if the
+turn's last phase epoch still matches. If an owner transition won, the notice
+says whether a prompt was sent instead of claiming recovery is required.
+
+For a stalled extra read or a stalled control prune with no known turn
+remaining, the member waits one 250 ms receipt observation before it starts
+settling the debt. That interval does not bound quiescence itself. The member
+then keeps waiting on the same receipt. An unresolved extra read establishes
+nothing about its contents, including whether shutdown takes priority, until
+it completes. A pending prune of a known queued turn never triggers suspend.
+
+On the normal path, the automatic suspend attempt and its snapshot move from
+every successful turn to the end of the burst. While turn rows are observed and
+processable at the snapshot boundaries, and absent shutdown or another
+interruption, the member attempts no automatic suspend and takes no new
+suspend snapshot. A late extra read or a failed prune can still start
+quiescence. Crashes or evictions can lose the burst's changes on the worker
+disk; pushed commits are unaffected. In the loopback fixture with three
+turn-starting rows in one snapshot and all turns successful, confirmed
+suspends and between-turn resumes went from 3 and 2 to 1 and 0, excluding
+launch; those counts are not a production guarantee.
+
+Pinned by: `crates/ganja-teammate-cloud/tests/fake_provisioner.rs` and
+`crates/ganja-teammate-cloud/src/member_tests.rs`.
