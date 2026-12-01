@@ -51,6 +51,9 @@ struct KubeState {
     certificate_events: watch::Sender<Vec<CertificateEvent>>,
     router_enabled: AtomicBool,
     pod_lookups: AtomicUsize,
+    service_lookups: AtomicUsize,
+    port_forwards: AtomicUsize,
+    discoveries: AtomicUsize,
     forwarded_pods: Mutex<Vec<String>>,
     connect_headers: Mutex<Vec<String>>,
     tokens: AtomicUsize,
@@ -87,6 +90,9 @@ impl KubeFixture {
             certificate_events: watch::channel(Vec::new()).0,
             router_enabled: AtomicBool::new(false),
             pod_lookups: AtomicUsize::new(0),
+            service_lookups: AtomicUsize::new(0),
+            port_forwards: AtomicUsize::new(0),
+            discoveries: AtomicUsize::new(0),
             forwarded_pods: Mutex::new(Vec::new()),
             connect_headers: Mutex::new(Vec::new()),
             tokens: AtomicUsize::new(0),
@@ -196,6 +202,7 @@ async fn kube_request(
     }
     if state.router_enabled.load(Ordering::SeqCst) {
         if path == "/api/v1/namespaces/ate-system/services/atenet-router" {
+            state.service_lookups.fetch_add(1, Ordering::SeqCst);
             return (
                 StatusCode::OK,
                 Json(
@@ -212,6 +219,9 @@ async fn kube_request(
                 ),
             );
         }
+    }
+    if path == "/apis/certificates.k8s.io/v1" || path == "/apis/certificates.k8s.io/v1beta1" {
+        state.discoveries.fetch_add(1, Ordering::SeqCst);
     }
     let discovery = format!("/apis/certificates.k8s.io/{}", state.version);
     if path == discovery {
@@ -448,6 +458,7 @@ async fn router_upgrade(
     Path(pod): Path<String>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    state.port_forwards.fetch_add(1, Ordering::SeqCst);
     state.forwarded_pods.lock().expect("forwarded pods lock").push(pod);
     upgrade
         .protocols(["v4.channel.k8s.io"])
@@ -544,6 +555,46 @@ async fn router_socket(mut socket: WebSocket, state: Arc<KubeState>) {
         }
     };
     tokio::join!(serve, bridge);
+}
+
+#[tokio::test]
+async fn startup_discovers_both_certificate_resources_separately() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    let _tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+    assert_eq!(
+        fixture.state.discoveries.load(Ordering::SeqCst),
+        2,
+        "certificate discovery requests at startup"
+    );
+}
+
+#[tokio::test]
+async fn an_actor_connection_resolves_the_service_and_pod_before_forwarding() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    fixture.state.router_enabled.store(true, Ordering::SeqCst);
+    let tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+    let actor = ObjectRef { atespace: "ganja".to_owned(), name: "worker".to_owned() };
+    let mut stream = tunnel.actor(&actor).await.expect("connect actor");
+    let mut prefix = [0; 8];
+    stream.read_exact(&mut prefix).await.expect("read prefix");
+    stream.write_all(b"inner").await.expect("send request");
+    let mut response = [0; 5];
+    stream.read_exact(&mut response).await.expect("read response");
+    assert_eq!(
+        fixture.state.service_lookups.load(Ordering::SeqCst),
+        1,
+        "service GETs per actor connection"
+    );
+    assert_eq!(
+        fixture.state.pod_lookups.load(Ordering::SeqCst),
+        1,
+        "pod LISTs per actor connection"
+    );
+    assert_eq!(
+        fixture.state.port_forwards.load(Ordering::SeqCst),
+        1,
+        "port-forward upgrades per actor connection"
+    );
 }
 
 #[tokio::test]
