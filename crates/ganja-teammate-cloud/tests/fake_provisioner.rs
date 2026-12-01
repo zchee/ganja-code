@@ -928,6 +928,77 @@ async fn three_queued_turns_suspend_once_without_resuming_between_turns() {
     hosted.close().await;
 }
 
+#[tokio::test]
+async fn a_deferred_suspend_logs_only_the_count_of_queued_turns() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    #[derive(Default)]
+    struct Fields(BTreeMap<String, String>);
+
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<(Level, Fields)>>>);
+
+    impl<S: Subscriber> Layer<S> for Capture {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0.lock().expect("event capture").push((*event.metadata().level(), fields));
+        }
+    }
+
+    const CANARY: &str = "queued-row-body-tracing-canary";
+    const DEFERRED: &str = "cloud suspend deferred for queued turns";
+    let capture = Capture::default();
+    // The current-thread runtime runs the member task under this subscriber too.
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let hosted = Hosted::new().await;
+    let second = format!("second request {CANARY}");
+    let third = format!(r#"{{"request":"third request {CANARY}"}}"#);
+    hosted.start_with_queue(&[&second, CONTROL_ROW, &third]).await;
+    hosted.wait_suspended(3).await;
+    hosted.close().await;
+
+    let events = capture.0.lock().expect("captured events");
+    let deferred: Vec<_> = events
+        .iter()
+        .filter(|(_, event)| event.0.get("message").is_some_and(|message| message == DEFERRED))
+        .collect();
+    assert_eq!(deferred.len(), 2);
+    for ((level, event), count) in deferred.into_iter().zip(["2", "1"]) {
+        assert_eq!(*level, Level::DEBUG);
+        assert_eq!(
+            event.0,
+            BTreeMap::from([
+                ("message".to_owned(), DEFERRED.to_owned()),
+                ("queued_turns".to_owned(), count.to_owned()),
+            ])
+        );
+    }
+    assert!(
+        events.iter().all(|(_, fields)| fields
+            .0
+            .iter()
+            .all(|(name, value)| !name.contains(CANARY) && !value.contains(CANARY))),
+        "captured events must never contain queued row bodies"
+    );
+}
+
 fn shutdown_frame(request_id: &str) -> String {
     serde_json::to_string(&ganja_protocol::team::Frame::ShutdownRequest(
         ganja_protocol::team::ShutdownRequest {
