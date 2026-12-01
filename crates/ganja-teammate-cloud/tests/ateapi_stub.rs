@@ -1,6 +1,7 @@
 //! Loopback control-plane fixtures never use the operator's cluster or credentials.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -81,6 +82,7 @@ struct KubeState {
     objects: Mutex<BTreeMap<String, Value>>,
     certificate_events: watch::Sender<Vec<CertificateEvent>>,
     router_enabled: AtomicBool,
+    control_target: Mutex<Option<SocketAddr>>,
     pod_lookups: AtomicUsize,
     service_lookups: AtomicUsize,
     next_router_lookup: Mutex<Option<(Pause, bool)>>,
@@ -125,6 +127,7 @@ impl KubeFixture {
             objects: Mutex::new(BTreeMap::new()),
             certificate_events: watch::channel(Vec::new()).0,
             router_enabled: AtomicBool::new(false),
+            control_target: Mutex::new(None),
             pod_lookups: AtomicUsize::new(0),
             service_lookups: AtomicUsize::new(0),
             next_router_lookup: Mutex::new(None),
@@ -257,6 +260,17 @@ async fn kube_request(
         );
     }
     if state.router_enabled.load(Ordering::SeqCst) {
+        if path == "/api/v1/namespaces/ate-system/services/api"
+            && state.control_target.lock().expect("control target lock").is_some()
+        {
+            state.service_lookups.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                Json(
+                    json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"api"},"spec":{"selector":{"app":"api"},"ports":[{"port":443}]}}),
+                ),
+            );
+        }
         if path == "/api/v1/namespaces/ate-system/services/atenet-router" {
             state.service_lookups.fetch_add(1, Ordering::SeqCst);
             let pause = state.next_router_lookup.lock().expect("router lookup lock").take();
@@ -532,6 +546,17 @@ async fn router_upgrade(
         .cloned()
         .unwrap_or_default();
     state.forwarded_pods.lock().expect("forwarded pods lock").push(pod);
+    if query.get("ports") == Some(&443) {
+        let target = *state.control_target.lock().expect("control target lock");
+        let Some(target) = target else { return StatusCode::NOT_FOUND.into_response() };
+        return upgrade
+            .protocols(["v4.channel.k8s.io"])
+            .on_upgrade(move |socket| async move {
+                let stream = TcpStream::connect(target).await.expect("dial loopback control");
+                bridge_port_forward(socket, stream, 443).await;
+            })
+            .into_response();
+    }
     if let Some(pause) = behavior.upgrade_pause.take() {
         pause.wait().await;
     }
@@ -623,39 +648,44 @@ async fn router_socket(
         stream.write_all(b"reply").await.expect("write inner response");
         stream.shutdown().await.expect("finish router stream");
     };
-    let bridge = async move {
-        // kube's port-forward protocol initializes both data and error channels.
-        let port = port.to_le_bytes();
-        for channel in [0, 1] {
-            socket
-                .send(Message::Binary(vec![channel, port[0], port[1]].into()))
-                .await
-                .expect("initialize port-forward channel");
-        }
-        let (mut read, mut write) = tokio::io::split(bridge_side);
-        let mut bytes = [0; 4096];
-        loop {
-            tokio::select! {
-                message = socket.recv() => match message {
-                    Some(Ok(Message::Binary(data))) if data.first() == Some(&0) => {
-                        if write.write_all(&data[1..]).await.is_err() { break; }
-                    },
-                    Some(Ok(Message::Ping(data))) => { let _ = socket.send(Message::Pong(data)).await; },
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {},
+    tokio::join!(serve, bridge_port_forward(socket, bridge_side, port));
+}
+
+async fn bridge_port_forward(
+    mut socket: WebSocket,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    port: u16,
+) {
+    // kube's port-forward protocol initializes both data and error channels.
+    let port = port.to_le_bytes();
+    for channel in [0, 1] {
+        socket
+            .send(Message::Binary(vec![channel, port[0], port[1]].into()))
+            .await
+            .expect("initialize port-forward channel");
+    }
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut bytes = [0; 4096];
+    loop {
+        tokio::select! {
+            message = socket.recv() => match message {
+                Some(Ok(Message::Binary(data))) if data.first() == Some(&0) => {
+                    if write.write_all(&data[1..]).await.is_err() { break; }
                 },
-                length = read.read(&mut bytes) => {
-                    let Ok(length) = length else { break };
-                    if length == 0 { let _ = socket.send(Message::Close(None)).await; break; }
-                    let mut data = Vec::with_capacity(length + 1);
-                    data.push(0);
-                    data.extend_from_slice(&bytes[..length]);
-                    if socket.send(Message::Binary(data.into())).await.is_err() { break; }
-                }
+                Some(Ok(Message::Ping(data))) => { let _ = socket.send(Message::Pong(data)).await; },
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {},
+            },
+            length = read.read(&mut bytes) => {
+                let Ok(length) = length else { break };
+                if length == 0 { let _ = socket.send(Message::Close(None)).await; break; }
+                let mut data = Vec::with_capacity(length + 1);
+                data.push(0);
+                data.extend_from_slice(&bytes[..length]);
+                if socket.send(Message::Binary(data.into())).await.is_err() { break; }
             }
         }
-    };
-    tokio::join!(serve, bridge);
+    }
 }
 
 #[tokio::test]
@@ -1025,6 +1055,88 @@ async fn a_stale_target_port_is_replaced_with_the_resolved_service_target() {
     fixture.state.actor_target_port.store(8445, Ordering::SeqCst);
     exchange_actor(&tunnel).await;
     fixture.assert_routing_counts((2, 2, 3), (2, 2));
+}
+
+async fn start_control_listener(fixture: &KubeFixture) -> (oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind control fixture");
+    *fixture.state.control_target.lock().expect("control target lock") =
+        Some(listener.local_addr().expect("control fixture address"));
+    let key = KeyPair::generate().expect("control serving key");
+    let certificate = CertificateParams::new(vec!["api.ate-system.svc".to_owned()])
+        .expect("control SAN")
+        .signed_by(&key, &fixture.state.issuer)
+        .expect("control certificate");
+    let identity = tonic::transport::Identity::from_pem(certificate.pem(), key.serialize_pem());
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let connection = listener.accept().await.map(|(stream, _)| stream);
+        Some((connection, listener))
+    });
+    let (shutdown, wait) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let service = axum::Router::new()
+            .fallback(|| async { [("content-type", "application/grpc"), ("grpc-status", "12")] });
+        tonic::transport::Server::builder()
+            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+            .expect("control serving TLS")
+            .serve_with_incoming_shutdown(service, incoming, async {
+                let _ = wait.await;
+            })
+            .await
+            .expect("serve control fixture");
+    });
+    (shutdown, task)
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_resolves_on_each_physical_connection_without_using_the_actor_cache() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    let channel = tunnel.control().await.expect("control channel");
+    let mut control = control_client::ControlClient::new(channel);
+    for connection in 1..=2 {
+        let (shutdown, server) = start_control_listener(&fixture).await;
+        let status =
+            control.get_actor(GetActorRequest::default()).await.expect_err("fixture status");
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "response from control listener");
+        fixture.assert_routing_counts((connection + 1, connection + 1, connection + 1), (1, 1));
+        shutdown.send(()).expect("signal control listener to close the connection");
+        server.await.expect("the physical control connection has closed");
+    }
+    exchange_actor(&tunnel).await;
+    fixture.assert_routing_counts((3, 3, 4), (2, 2));
+    assert_eq!(
+        *fixture.state.forwarded_pods.lock().expect("forwarded pods lock"),
+        ["router-1", "router-2", "router-3", "router-1"],
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_connect_refusal_returns_the_unchanged_bare_502_through_ingress() {
+    let _clock = inhibit_clock_auto_advance().await;
+    let (fixture, tunnel) = actor_tunnel().await;
+    exchange_actor(&tunnel).await;
+    fixture.set_router_behavior(
+        "router-1",
+        RouterBehavior { connect_reply: Some(CONNECT_REFUSED), ..Default::default() },
+    );
+    let proxy = ActorProxy::bind("ganja", Arc::new(tunnel)).await.expect("bind real ingress");
+    proxy.admit(&worker_ref()).expect("admit test actor");
+    let token = proxy.token_header();
+    let token = token.to_str().expect("ASCII proxy token");
+    let url = proxy.base_url();
+    let address = url.strip_prefix("http://").expect("loopback ingress URL");
+    let mut client = TcpStream::connect(address).await.expect("connect to ingress");
+    client.write_all(format!(
+        "POST /session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: {token}\r\n\r\n"
+    ).as_bytes()).await.expect("send one request through ingress");
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.expect("read ingress failure");
+    assert_eq!(
+        response,
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    fixture.assert_routing_counts((1, 1, 2), (2, 1));
 }
 
 #[derive(Debug, Default)]
