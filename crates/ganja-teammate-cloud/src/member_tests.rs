@@ -1372,7 +1372,7 @@ fn a_pre_prompt_read_returning_after_a_clear_cannot_restore_the_mark() {
     let generation = state.history.generation;
     let epoch = state.epoch;
     state.history.clear();
-    state.set(Phase::Suspended);
+    let owner_epoch = state.set(Phase::Suspended);
     let stale_floor = Some(MessageId::ascending());
 
     assert_eq!(
@@ -1381,6 +1381,7 @@ fn a_pre_prompt_read_returning_after_a_clear_cannot_restore_the_mark() {
     );
     assert!(state.history.last.is_none(), "a stale reply cannot put back a cleared mark");
     assert_eq!(state.phase, Phase::Suspended);
+    assert_eq!(state.epoch, owner_epoch);
 }
 
 #[test]
@@ -1392,7 +1393,7 @@ fn a_pre_prompt_read_cannot_publish_over_a_newer_phase() {
         history: HistoryMark { generation: 0, last: mark.clone() },
     };
     let epoch = state.epoch;
-    state.set(Phase::RecoveryRequired);
+    let owner_epoch = state.set(Phase::RecoveryRequired);
     let stale_floor = Some(MessageId::ascending());
 
     assert_eq!(
@@ -1401,6 +1402,7 @@ fn a_pre_prompt_read_cannot_publish_over_a_newer_phase() {
     );
     assert_eq!(state.history.last, mark, "the stale reply cannot publish its floor");
     assert_eq!(state.phase, Phase::RecoveryRequired);
+    assert_eq!(state.epoch, owner_epoch);
 }
 
 #[tokio::test]
