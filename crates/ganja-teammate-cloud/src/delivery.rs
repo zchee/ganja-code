@@ -6,6 +6,7 @@
 //! this combination of receipt credit, lane serialization and queued expiry.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
@@ -51,8 +52,11 @@ impl Payload {
             Self::Read { path } => path.as_os_str().len() + PAYLOAD_CAPACITY,
             Self::Prune { path, bytes, .. } => path.as_os_str().len() + bytes,
             Self::Write { path, envelope } => {
-                path.as_os_str().len()
-                    + serde_json::to_vec(envelope).map_or(usize::MAX / 2, |bytes| bytes.len())
+                let mut counter = ByteCounter(0);
+                path.as_os_str().len().saturating_add(
+                    serde_json::to_writer(&mut counter, envelope)
+                        .map_or(usize::MAX / 2, |()| counter.0),
+                )
             }
         }
     }
@@ -80,6 +84,19 @@ impl Payload {
                 .map_err(|_| IoFailure),
             ),
         }
+    }
+}
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

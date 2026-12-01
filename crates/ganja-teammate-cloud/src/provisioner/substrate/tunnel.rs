@@ -269,8 +269,9 @@ async fn read_head(io: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Provisi
         if length == 0 {
             return Err(failure("proxy header", ProvisionErrorKind::Transient));
         }
+        let search_start = bytes.len().saturating_sub(3);
         bytes.extend_from_slice(&chunk[..length]);
-        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        if bytes[search_start..].windows(4).any(|window| window == b"\r\n\r\n") {
             return Ok(bytes);
         }
         if bytes.len() >= HEADER_LIMIT {
