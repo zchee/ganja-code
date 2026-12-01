@@ -1046,6 +1046,11 @@ async fn cancelling_before_create_drops_issuance_discovery_without_scheduling_cl
         () = discovery.entered("issuance discovery held") => {}
     }
     drop(discovery);
+    assert_eq!(
+        fixture.state.requests.load(Ordering::SeqCst),
+        0,
+        "a create was sent before cancellation"
+    );
 
     // Spawn registers a task immediately even though it cannot run on this thread yet.
     let metrics = tokio::runtime::Handle::current().metrics();
