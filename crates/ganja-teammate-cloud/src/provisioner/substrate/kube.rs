@@ -152,11 +152,29 @@ impl KubeTunnel {
         api_service: &str,
         router_service: &str,
     ) -> Result<Self, ProvisionError> {
-        super::tunnel::parse_actor(&format!("{api_service}/{router_service}"))?;
+        Self::check_services(api_service, router_service)?;
         let discovery = CertificateDiscovery::new(&client);
         let trust = discovery.serving_trust().await?;
+        Self::from_trust(&discovery, api_service, router_service, trust).await
+    }
+
+    pub(super) fn check_services(
+        api_service: &str,
+        router_service: &str,
+    ) -> Result<(), ProvisionError> {
+        super::tunnel::parse_actor(&format!("{api_service}/{router_service}"))?;
+        Ok(())
+    }
+
+    pub(super) async fn from_trust(
+        discovery: &CertificateDiscovery<'_>,
+        api_service: &str,
+        router_service: &str,
+        trust: Vec<u8>,
+    ) -> Result<Self, ProvisionError> {
+        let client = discovery.client.clone();
         let channel = control_channel(client.clone(), &trust, api_service).await?;
-        let identity = RouterIdentity::new(client.clone(), trust, &discovery).await?;
+        let identity = RouterIdentity::new(client.clone(), trust, discovery).await?;
         Ok(Self {
             client,
             channel,

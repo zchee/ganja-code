@@ -22,7 +22,7 @@ use super::ateapi_v1::{
     SuspendOptions, UpdateActorEgressPolicyRequest,
 };
 use super::identity::AteapiIdentity;
-use super::kube::{KubeTunnel, client_from_config};
+use super::kube::{CertificateDiscovery, KubeTunnel, client_from_config, control_channel};
 use super::kubectl::KubectlTunnel;
 use super::settings::{Settings, TunnelMode};
 use super::tunnel::{ActorProxy, TOKEN_HEADER, Tunnel, failure, parse_actor};
@@ -147,30 +147,64 @@ impl SubstrateProvisioner {
             .map(SecretString::from)
             .ok_or_else(|| failure("GANJA_CLOUD_PASSWORD", ProvisionErrorKind::Refused))?;
         let client = client_from_config(config)?;
-        let identity = AteapiIdentity::new(client.clone()).await?;
-        let tunnel: Arc<dyn Tunnel> = match settings.tunnel {
-            TunnelMode::InProcess => Arc::new(
-                KubeTunnel::with_services(client, &settings.api_service, &settings.router_service)
-                    .await?,
-            ),
+        Self::with_kubernetes_client(settings, username.to_owned(), password, client).await
+    }
+
+    /// Starts the configured tunnel for a caller that already has a Kubernetes client.
+    ///
+    /// [`Self::connect`] delegates here after loading the operator configuration and building its client.
+    ///
+    /// # Errors
+    /// Refuses invalid settings, unavailable identities, missing serving trust, or a failed local bind.
+    pub async fn with_kubernetes_client(
+        settings: Settings,
+        username: String,
+        password: SecretString,
+        client: ::kube::Client,
+    ) -> Result<Self, ProvisionError> {
+        settings.validate()?;
+        let executable = match settings.tunnel {
+            TunnelMode::InProcess => {
+                KubeTunnel::check_services(&settings.api_service, &settings.router_service)?;
+                None
+            }
             TunnelMode::Kubectl => {
                 let executable = settings
                     .kubectl
                     .clone()
                     .ok_or_else(|| failure("kubectl", ProvisionErrorKind::Refused))?;
-                Arc::new(
-                    KubectlTunnel::connect(
-                        client,
-                        executable,
-                        settings.kubeconfig.clone(),
-                        settings.context.clone(),
-                        &settings.api_service,
-                    )
-                    .await?,
-                )
+                KubectlTunnel::check_paths(&executable, &settings.kubeconfig)?;
+                Some(executable)
             }
         };
-        Self::with_tunnel(settings, username.to_owned(), password, tunnel, identity).await
+        let discovery = CertificateDiscovery::new(&client);
+        // Trust is read-only. Hold its result until the bearer succeeds, but drop it on bearer failure.
+        let (identity, trust) = tokio::try_join!(
+            biased;
+            AteapiIdentity::new(client.clone()),
+            async { Ok(discovery.serving_trust().await) },
+        )?;
+        let trust = trust?;
+        let tunnel: Arc<dyn Tunnel> = if let Some(executable) = executable {
+            let channel = control_channel(client, &trust, &settings.api_service).await?;
+            Arc::new(KubectlTunnel::from_channel(
+                channel,
+                executable,
+                settings.kubeconfig.clone(),
+                settings.context.clone(),
+            ))
+        } else {
+            Arc::new(
+                KubeTunnel::from_trust(
+                    &discovery,
+                    &settings.api_service,
+                    &settings.router_service,
+                    trust,
+                )
+                .await?,
+            )
+        };
+        Self::with_tunnel(settings, username, password, tunnel, identity).await
     }
 
     /// Assembles a provisioner over an explicit tunnel and scoped API identity.

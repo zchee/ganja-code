@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,13 +50,27 @@ impl KubectlTunnel {
         context: Option<String>,
         api_service: &str,
     ) -> Result<Self, ProvisionError> {
+        Self::check_paths(&executable, &kubeconfig)?;
+        let trust = CertificateDiscovery::new(&client).serving_trust().await?;
+        let channel = control_channel(client, &trust, api_service).await?;
+        Ok(Self::from_channel(channel, executable, kubeconfig, context))
+    }
+
+    pub(super) fn check_paths(executable: &Path, kubeconfig: &Path) -> Result<(), ProvisionError> {
         if !executable.is_absolute() || !kubeconfig.is_absolute() {
             return Err(failure("proxy configuration", ProvisionErrorKind::Refused));
         }
         tracing::warn!("kubectl proxy local ports cannot be token-protected by ganja");
-        let trust = CertificateDiscovery::new(&client).serving_trust().await?;
-        let channel = control_channel(client, &trust, api_service).await?;
-        Ok(Self { channel, executable, kubeconfig, context, proxies: Mutex::new(BTreeMap::new()) })
+        Ok(())
+    }
+
+    pub(super) fn from_channel(
+        channel: Channel,
+        executable: PathBuf,
+        kubeconfig: PathBuf,
+        context: Option<String>,
+    ) -> Self {
+        Self { channel, executable, kubeconfig, context, proxies: Mutex::new(BTreeMap::new()) }
     }
 }
 

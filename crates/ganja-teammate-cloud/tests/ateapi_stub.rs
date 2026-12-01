@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,8 +15,10 @@ use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ganja_teammate_cloud::provisioner::ProvisionError;
+use ganja_teammate_cloud::provisioner::substrate::SubstrateProvisioner;
 use ganja_teammate_cloud::provisioner::substrate::ateapi_v1::*;
 use ganja_teammate_cloud::provisioner::substrate::kube::KubeTunnel;
+use ganja_teammate_cloud::provisioner::substrate::settings::{Settings, TunnelMode};
 use ganja_teammate_cloud::provisioner::substrate::tunnel::{ActorProxy, Tunnel, TunnelIo};
 use http::{Method, StatusCode, Uri};
 use rcgen::{CertificateParams, CertificateSigningRequestParams, IsCa, Issuer, KeyPair, SanType};
@@ -190,6 +193,14 @@ impl KubeFixture {
         let client = ganja_teammate_cloud::provisioner::substrate::kube::client_from_config(config)
             .expect("loopback Kubernetes client");
         Self { client, state, server }
+    }
+
+    fn in_process_client(&self) -> kube::Client {
+        // Drive the real Kubernetes request and response code without socket scheduling
+        // while stepping a held response or using the paused clock.
+        let service =
+            axum::Router::new().fallback(kube_request).with_state(Arc::clone(&self.state));
+        kube::Client::new(service, "default")
     }
 
     fn set_router_behavior(&self, pod: &str, behavior: RouterBehavior) {
@@ -836,7 +847,9 @@ async fn router_fixture_can_fail_before_or_after_receiving_connect() {
 async fn startup_fetches_each_certificate_inventory_at_most_once() {
     for (version, expected) in [("v1", 1), ("v1beta1", 2)] {
         let fixture = KubeFixture::start(version, 0).await;
-        let _tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+        let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+            .await
+            .expect("start in-process provisioner");
         assert_eq!(
             fixture.state.discoveries.load(Ordering::SeqCst),
             expected,
@@ -858,9 +871,9 @@ async fn startup_selects_certificate_resources_in_different_versions() {
             0,
         )
         .await;
-        let _tunnel = KubeTunnel::connect(fixture.client.clone())
+        let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
             .await
-            .expect("create tunnel with split versions");
+            .expect("start with split certificate API versions");
         assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
     }
@@ -868,8 +881,6 @@ async fn startup_selects_certificate_resources_in_different_versions() {
 
 #[tokio::test]
 async fn startup_refuses_a_missing_certificate_request_resource_but_kubectl_does_not_need_it() {
-    use ganja_teammate_cloud::provisioner::substrate::kubectl::KubectlTunnel;
-
     let fixture = KubeFixture::with_discovery(
         CertificateDiscovery {
             trust_version: Some("v1"),
@@ -879,19 +890,14 @@ async fn startup_refuses_a_missing_certificate_request_resource_but_kubectl_does
         0,
     )
     .await;
-    let error =
-        KubeTunnel::connect(fixture.client.clone()).await.expect_err("no issuance resource");
+    let error = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+        .await
+        .expect_err("no issuance resource");
     assert!(error.to_string().contains("router certificate"));
     assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
-    let _tunnel = KubectlTunnel::connect(
-        fixture.client.clone(),
-        "/operator/kubectl".into(),
-        "/operator/kubeconfig".into(),
-        None,
-        "api",
-    )
-    .await
-    .expect("kubectl requires only serving trust");
+    let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::Kubectl)
+        .await
+        .expect("kubectl requires only serving trust");
     assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 3);
     assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
 }
@@ -907,11 +913,118 @@ async fn startup_does_not_fall_back_to_beta_after_stable_discovery_is_refused() 
         0,
     )
     .await;
-    let error =
-        KubeTunnel::connect(fixture.client.clone()).await.expect_err("forbidden is not missing");
+    let error = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+        .await
+        .expect_err("forbidden is not missing");
     assert!(error.to_string().contains("certificate discovery"));
     assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
     assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+fn start_substrate(
+    client: kube::Client,
+    mode: TunnelMode,
+) -> impl Future<Output = Result<SubstrateProvisioner, ProvisionError>> {
+    let mut settings = Settings::parse("kubeconfig = '/operator/config'\ntemplate = 'worker'\ngit_credential_uri = 'ate-secret://kubernetes/ganja-cloud/git/token'\n").expect("startup settings");
+    settings.tunnel = mode;
+    if mode == TunnelMode::Kubectl {
+        settings.kubectl = Some("/operator/kubectl".into());
+    }
+    SubstrateProvisioner::with_kubernetes_client(
+        settings,
+        "ganja".to_owned(),
+        "stub-worker-password".into(),
+        client,
+    )
+}
+
+fn pause_request(slot: &Mutex<Option<Pause>>) -> (Pause, watch::Sender<bool>) {
+    let (pause, release) = Pause::new();
+    let mut slot = slot.lock().expect("request pause lock");
+    assert!(slot.is_none(), "request already paused");
+    *slot = Some(pause.clone());
+    (pause, release)
+}
+
+async fn await_startup_requests(
+    mut startup: Pin<&mut impl Future<Output = Result<SubstrateProvisioner, ProvisionError>>>,
+    bearer: &Pause,
+    discovery: &Pause,
+) {
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before the requests were released: {result:?}"),
+        () = async {
+            tokio::join!(bearer.entered("startup bearer"), discovery.entered("startup serving trust discovery"));
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn startup_enters_both_requests_before_either_completes_in_both_tunnel_modes() {
+    for mode in [TunnelMode::InProcess, TunnelMode::Kubectl] {
+        let fixture = KubeFixture::start("v1", 0).await;
+        let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+        let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+        let mut startup = Box::pin(start_substrate(fixture.client.clone(), mode));
+        await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+        release_bearer.send(true).expect("release entered bearer request");
+        assert!(futures::poll!(&mut startup).is_pending(), "startup must wait for trust");
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+        release_discovery.send(true).expect("release entered serving trust discovery");
+        watchdog("startup finished", startup).await.expect("start configured tunnel");
+        assert_eq!(
+            fixture.state.requests.load(Ordering::SeqCst),
+            usize::from(mode == TunnelMode::InProcess)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_bearer_drops_held_discovery_without_creating_a_certificate_request() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    fixture.state.token_mode.store(1, Ordering::SeqCst);
+    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+    drop(discovery);
+    release_bearer.send(true).expect("release entered bearer request");
+    let error = watchdog("bearer error while discovery is held", startup)
+        .await
+        .expect_err("bearer refused");
+    assert!(error.to_string().contains("ateapi identity"));
+    assert!(!format!("{error:?} {error}").contains(TOKEN_CANARY));
+    assert_eq!(release_discovery.receiver_count(), 0, "held discovery must be dropped");
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_trust_failure_is_held_until_the_bearer_succeeds() {
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1beta1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: true,
+        },
+        0,
+    )
+    .await;
+    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+    drop(discovery);
+    release_discovery.send(true).expect("release entered serving trust discovery");
+    // The in-process response becomes ready in this poll, with the bearer still held.
+    assert!(futures::poll!(&mut startup).is_pending(), "trust failure must wait for the bearer");
+    assert_eq!(release_discovery.receiver_count(), 0, "discovery produced its refusal");
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+    release_bearer.send(true).expect("release entered bearer request");
+    let error = watchdog("held trust failure", startup).await.expect_err("discovery refused");
+    assert!(error.to_string().contains("certificate discovery"));
+    assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
     assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
 }
 
