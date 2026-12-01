@@ -1858,6 +1858,48 @@ async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt()
 }
 
 #[tokio::test]
+async fn a_successful_history_reply_after_crash_inspection_cannot_send_a_prompt() {
+    use ganja_teammate_cloud::state::Phase;
+
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("prior history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/message", hosted.session.as_str());
+    let history = hosted.server.hold_next(&path);
+    hosted.send("must not be sent");
+    hosted
+        .wait_for("the pre-prompt read is in flight", || {
+            hosted.message_request_counts() == [Some(1), None]
+        })
+        .await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.crash(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    assert!(control.resume_for_inspection().await.is_err());
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    history.notify_one();
+    hosted
+        .wait_for("the owner is told the phase changed before the prompt", || {
+            hosted.mail_containing(
+                "message was not completed (nothing was sent): worker phase changed before the prompt",
+            ) == 1
+        })
+        .await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2)]);
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    assert_eq!(hosted.prompts(), 1);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_worker_that_ignores_the_bound_still_triggers_fallback_for_an_empty_suffix() {
     let hosted = Hosted::new().await;
     hosted.server.count_message_records();

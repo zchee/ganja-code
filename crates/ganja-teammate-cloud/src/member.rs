@@ -242,14 +242,6 @@ impl HistoryMark {
         self.last = None;
         self.generation += 1;
     }
-
-    fn publish(&mut self, generation: u64, floor: &Option<MessageId>) -> Result<(), &'static str> {
-        if self.generation != generation {
-            return Err("worker history changed before the prompt");
-        }
-        self.last.clone_from(floor);
-        Ok(())
-    }
 }
 
 struct PhaseVersion {
@@ -260,6 +252,22 @@ struct PhaseVersion {
 }
 
 impl PhaseVersion {
+    fn begin_prompt(
+        &mut self,
+        generation: u64,
+        epoch: PhaseEpoch,
+        floor: &Option<MessageId>,
+    ) -> Result<PhaseEpoch, &'static str> {
+        if self.history.generation != generation {
+            return Err("worker history changed before the prompt");
+        }
+        if self.epoch != epoch {
+            return Err("worker phase changed before the prompt");
+        }
+        self.history.last.clone_from(floor);
+        Ok(self.set(Phase::Prompting))
+    }
+
     fn set(&mut self, phase: Phase) -> PhaseEpoch {
         self.phase = phase;
         self.epoch.0 += 1;
@@ -1233,8 +1241,7 @@ impl CloudMember {
             let last = self.read_turn_floor(client, &session, history.last.as_ref()).await?;
             {
                 let mut state = self.phase.lock().expect("member phase lock");
-                state.history.publish(history.generation, &last)?;
-                epoch = state.set(Phase::Prompting);
+                epoch = state.begin_prompt(history.generation, epoch, &last)?;
             }
             let prompt_text = runner::envelope(from, text);
             let prompt = async {

@@ -104,10 +104,19 @@ impl FakeProvisioner {
 
     /// Models an owner's out-of-band suspend without cancelling any delayed wake.
     pub fn owner_recover(&self, worker: &Worker) {
+        self.set_out_of_band_state(worker, WorkerState::Suspended);
+    }
+
+    /// Models a crash independently of requests already admitted by the router.
+    pub fn crash(&self, worker: &Worker) {
+        self.set_out_of_band_state(worker, WorkerState::Crashed);
+    }
+
+    fn set_out_of_band_state(&self, worker: &Worker, observed: WorkerState) {
         if let Some(state) =
             self.control.lock().expect("fake control lock").workers.get_mut(worker.handle.as_str())
         {
-            *state = WorkerState::Suspended;
+            *state = observed;
         }
     }
 
