@@ -947,7 +947,16 @@ async fn a_row_arriving_during_the_turn_runs_once_before_suspend() {
     let hosted = Hosted::new().await;
     let first = hosted.start_with_held_prompt(&[]).await;
     hosted.send("arrived during the first turn");
+    let second =
+        hosted.server.hold_next(&format!("/session/{}/prompt_async", hosted.session.as_str()));
+    let clock = ManualClock::pause();
     first.notify_one();
+    hosted
+        .wait_for("carried row reaches the router without a poll sleep", || hosted.prompts() == 2)
+        .await;
+    assert_eq!(hosted.suspends(), 0, "the burst has not finished");
+    second.notify_one();
+    drop(clock);
     hosted.wait_suspended(2).await;
     assert_eq!(hosted.prompts(), 2);
     assert_eq!(hosted.suspends(), 1);
@@ -980,7 +989,18 @@ async fn control_mail_found_after_a_turn_does_not_keep_the_worker_awake() {
     let hosted = Hosted::new().await;
     let first = hosted.start_with_held_prompt(&[]).await;
     hosted.send(CONTROL_ROW);
+    let suspend =
+        hosted.provisioner.hold_next(ganja_testkit::provisioner::ProvisionOperation::Suspend);
+    let clock = ManualClock::pause();
     first.notify_one();
+    hosted
+        .wait_for("suspend starts after the control-only lookahead", || hosted.suspends() == 1)
+        .await;
+    let contents = ganja_team::mailbox::read(&hosted.inbox()).expect("worker inbox");
+    assert_eq!(contents.valid.len(), 1, "lookahead must not prune control-only mail");
+    assert_eq!(contents.valid[0].text, CONTROL_ROW);
+    suspend.notify_one();
+    drop(clock);
     hosted.wait_suspended(1).await;
     hosted
         .wait_for("normal poll eventually consumes control mail", || {
@@ -1035,10 +1055,8 @@ async fn a_failed_middle_turn_reports_recovery_once_and_the_next_row_recovers() 
     hosted.close().await;
 }
 
-#[cfg(unix)]
 struct ManualClock(tokio::task::JoinHandle<()>);
 
-#[cfg(unix)]
 impl ManualClock {
     fn pause() -> Self {
         tokio::time::pause();
@@ -1050,13 +1068,13 @@ impl ManualClock {
             }
         }))
     }
+    #[cfg(unix)]
     async fn finish_observation(&self) {
         // Tokio rounds a timer deadline up to the next millisecond tick.
         tokio::time::advance(std::time::Duration::from_millis(251)).await;
     }
 }
 
-#[cfg(unix)]
 impl Drop for ManualClock {
     fn drop(&mut self) {
         self.0.abort();
