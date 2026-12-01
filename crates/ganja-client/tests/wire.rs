@@ -731,6 +731,37 @@ async fn messages_and_shell_follow_the_existing_wire_shapes() {
 }
 
 #[tokio::test]
+async fn a_server_that_ignores_the_encoded_history_bound_still_yields_the_suffix() {
+    let bound = "legacy &+/%=?#é";
+    let history = ["a", bound, "z-first", "z-second"].map(|id| {
+        let mut message = Message::user(id);
+        message.id = id.to_owned().into();
+        message
+    });
+    let stub = Stub::always(Reply::ok(serde_json::to_string(&history).expect("history"))).await;
+
+    let suffix = stub.client().messages_after(&session(), &history[1].id).await.expect("messages");
+    assert_eq!(suffix, history[2..]);
+    let requests = stub.received();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(
+        requests[0].path,
+        "/session/ses_attached/message?after=legacy+%26%2B%2F%25%3D%3F%23%C3%A9"
+    );
+}
+
+#[tokio::test]
+async fn a_bounded_history_read_refuses_skew_even_in_a_message_before_the_bound() {
+    let body = r#"[{"id":"a","role":"user","parts":[],"time":{"created":10},"unknown":true}]"#;
+    let stub = Stub::always(Reply::ok(body)).await;
+    let bound = "z".to_owned().into();
+
+    let result = stub.client().messages_after(&session(), &bound).await;
+    assert!(matches!(result, Err(ClientError::Skew { .. })), "{result:?}");
+}
+
+#[tokio::test]
 async fn an_unknown_stored_message_field_is_version_skew() {
     let mut message = serde_json::to_value(Message::user("stored")).expect("message");
     message["unknown"] = true.into();
