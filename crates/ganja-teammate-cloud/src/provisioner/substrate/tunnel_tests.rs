@@ -2,6 +2,99 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 
+struct ChunkedReader {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl AsyncRead for ChunkedReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(chunk) = self.chunks.pop_front() {
+            assert!(chunk.len() <= buffer.remaining());
+            buffer.put_slice(&chunk);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn chunked(chunks: impl IntoIterator<Item = Vec<u8>>) -> ChunkedReader {
+    ChunkedReader { chunks: chunks.into_iter().collect() }
+}
+
+async fn old_read_head(io: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, ProvisionError> {
+    let mut bytes = Vec::with_capacity(4096);
+    loop {
+        let mut chunk = [0; 4096];
+        let length = io
+            .read(&mut chunk)
+            .await
+            .map_err(|_| failure("proxy header", ProvisionErrorKind::Transient))?;
+        if length == 0 {
+            return Err(failure("proxy header", ProvisionErrorKind::Transient));
+        }
+        bytes.extend_from_slice(&chunk[..length]);
+        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Ok(bytes);
+        }
+        if bytes.len() >= HEADER_LIMIT {
+            return Err(failure("proxy header", ProvisionErrorKind::Refused));
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_delimiters_survive_every_split_and_preserve_buffered_payload() {
+    let head = b"GET / HTTP/1.1\r\n\r\n";
+    for split in 1..4 {
+        let at = head.len() - 4 + split;
+        let mut second = head[at..].to_vec();
+        second.extend_from_slice(b"body");
+        let mut reader = chunked([head[..at].to_vec(), second]);
+        assert_eq!(
+            read_head(&mut reader).await.expect("split head"),
+            [head.as_slice(), b"body"].concat(),
+            "split at {split}"
+        );
+    }
+    let mut reader = chunked(head.iter().map(|byte| vec![*byte]));
+    assert_eq!(read_head(&mut reader).await.expect("single bytes"), head);
+}
+
+#[tokio::test]
+async fn incomplete_and_oversized_heads_keep_their_error_kinds() {
+    let mut eof = chunked([b"unterminated".to_vec()]);
+    assert_eq!(read_head(&mut eof).await.expect_err("EOF").kind, ProvisionErrorKind::Transient);
+    let mut oversized = chunked((0..HEADER_LIMIT / 4096).map(|_| vec![b'x'; 4096]));
+    assert_eq!(
+        read_head(&mut oversized).await.expect_err("limit").kind,
+        ProvisionErrorKind::Refused
+    );
+    let mut last = vec![b'x'; 4092];
+    last.extend_from_slice(b"\r\n\r\n");
+    let mut at_limit =
+        chunked((0..HEADER_LIMIT / 4096 - 1).map(|_| vec![b'x'; 4096]).chain([last]));
+    assert_eq!(read_head(&mut at_limit).await.expect("delimiter at limit").len(), HEADER_LIMIT);
+}
+
+#[tokio::test]
+async fn incremental_head_scan_matches_full_scan_for_each_chunking() {
+    for input in [b"head\r\n\r\npayload".as_slice(), b"unfinished\r\n"] {
+        for size in 1..=input.len() {
+            let chunks: Vec<_> = input.chunks(size).map(<[u8]>::to_vec).collect();
+            let actual = read_head(&mut chunked(chunks.clone()))
+                .await
+                .map_err(|error| (error.operation, error.kind));
+            let expected = old_read_head(&mut chunked(chunks))
+                .await
+                .map_err(|error| (error.operation, error.kind));
+            assert_eq!(actual, expected, "chunk size {size}");
+        }
+    }
+}
+
 #[test]
 fn routing_consumes_outer_headers_and_preserves_the_inner_password_and_body() {
     let input = b"POST /session HTTP/1.1\r\nHost: localhost\r\nate-target-actor: ganja/worker\r\nx-ganja-proxy-token: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nAuthorization: Basic secret-canary\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbody";
