@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn serialized_mail_size_matches_the_encoded_bytes() {
+    for text in ["quotes \" and slash \\", "control \n\r\t\u{0001}", "日本語 🌿", ""] {
+        let envelope = message(text);
+        let path = PathBuf::from("inbox");
+        let expected =
+            path.as_os_str().len() + serde_json::to_vec(&envelope).expect("encode").len();
+        assert_eq!(Payload::Write { path, envelope: Box::new(envelope) }.bytes(), expected);
+    }
+}
+
+#[test]
+fn mail_at_the_byte_limit_is_admitted_but_one_byte_over_is_refused() {
+    let lane = Lane::on(Service::start());
+    let home = tempfile::tempdir().expect("home");
+    let path = home.path().join("inbox");
+    let base = message("");
+    let overhead = path.as_os_str().len() + serde_json::to_vec(&base).expect("encode").len();
+    let mut envelope = base;
+    envelope.text = "x".repeat(PAYLOAD_CAPACITY - overhead);
+    let exact = Payload::Write { path: path.clone(), envelope: Box::new(envelope.clone()) };
+    assert_eq!(exact.bytes(), PAYLOAD_CAPACITY);
+    let receipt = lane.submit(exact).expect("at limit");
+    envelope.text.push('x');
+    let over = Payload::Write { path, envelope: Box::new(envelope) };
+    assert_eq!(over.bytes(), PAYLOAD_CAPACITY + 1);
+    assert_eq!(lane.submit(over).unwrap_err(), DropReason::Oversize);
+    drop(receipt);
+}
+
+#[test]
 fn missing_test_observations_do_not_poison_the_delivery_service() {
     let service = Service::start();
     for observation in ["kind", "sequence", "last sequence", "last read sequence"] {
