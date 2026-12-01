@@ -1131,6 +1131,8 @@ async fn a_stalled_control_prune_starts_quiesce_when_no_turn_is_queued() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stalled_turn_prune_neither_suspends_nor_dispatches_until_the_same_prune_finishes() {
+    // Only this fixture's runner submits mailbox work on this test thread.
+    let (delivery, _log_scope) = ganja_testkit::LogCapture::install(tracing::Level::DEBUG);
     let hosted = Hosted::new().await;
     let first = hosted.start_with_held_prompt(&["second request"]).await;
     let queued = std::fs::read(hosted.inbox()).expect("saved turn row");
@@ -1141,7 +1143,7 @@ async fn a_stalled_turn_prune_neither_suspends_nor_dispatches_until_the_same_pru
     clock.finish_observation().await;
     hosted
         .wait_for("the native prune is observed late", || {
-            Hosted::delivery_log().logged().lines().any(|line| {
+            delivery.logged().lines().any(|line| {
                 line.contains("cloud delivery observation")
                     && line.contains("kind=\"prune\"")
                     && line.contains("outcome=\"Late\"")
@@ -1156,15 +1158,15 @@ async fn a_stalled_turn_prune_neither_suspends_nor_dispatches_until_the_same_pru
     assert_eq!(hosted.prompts(), 2);
     assert_eq!(hosted.suspends(), 1);
     assert_eq!(hosted.resumes(), 1);
-    let log = Hosted::delivery_log().logged();
+    let log = delivery.logged();
     assert_eq!(
         log.lines()
             .filter(
-                |line| line.contains("cloud delivery started") && line.contains("kind=\"prune\"")
+                |line| line.contains("cloud delivery admitted") && line.contains("kind=\"prune\"")
             )
             .count(),
         2,
-        "one native prune per row: {log}"
+        "one prune receipt admitted per row: {log}"
     );
     hosted.close().await;
 }
