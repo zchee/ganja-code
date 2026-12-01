@@ -1298,10 +1298,11 @@ impl CloudMember {
             let item = item
                 .ok_or("event stream held before a terminal response")?
                 .map_err(|_| "event stream failed")?;
-            if let Resumed::Event(event) = &item
-                && let Some(id) = self.events()?.cursor().await
-            {
-                self.traced(|trace| trace.event(&id, event));
+            if let Resumed::Event(event) = &item {
+                let tracing = self.trace.lock().expect("trace writer lock").is_some();
+                if tracing && let Some(id) = self.events()?.cursor().await {
+                    self.traced(|trace| trace.event(&id, event));
+                }
             }
             match item {
                 Resumed::Gap { head } => {

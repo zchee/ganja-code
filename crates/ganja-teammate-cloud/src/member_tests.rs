@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicUsize;
+
 use ganja_client::EventId;
 use ganja_client::sse::{Connected, Replay};
 use ganja_team::{MemberName, TeamName, TeamsRoot, mailbox};
@@ -1096,6 +1098,9 @@ struct QuietSource {
     hold_started: Notify,
     hold_release: Mutex<Option<Arc<Notify>>>,
     invalidations: std::sync::atomic::AtomicUsize,
+    queued_events: Mutex<VecDeque<Event>>,
+    cursor_seq: AtomicUsize,
+    cursor_calls: AtomicUsize,
 }
 
 #[async_trait]
@@ -1104,10 +1109,15 @@ impl EventSource for QuietSource {
         let Some(mut permit) = self.gate.admit(Door::Stream) else { return Ok(None) };
         permit.classify(AttemptOutcome::Serve);
         *self.permit.lock().expect("stream permit") = Some(permit);
-        Ok(Some(Connected { head: cursor(), replay: Replay::Fresh }))
+        Ok(Some(Connected { head: cursor(0), replay: Replay::Fresh }))
     }
 
     async fn next(&self) -> Option<Result<Resumed, ClientError>> {
+        let event = self.queued_events.lock().expect("queued events").pop_front();
+        if let Some(event) = event {
+            self.cursor_seq.fetch_add(1, Ordering::SeqCst);
+            return Some(Ok(Resumed::Event(Box::new(event))));
+        }
         let notified = self.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -1136,12 +1146,15 @@ impl EventSource for QuietSource {
         self.hold().await;
     }
     async fn cursor(&self) -> Option<EventId> {
-        Some(cursor())
+        self.cursor_calls.fetch_add(1, Ordering::SeqCst);
+        Some(cursor(self.cursor_seq.load(Ordering::SeqCst)))
     }
 }
 
-fn cursor() -> EventId {
-    "01998ad0-0000-7000-8000-000000000000-0".parse().expect("cursor")
+const TRACE_EPOCH: &str = "01998ad0-0000-7000-8000-000000000000";
+
+fn cursor(seq: usize) -> EventId {
+    format!("{TRACE_EPOCH}-{seq}").parse().expect("cursor")
 }
 
 struct Fixture {
@@ -1239,6 +1252,9 @@ impl Fixture {
             hold_started: Notify::new(),
             hold_release: Mutex::new(None),
             invalidations: std::sync::atomic::AtomicUsize::new(0),
+            queued_events: Mutex::new(VecDeque::new()),
+            cursor_seq: AtomicUsize::new(0),
+            cursor_calls: AtomicUsize::new(0),
         });
         Arc::get_mut(&mut member).expect("unique member").events = Some(source.clone());
         member.set_phase(Phase::Idle);
@@ -1246,6 +1262,26 @@ impl Fixture {
         member.gate.open_rest();
         source.connect().await.expect("connect");
         Self { _home: home, member, source, provisioner, worker }
+    }
+
+    fn script_terminal_turn(&self) -> MessageId {
+        let session_id = SessionId::ascending();
+        *self.member.session.lock().expect("session") = Some(session_id.clone());
+        let message = Message::assistant("fake");
+        let message_id = message.id.clone();
+        let completed = message.time.created;
+        self.source.queued_events.lock().expect("queued events").extend([
+            Event::MessageStarted { session_id: session_id.clone(), message },
+            Event::MessageFinished {
+                session_id,
+                message_id: message_id.clone(),
+                reason: FinishReason::Completed,
+                usage: None,
+                error: None,
+                completed,
+            },
+        ]);
+        message_id
     }
 
     async fn flush_notifications(&self) {
@@ -1273,6 +1309,57 @@ impl Fixture {
     fn suspends(&self) -> usize {
         self.provisioner.suspended.load(Ordering::SeqCst)
     }
+}
+
+#[tokio::test]
+async fn a_streamed_turn_does_not_read_the_cursor_without_tracing() {
+    let fixture = Fixture::new().await;
+    *fixture.member.trace.lock().expect("trace writer") = None;
+    let message_id = fixture.script_terminal_turn();
+
+    fixture.member.wait_for_terminal(None, None, false).await.expect("streamed turn");
+
+    assert_eq!(
+        fixture.member.terminal.lock().expect("terminal decisions").get(&message_id),
+        Some(&Some(FinishReason::Completed)),
+    );
+    assert_eq!(fixture.source.cursor_calls.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_traced_streamed_turn_records_the_event_types_and_cursor_ids() {
+    use crate::trace::TraceFrame;
+
+    let fixture = Fixture::new().await;
+    let trace_dir = fixture._home.path().join("trace");
+    *fixture.member.trace.lock().expect("trace writer") =
+        Some(TraceLog::from_directory(&trace_dir, "worker").expect("open private trace"));
+    let message_id = fixture.script_terminal_turn();
+
+    fixture.member.wait_for_terminal(None, None, false).await.expect("streamed turn");
+
+    let contents = std::fs::read_to_string(trace_dir.join("worker.jsonl")).expect("trace contents");
+    let frames: Vec<TraceFrame> =
+        contents.lines().map(|line| serde_json::from_str(line).expect("trace frame")).collect();
+    assert_eq!(
+        frames,
+        [
+            TraceFrame {
+                epoch: TRACE_EPOCH.to_owned(),
+                seq: 1,
+                event_type: "message_started".to_owned(),
+                message_id: Some(message_id.as_str().to_owned()),
+            },
+            TraceFrame {
+                epoch: TRACE_EPOCH.to_owned(),
+                seq: 2,
+                event_type: "message_finished".to_owned(),
+                message_id: Some(message_id.as_str().to_owned()),
+            },
+        ],
+    );
+    assert_eq!(fixture.source.cursor_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
