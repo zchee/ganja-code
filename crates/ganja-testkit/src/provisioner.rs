@@ -233,6 +233,7 @@ pub struct WorkerRequest {
     /// Control-plane state when the request was admitted.
     pub state: WorkerState,
     /// Number of records returned by a successful message-list response.
+    /// Remains `None` unless counting is enabled.
     pub message_records: Option<usize>,
     headers: axum::http::HeaderMap,
 }
@@ -270,6 +271,7 @@ enum InitStep {
 struct HttpScript {
     requests: Vec<WorkerRequest>,
     count_message_records: bool,
+    ignore_message_after: bool,
     routes: VecDeque<(String, RouteStep)>,
     bootstrap: VecDeque<InitStep>,
     bootstrap_calls: usize,
@@ -348,6 +350,11 @@ impl FakeServer {
     /// Enables buffering successful message-list replies to record their lengths.
     pub fn count_message_records(&self) {
         self.script.lock().expect("HTTP script lock").count_message_records = true;
+    }
+
+    /// Emulates an older worker by forwarding message-list requests without `after`.
+    pub fn ignore_message_after(&self) {
+        self.script.lock().expect("HTTP script lock").ignore_message_after = true;
     }
 
     /// Counts admitted clone operations, not POST attempts.
@@ -518,7 +525,7 @@ async fn routed(
         }
         observed
     };
-    let (step, request_index, count_message_records) = {
+    let (step, request_index, count_message_records, ignore_message_after) = {
         let mut script = state.script.lock().expect("HTTP script lock");
         let request_index = script.requests.len();
         script.requests.push(WorkerRequest {
@@ -535,7 +542,7 @@ async fn routed(
             .position(|(match_path, _)| *match_path == path)
             .and_then(|position| script.routes.remove(position))
             .map(|(_, step)| step);
-        (step, request_index, script.count_message_records)
+        (step, request_index, script.count_message_records, script.ignore_message_after)
     };
     if observed == WorkerState::Gone {
         return plain_response(404);
@@ -560,13 +567,22 @@ async fn routed(
     let is_message_list = parts.method == axum::http::Method::GET
         && path.starts_with("/session/")
         && path.ends_with("/message");
-    let response = state
-        .client
-        .request(parts.method, format!("{target}{route}"))
-        .headers(parts.headers)
-        .body(body)
-        .send()
-        .await;
+    let Ok(mut url) = reqwest::Url::parse(&format!("{target}{route}")) else {
+        return plain_response(502);
+    };
+    if is_message_list && ignore_message_after && url.query().is_some() {
+        let pairs: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "after")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    let response =
+        state.client.request(parts.method, url).headers(parts.headers).body(body).send().await;
     let Ok(response) = response else { return plain_response(502) };
     if let Some((release, replacement)) = response_barrier {
         tokio::select! {
