@@ -38,6 +38,7 @@ fn fixture(name: &str) -> (FakeProvisioner, WorkerSpec) {
 
 #[cfg(unix)]
 struct HeldInbox {
+    path: std::path::PathBuf,
     paired: tokio::sync::oneshot::Receiver<()>,
     release: std::sync::mpsc::Sender<Vec<u8>>,
     writer: std::thread::JoinHandle<()>,
@@ -57,17 +58,25 @@ impl HeldInbox {
         );
         let (paired, reader) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel::<Vec<u8>>();
+        let fifo = path.clone();
         let writer = std::thread::spawn(move || {
             use std::io::Write as _;
 
-            let mut file = std::fs::OpenOptions::new().write(true).open(path).expect("FIFO paired");
+            let mut file = std::fs::OpenOptions::new().write(true).open(fifo).expect("FIFO paired");
             if paired.send(()).is_ok()
                 && let Ok(contents) = released.recv()
             {
                 file.write_all(&contents).expect("deliver inbox contents");
             }
         });
-        Self { paired: reader, release, writer }
+        Self { path, paired: reader, release, writer }
+    }
+
+    fn finish(self, observed: Vec<u8>, on_disk: &[u8]) {
+        std::fs::remove_file(&self.path).expect("unlink paired FIFO");
+        std::fs::write(&self.path, on_disk).expect("restore regular inbox");
+        self.release.send(observed).expect("release native operation");
+        self.writer.join().expect("FIFO writer joins");
     }
 
     async fn wait_paired(&mut self) {
@@ -445,15 +454,25 @@ impl Hosted {
         launch: std::time::Duration,
         health_fault: Option<LaunchHealthFault>,
     ) -> Self {
-        Self::delivery_log();
-        let home = tempfile::tempdir().expect("fixture home");
-        let storage = ganja_core::Storage::open(home.path().join("storage"));
-        let session = ganja_testkit::seed_session(&storage, 0);
         let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![
             ganja_testkit::says("first answer"),
             ganja_testkit::says("second answer"),
             ganja_testkit::says("third answer"),
         ]);
+        Self::with_provider(launch, health_fault, provider, ganja_serve::EventJournal::default())
+            .await
+    }
+
+    async fn with_provider(
+        launch: std::time::Duration,
+        health_fault: Option<LaunchHealthFault>,
+        provider: Arc<dyn ganja_core::provider::Provider>,
+        journal: ganja_serve::EventJournal,
+    ) -> Self {
+        Self::delivery_log();
+        let home = tempfile::tempdir().expect("fixture home");
+        let storage = ganja_core::Storage::open(home.path().join("storage"));
+        let session = ganja_testkit::seed_session(&storage, 0);
         let engine = Arc::new(ganja_core::Engine::persistent(
             provider,
             "fake",
@@ -465,6 +484,7 @@ impl Hosted {
         let mut config =
             ganja_testkit::provisioner::ServeConfig::in_directory(home.path().to_owned());
         config.storage = Some(storage.clone());
+        config.journal = journal;
         let (provisioner, server) =
             FakeProvisioner::serving(engine, config, "ganja", "test-password")
                 .await
@@ -537,6 +557,72 @@ impl Hosted {
             )
             .await
             .expect("cloud spawn");
+    }
+
+    async fn start_with_queue(&self, queued: &[&str]) {
+        use ganja_testkit::provisioner::ProvisionOperation;
+
+        let release = self.provisioner.hold_next(ProvisionOperation::Resume);
+        let mut launch = Box::pin(self.start());
+        tokio::select! {
+            () = &mut launch => panic!("launch must remain held"),
+            () = self.wait_for("launch reaches resume", || self.resumes() == 1) => {},
+        }
+        for text in queued {
+            self.send(text);
+        }
+        release.notify_one();
+        launch.await;
+    }
+
+    async fn start_with_held_prompt(&self, queued: &[&str]) -> Arc<Notify> {
+        let release =
+            self.server.hold_next(&format!("/session/{}/prompt_async", self.session.as_str()));
+        self.start_with_queue(queued).await;
+        self.wait_for("first prompt reaches the fixture", || self.prompts() == 1).await;
+        release
+    }
+
+    async fn wait_for(&self, reason: &str, satisfied: impl Fn() -> bool) {
+        // Native mailbox workers and the OS network are not on Tokio's clock.
+        let watchdog = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !satisfied() {
+            assert!(
+                std::time::Instant::now() < watchdog,
+                "{reason}: {}",
+                self.boundary_diagnostics()
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn prompts(&self) -> usize {
+        self.server
+            .requests()
+            .iter()
+            .filter(|request| request.path.ends_with("/prompt_async"))
+            .count()
+    }
+
+    fn resumes(&self) -> usize {
+        self.provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Resume)
+            .count()
+    }
+
+    fn phase(&self) -> ganja_teammate_cloud::state::Phase {
+        ganja_teammate_cloud::control(&self.registry, &self.name).expect("cloud control").phase()
+    }
+
+    fn mail_containing(&self, text: &str) -> usize {
+        ganja_team::mailbox::read(&self.registry.lead_inbox())
+            .expect("lead mail")
+            .valid
+            .iter()
+            .filter(|row| row.text.contains(text))
+            .count()
     }
 
     fn idle_count(&self) -> usize {
@@ -812,6 +898,490 @@ async fn three_queued_turns_suspend_once_without_resuming_between_turns() {
         0,
         "resumes between queued turns"
     );
+    hosted.close().await;
+}
+
+fn shutdown_frame(request_id: &str) -> String {
+    serde_json::to_string(&ganja_protocol::team::Frame::ShutdownRequest(
+        ganja_protocol::team::ShutdownRequest {
+            request_id: request_id.to_owned(),
+            from: "team-lead".to_owned(),
+            reason: None,
+            timestamp: ganja_team::record::now_iso8601(),
+        },
+    ))
+    .expect("shutdown frame")
+}
+
+const CONTROL_ROW: &str = r#"{"type":"fixture_control"}"#;
+
+#[tokio::test]
+async fn a_row_arriving_during_the_turn_runs_once_before_suspend() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&[]).await;
+    hosted.send("arrived during the first turn");
+    first.notify_one();
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.resumes(), 1, "only launch resumes the worker");
+    assert!(ganja_team::mailbox::read(&hosted.inbox()).expect("worker inbox").valid.is_empty());
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_found_after_a_turn_takes_priority_without_suspending_or_resuming() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&[]).await;
+    hosted.send("must not run before shutdown");
+    hosted.send(&shutdown_frame("burst-shutdown"));
+    first.notify_one();
+    hosted
+        .wait_for("shutdown acknowledged", || hosted.mail_containing("burst-shutdown") == 1)
+        .await;
+    assert_eq!(hosted.suspends(), 0);
+    assert_eq!(hosted.resumes(), 1, "shutdown never resumes the worker");
+    assert_eq!(hosted.prompts(), 1, "even an earlier row does not start a turn");
+    let lead_inbox = hosted.registry.lead_inbox();
+    let _home = hosted.close().await;
+    let mail = ganja_team::mailbox::read(&lead_inbox).expect("final lead mail");
+    assert_eq!(mail.valid.iter().filter(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == "burst-shutdown")).count(), 1);
+}
+
+#[tokio::test]
+async fn control_mail_found_after_a_turn_does_not_keep_the_worker_awake() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&[]).await;
+    hosted.send(CONTROL_ROW);
+    first.notify_one();
+    hosted.wait_suspended(1).await;
+    hosted
+        .wait_for("normal poll eventually consumes control mail", || {
+            ganja_team::mailbox::read(&hosted.inbox()).expect("worker inbox").valid.is_empty()
+        })
+        .await;
+    assert_eq!(hosted.prompts(), 1);
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.resumes(), 1);
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_prune_pays_the_debt_before_the_next_poll_retries_the_row() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&["prune must succeed before this turn"]).await;
+    let queued = std::fs::read(hosted.inbox()).expect("saved queued row");
+    let mut prune = HeldInbox::install(hosted.inbox());
+    first.notify_one();
+    prune.wait_paired().await;
+    assert_eq!(hosted.prompts(), 1);
+    prune.finish(vec![0xff], &queued);
+    hosted.wait_suspended(1).await;
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.prompts(), 2, "failed prune did not dispatch; retry did");
+    assert_eq!(hosted.suspends(), 2);
+    assert_eq!(hosted.resumes(), 2, "the retry resumes only after the debt is paid");
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_middle_turn_reports_recovery_once_and_the_next_row_recovers() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&["second request", "third request"]).await;
+    let message_path = format!("/session/{}/message", hosted.session.as_str());
+    hosted.server.reply_next(&message_path, 502);
+    let resume =
+        hosted.provisioner.hold_next(ganja_testkit::provisioner::ProvisionOperation::Resume);
+    first.notify_one();
+    hosted.wait_for("recovery for the third row enters resume", || hosted.resumes() == 2).await;
+    assert_eq!(hosted.prompts(), 1, "the failed history read sent no prompt");
+    assert_eq!(hosted.suspends(), 0, "the failed turn never pays a prior debt");
+    hosted
+        .wait_for("one recovery mail", || hosted.mail_containing("recovery required:") == 1)
+        .await;
+    resume.notify_one();
+    hosted.wait_idle(2).await;
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.suspends(), 0, "bare 502 permanently latched uncertainty");
+    assert_eq!(hosted.mail_containing("recovery required:"), 1);
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+struct ManualClock(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl ManualClock {
+    fn pause() -> Self {
+        tokio::time::pause();
+        // Native FIFO and socket work cannot wake Tokio until the OS schedules
+        // it. Do not let Tokio advance past a receipt observation while waiting.
+        Self(tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        }))
+    }
+    async fn finish_observation(&self) {
+        // Tokio rounds a timer deadline up to the next millisecond tick.
+        tokio::time::advance(std::time::Duration::from_millis(251)).await;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManualClock {
+    fn drop(&mut self) {
+        self.0.abort();
+        tokio::time::resume();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_extra_read_starts_quiesce_without_waiting_for_the_receipt() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&[]).await;
+    let mut read = HeldInbox::install(hosted.inbox());
+    let suspended =
+        hosted.provisioner.hold_next(ganja_testkit::provisioner::ProvisionOperation::Suspend);
+    let clock = ManualClock::pause();
+    first.notify_one();
+    read.wait_paired().await;
+    assert_eq!(hosted.suspends(), 0, "the receipt has not used its observation period");
+    clock.finish_observation().await;
+    hosted
+        .wait_for("held suspend begins before extra read completes", || hosted.suspends() == 1)
+        .await;
+    assert_eq!(hosted.phase(), ganja_teammate_cloud::state::Phase::Suspending);
+    suspended.notify_one();
+    hosted
+        .wait_for("suspend confirmed", || {
+            hosted.phase() == ganja_teammate_cloud::state::Phase::Suspended
+        })
+        .await;
+    read.finish(b"[]".to_vec(), b"[]");
+    drop(clock);
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_control_prune_starts_quiesce_when_no_turn_is_queued() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&[CONTROL_ROW]).await;
+    let queued = std::fs::read(hosted.inbox()).expect("saved control row");
+    let mut prune = HeldInbox::install(hosted.inbox());
+    let suspended =
+        hosted.provisioner.hold_next(ganja_testkit::provisioner::ProvisionOperation::Suspend);
+    let clock = ManualClock::pause();
+    first.notify_one();
+    prune.wait_paired().await;
+    assert_eq!(hosted.suspends(), 0);
+    clock.finish_observation().await;
+    hosted
+        .wait_for("held suspend begins before control prune completes", || hosted.suspends() == 1)
+        .await;
+    assert_eq!(hosted.phase(), ganja_teammate_cloud::state::Phase::Suspending);
+    suspended.notify_one();
+    hosted
+        .wait_for("suspend confirmed", || {
+            hosted.phase() == ganja_teammate_cloud::state::Phase::Suspended
+        })
+        .await;
+    prune.finish(queued.clone(), &queued);
+    drop(clock);
+    hosted
+        .wait_for("same prune finishes", || {
+            ganja_team::mailbox::read(&hosted.inbox()).expect("worker inbox").valid.is_empty()
+        })
+        .await;
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.prompts(), 1);
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_turn_prune_neither_suspends_nor_dispatches_until_the_same_prune_finishes() {
+    let hosted = Hosted::new().await;
+    let first = hosted.start_with_held_prompt(&["second request"]).await;
+    let queued = std::fs::read(hosted.inbox()).expect("saved turn row");
+    let mut prune = HeldInbox::install(hosted.inbox());
+    let clock = ManualClock::pause();
+    first.notify_one();
+    prune.wait_paired().await;
+    clock.finish_observation().await;
+    hosted
+        .wait_for("the native prune is observed late", || {
+            Hosted::delivery_log().logged().lines().any(|line| {
+                line.contains("cloud delivery observation")
+                    && line.contains("kind=\"prune\"")
+                    && line.contains("outcome=\"Late\"")
+            })
+        })
+        .await;
+    assert_eq!(hosted.suspends(), 0);
+    assert_eq!(hosted.prompts(), 1);
+    prune.finish(queued.clone(), &queued);
+    drop(clock);
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.resumes(), 1);
+    let log = Hosted::delivery_log().logged();
+    assert_eq!(
+        log.lines()
+            .filter(
+                |line| line.contains("cloud delivery started") && line.contains("kind=\"prune\"")
+            )
+            .count(),
+        2,
+        "one native prune per row: {log}"
+    );
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Lookahead {
+    Carry,
+    Empty,
+    Failed,
+}
+
+#[cfg(unix)]
+async fn assert_owner_transition_survives_lookahead(
+    lookahead: Lookahead,
+    inspect: bool,
+    fail_suspend: bool,
+    uncertain: bool,
+) {
+    use ganja_teammate_cloud::provisioner::ProvisionErrorKind;
+    use ganja_teammate_cloud::state::Phase;
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let first = if uncertain {
+        let response = hosted.server.hold_next_response(&prompt_path, 502);
+        hosted.start().await;
+        hosted.wait_for("first prompt reached", || hosted.prompts() == 1).await;
+        response
+    } else {
+        hosted.start_with_held_prompt(&[]).await
+    };
+    hosted.send("second request");
+    let queued = std::fs::read(hosted.inbox()).expect("saved queued row");
+    let mut read = HeldInbox::install(hosted.inbox());
+    let next_prompt = hosted.server.hold_next(&prompt_path);
+    let clock = ManualClock::pause();
+    first.notify_one();
+    read.wait_paired().await;
+    assert_eq!(hosted.phase(), Phase::Idle, "successful turn earned suspend debt");
+    if uncertain {
+        hosted
+            .wait_for("uncertainty was reported before the read", || {
+                hosted.mail_containing("earlier request") == 1
+            })
+            .await;
+    }
+    let worker = hosted.provisioner.worker(&hosted.name).expect("running worker");
+    hosted.provisioner.owner_recover(&worker);
+    if fail_suspend {
+        hosted.provisioner.fail_next(ProvisionOperation::Suspend, ProvisionErrorKind::Transient);
+    }
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    if inspect {
+        assert!(
+            control.resume_for_inspection().await.is_err(),
+            "inspection observes unexpected suspension"
+        );
+    } else {
+        control.report_external_revert().await;
+    }
+    assert_eq!(hosted.phase(), Phase::Suspended);
+    let observed = match lookahead {
+        Lookahead::Carry => queued.clone(),
+        Lookahead::Empty => b"[]".to_vec(),
+        Lookahead::Failed => vec![0xff],
+    };
+    read.finish(observed, &queued);
+    drop(clock);
+    hosted
+        .wait_for("owner-suspended worker resumes and starts the next turn", || {
+            hosted.prompts() == 2
+        })
+        .await;
+    assert_eq!(hosted.suspends(), 0, "owner action voided the old suspend");
+    assert_eq!(hosted.resumes(), 2, "closed owner admission was not reopened by old debt");
+    assert_eq!(hosted.mail_containing("suspension was not confirmed"), 0);
+    if fail_suspend {
+        next_prompt.notify_one();
+        hosted
+            .wait_for("next turn gets its own suspend attempt", || {
+                hosted.mail_containing("suspension was not confirmed") == 1
+            })
+            .await;
+        assert_eq!(hosted.suspends(), 1, "next turn, not old debt, used the failure");
+    }
+    hosted.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_owner_revert_voids_old_debt_when_the_extra_read_carries_a_turn() {
+    assert_owner_transition_survives_lookahead(Lookahead::Carry, false, false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_owner_revert_voids_old_debt_on_an_empty_extra_read_even_if_suspend_would_fail() {
+    assert_owner_transition_survives_lookahead(Lookahead::Empty, false, true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_owner_revert_voids_old_debt_on_a_failed_extra_read_with_uncertainty_latched() {
+    assert_owner_transition_survives_lookahead(Lookahead::Failed, false, false, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspection_that_observes_an_outside_transition_voids_old_suspend_debt() {
+    assert_owner_transition_survives_lookahead(Lookahead::Empty, true, false, false).await;
+}
+
+#[tokio::test]
+async fn a_bare_502_on_an_accepted_prompt_reports_uncertainty_before_the_next_turn_finishes() {
+    let hosted = Hosted::new().await;
+    let path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let first = hosted.server.hold_next_response(&path, 502);
+    let second = hosted.server.hold_next(&path);
+    hosted.start_with_queue(&["second request"]).await;
+    hosted.wait_for("first request reaches the router", || hosted.prompts() == 1).await;
+    first.notify_one();
+    hosted.wait_for("second prompt enters its hold", || hosted.prompts() == 2).await;
+    hosted
+        .wait_for("first turn reports the latch without quiescing", || {
+            hosted.mail_containing("earlier request") == 1
+        })
+        .await;
+    assert_eq!(hosted.suspends(), 0);
+    second.notify_one();
+    hosted.wait_idle(2).await;
+    assert_eq!(hosted.mail_containing("earlier request"), 1);
+    assert_eq!(hosted.suspends(), 0);
+    assert_eq!(hosted.resumes(), 1);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_owner_revert_survives_a_turn_failure_before_the_prompt_is_sent() {
+    let hosted = Hosted::new().await;
+    let path = format!("/session/{}/message", hosted.session.as_str());
+    let history = hosted.server.hold_next_response(&path, 502);
+    hosted.start().await;
+    hosted
+        .wait_for("history request reaches router", || {
+            hosted.server.requests().iter().any(|request| request.path == path)
+        })
+        .await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.owner_recover(&worker);
+    control.report_external_revert().await;
+    history.notify_one();
+    hosted
+        .wait_for("owner gets honest failure", || {
+            hosted.mail_containing("message was not completed (nothing was sent)") == 1
+        })
+        .await;
+    assert_eq!(hosted.phase(), ganja_teammate_cloud::state::Phase::Suspended);
+    assert_eq!(hosted.mail_containing("recovery required:"), 0);
+    assert_eq!(hosted.prompts(), 0);
+    assert_eq!(hosted.suspends(), 0);
+    hosted.close().await;
+}
+
+struct HeldProvider;
+
+#[async_trait::async_trait]
+impl ganja_core::provider::Provider for HeldProvider {
+    fn id(&self) -> &str {
+        "held"
+    }
+
+    async fn stream(
+        &self,
+        _: ganja_core::provider::ChatRequest,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        futures::stream::BoxStream<'static, ganja_core::provider::ProviderEvent>,
+        ganja_core::provider::ProviderError,
+    > {
+        Ok(Box::pin(futures::stream::pending()))
+    }
+}
+
+#[tokio::test]
+async fn an_owner_revert_survives_a_turn_failure_after_the_prompt_is_sent() {
+    let hosted = Hosted::with_provider(
+        std::time::Duration::from_secs(5),
+        None,
+        Arc::new(HeldProvider),
+        ganja_serve::EventJournal::default(),
+    )
+    .await;
+    hosted.start().await;
+    hosted
+        .wait_for("prompt was sent and turn owns Turning", || {
+            hosted.phase() == ganja_teammate_cloud::state::Phase::Turning
+        })
+        .await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.owner_recover(&worker);
+    control.report_external_revert().await;
+    hosted
+        .wait_for("owner gets honest failure", || {
+            hosted.mail_containing("message was not completed (prompt sent; outcome unknown)") == 1
+        })
+        .await;
+    assert_eq!(hosted.phase(), ganja_teammate_cloud::state::Phase::Suspended);
+    assert_eq!(hosted.mail_containing("recovery required:"), 0);
+    assert_eq!(hosted.prompts(), 1);
+    assert_eq!(hosted.suspends(), 0);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_stream_gap_inside_a_burst_is_reconciled_before_the_worker_suspends() {
+    use std::num::NonZeroUsize;
+
+    let journal = ganja_serve::EventJournal::with_limits(
+        NonZeroUsize::new(512).expect("nonzero frames"),
+        NonZeroUsize::new(4096).expect("nonzero bytes"),
+    );
+    // The second answer's single delta cannot fit in the journal. It is
+    // removed before any stream reader can get it, regardless of scheduling.
+    let text = "recovered second answer ".repeat(512);
+    let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![
+        ganja_testkit::says("first answer"),
+        ganja_testkit::says(&text),
+    ]);
+    let hosted =
+        Hosted::with_provider(std::time::Duration::from_secs(5), None, provider, journal).await;
+    hosted.start_with_queue(&["second request"]).await;
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.mail_containing("final text may be incomplete"), 1);
+    assert_eq!(hosted.mail_containing(&text), 1, "gap recovery reads the durable reply");
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.resumes(), 1);
     hosted.close().await;
 }
 

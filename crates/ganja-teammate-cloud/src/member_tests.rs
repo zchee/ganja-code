@@ -1907,6 +1907,20 @@ async fn an_absent_initial_envelope_does_not_wait_forever_or_claim_idle() {
 }
 
 #[tokio::test]
+async fn a_turn_that_loses_the_idle_compare_and_set_earns_no_suspend_debt() {
+    let fixture = Fixture::new().await;
+    let turning = fixture.member.set_phase(Phase::Turning);
+    let control = CloudControl(Arc::clone(&fixture.member));
+    control.report_external_revert().await;
+
+    assert!(fixture.member.suspend_debt(turning).await.is_none());
+    assert_eq!(fixture.member.phase(), Phase::Suspended);
+    assert!(!fixture.member.gate.state().rest_open);
+    assert!(!fixture.member.gate.state().stream_open);
+    assert_eq!(fixture.suspends(), 0);
+}
+
+#[tokio::test]
 async fn a_healthy_stream_is_actively_ended_before_suspend() {
     let fixture = Fixture::new().await;
     let source = fixture.source.clone();
