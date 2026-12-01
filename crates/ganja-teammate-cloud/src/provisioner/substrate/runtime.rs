@@ -160,7 +160,8 @@ impl SubstrateProvisioner {
     ///
     /// Before requesting the bearer or serving trust, this constructor validates the
     /// settings and checks the service names in in-process mode. Kubectl mode requires
-    /// an explicit absolute executable and the `atenet-router` router service.
+    /// absolute paths to the kubectl executable and kubeconfig, and the `atenet-router`
+    /// router service.
     ///
     /// # Errors
     /// Refuses invalid settings or endpoint credentials, unavailable identities, missing

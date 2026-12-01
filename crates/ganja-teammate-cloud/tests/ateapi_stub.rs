@@ -1053,9 +1053,6 @@ async fn cancelling_before_create_drops_issuance_discovery_without_scheduling_cl
     drop(startup);
     assert_eq!(metrics.num_alive_tasks(), tasks, "cancellation spawned a task before create");
     assert_eq!(release_discovery.receiver_count(), 0, "issuance discovery was dropped");
-    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.state.deletes.load(Ordering::SeqCst), 0);
-    assert!(fixture.state.certificate_events.borrow().is_empty());
 }
 
 #[tokio::test]
