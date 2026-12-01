@@ -470,7 +470,7 @@ fn unstored(id: &str) -> ApiError {
 }
 
 /// `GET /session/{id}/message` (`groups/session.ts:85`): the stored
-/// transcript, oldest first, read-only. `after` is an exclusive lexical
+/// transcript, in ascending id order, read-only. `after` is an exclusive lexical
 /// bound, not a lookup. `after=` uses the empty string as the bound; an
 /// undecodable query value is treated as absent, just like `directory`.
 /// The first `after` wins; an undecodable first value or an undecodable query
