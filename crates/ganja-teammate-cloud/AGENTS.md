@@ -15,7 +15,8 @@ Hosted teammate lifecycle above `ganja-core`. The engine never imports this crat
 
 Separate stream and REST doors gate worker requests, except bounded launch health probes after bootstrap through the first decoded health.
 The member attempts automatic suspend at the end of queued turns, without idle linger. A late extra read or failed prune can start settlement sooner; a later phase write voids pending suspend.
-Quiesce closes both doors; the stream hold acknowledges after interrupting any active read or attempt and dropping the stream and its permit. Then quiesce drains REST and checks the permanent uncertainty latch.
+Quiesce closes both doors; the stream hold acknowledges after interrupting any active read or attempt and dropping the stream and its permit.
+Then quiesce drains REST and checks the permanent uncertainty latch.
 Each health wait emits one INFO event `launch health wait ended`: member, attempts, failures, unfinished, nine fixed kind counters, elapsed ms and outcome.
 Ordinary logs: `$XDG_DATA_HOME/ganja/log/ganja.<local-date>.log`, default `~/.local/share/ganja/log/` on every platform, including macOS.
 `attempts = failures + unfinished + (outcome == ready ? 1 : 0)`; the nine kind counters sum to failures.
