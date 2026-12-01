@@ -714,6 +714,46 @@ impl Hosted {
 }
 
 #[tokio::test]
+async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    let release = hosted.provisioner.hold_next(ProvisionOperation::Resume);
+    let mut starting = Box::pin(hosted.start());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                () = &mut starting => panic!("launch must remain held"),
+                () = tokio::task::yield_now() => {
+                    if hosted.provisioner.calls().iter().any(|(operation, _)| *operation == ProvisionOperation::Resume) {
+                        break;
+                    }
+                }
+            }
+        }
+    }).await.expect("launch reaches held resume");
+    hosted.send("second request");
+    hosted.send("third request");
+    let calls_before = hosted.provisioner.calls().len();
+    release.notify_one();
+    starting.await;
+    hosted.wait_suspended(3).await;
+    let calls = hosted.provisioner.calls();
+    let turns = &calls[calls_before..];
+    assert_eq!(
+        turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Suspend).count(),
+        3,
+        "confirmed suspends for three queued turns"
+    );
+    assert_eq!(
+        turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Resume).count(),
+        2,
+        "resumes between queued turns"
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_launch_health_gap_does_not_disable_the_first_suspend() {
     let hosted = Hosted::new().await;
     hosted.server.reply_next("/global/health", 502);
