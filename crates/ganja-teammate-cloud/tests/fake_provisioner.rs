@@ -740,6 +740,54 @@ async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
     hosted.wait_suspended(3).await;
     let calls = hosted.provisioner.calls();
     let turns = &calls[calls_before..];
+    let operations: Vec<_> = turns
+        .iter()
+        .map(|(operation, _)| *operation)
+        .filter(|operation| {
+            matches!(operation, ProvisionOperation::Suspend | ProvisionOperation::Resume)
+        })
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ProvisionOperation::Suspend,
+            ProvisionOperation::Resume,
+            ProvisionOperation::Suspend,
+            ProvisionOperation::Resume,
+            ProvisionOperation::Suspend
+        ],
+        "suspends and between-turn resumes in order"
+    );
+    let transcript = hosted.storage.load_transcript(&hosted.session).expect("stored transcript");
+    let prompts: Vec<_> = transcript
+        .iter()
+        .filter(|message| message.role == ganja_protocol::Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match &part.body {
+            ganja_protocol::PartBody::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts.len(), 3, "stored user prompt count");
+    assert!(prompts[0].ends_with("first request"), "first inbox prompt: {:?}", prompts);
+    assert!(prompts[1].ends_with("second request"), "second inbox prompt: {:?}", prompts);
+    assert!(prompts[2].ends_with("third request"), "third inbox prompt: {:?}", prompts);
+    let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("lead inbox");
+    let reasons: Vec<_> = mail
+        .valid
+        .iter()
+        .filter_map(|message| {
+            match serde_json::from_str::<ganja_protocol::team::Frame>(&message.text) {
+                Ok(ganja_protocol::team::Frame::IdleNotification(idle)) => Some(idle.idle_reason),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [Some(ganja_protocol::team::IdleReason::Available); 3],
+        "successful idle reasons"
+    );
     assert_eq!(
         turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Suspend).count(),
         3,
