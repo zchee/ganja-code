@@ -631,6 +631,20 @@ impl Hosted {
             .count()
     }
 
+    fn history_and_prompt_requests(&self) -> Vec<(&'static str, Option<usize>)> {
+        let message_path = format!("/session/{}/message", self.session.as_str());
+        let prompt_path = format!("/session/{}/prompt_async", self.session.as_str());
+        self.server
+            .requests()
+            .iter()
+            .filter_map(|request| match request.method.as_str() {
+                "GET" if request.path == message_path => Some(("GET", request.message_records)),
+                "POST" if request.path == prompt_path => Some(("POST", request.message_records)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn message_request_counts(&self) -> Vec<Option<usize>> {
         let path = format!("/session/{}/message", self.session.as_str());
         self.server
@@ -1648,16 +1662,8 @@ async fn the_first_turn_reads_all_history_and_the_next_reads_only_the_suffix() {
     hosted.send("second request");
     hosted.wait_suspended(2).await;
 
-    let requests = hosted.server.requests();
-    let message_path = format!("/session/{}/message", hosted.session.as_str());
-    let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
-    let relevant: Vec<_> = requests
-        .iter()
-        .filter(|request| request.path == message_path || request.path == prompt_path)
-        .map(|request| (request.method.as_str(), request.message_records))
-        .collect();
     assert_eq!(
-        relevant,
+        hosted.history_and_prompt_requests(),
         [("GET", Some(200)), ("POST", None), ("GET", Some(2)), ("POST", None)],
         "the two warm records are the first turn's user message and assistant reply"
     );
@@ -1676,8 +1682,11 @@ async fn an_empty_history_suffix_is_followed_by_a_full_read_before_prompting() {
     hosted.cut_back_after(&kept.id);
     hosted.send("second request");
     hosted.wait_suspended(2).await;
-    assert_eq!(hosted.message_request_counts(), [Some(1), Some(0), Some(1)]);
-    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(
+        hosted.history_and_prompt_requests(),
+        [("GET", Some(1)), ("POST", None), ("GET", Some(0)), ("GET", Some(1)), ("POST", None)],
+        "the empty suffix and full history read both precede the next prompt"
+    );
     hosted.close().await;
 }
 
