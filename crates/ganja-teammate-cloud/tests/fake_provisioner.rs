@@ -714,6 +714,127 @@ impl Hosted {
 }
 
 #[tokio::test]
+async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    let release = hosted.provisioner.hold_next(ProvisionOperation::Resume);
+    let mut starting = Box::pin(hosted.start());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                () = &mut starting => panic!("launch must remain held"),
+                () = tokio::task::yield_now() => {
+                    if hosted.provisioner.calls().iter().any(|(operation, _)| *operation == ProvisionOperation::Resume) {
+                        break;
+                    }
+                }
+            }
+        }
+    }).await.expect("launch reaches held resume");
+    hosted.send("second request");
+    hosted.send("third request");
+    let calls_before = hosted.provisioner.calls().len();
+    release.notify_one();
+    starting.await;
+    hosted.wait_suspended(3).await;
+    let calls = hosted.provisioner.calls();
+    let turns = &calls[calls_before..];
+    let operations: Vec<_> = turns
+        .iter()
+        .map(|(operation, _)| *operation)
+        .filter(|operation| {
+            matches!(operation, ProvisionOperation::Suspend | ProvisionOperation::Resume)
+        })
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ProvisionOperation::Suspend,
+            ProvisionOperation::Resume,
+            ProvisionOperation::Suspend,
+            ProvisionOperation::Resume,
+            ProvisionOperation::Suspend
+        ],
+        "suspends and between-turn resumes in order"
+    );
+    let transcript = hosted.storage.load_transcript(&hosted.session).expect("stored transcript");
+    let prompts: Vec<_> = transcript
+        .iter()
+        .filter(|message| message.role == ganja_protocol::Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match &part.body {
+            ganja_protocol::PartBody::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts.len(), 3, "stored user prompt count");
+    assert!(prompts[0].ends_with("first request"), "first inbox prompt: {:?}", prompts);
+    assert!(prompts[1].ends_with("second request"), "second inbox prompt: {:?}", prompts);
+    assert!(prompts[2].ends_with("third request"), "third inbox prompt: {:?}", prompts);
+    let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("lead inbox");
+    let reasons: Vec<_> = mail
+        .valid
+        .iter()
+        .filter_map(|message| {
+            match serde_json::from_str::<ganja_protocol::team::Frame>(&message.text) {
+                Ok(ganja_protocol::team::Frame::IdleNotification(idle)) => Some(idle.idle_reason),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [Some(ganja_protocol::team::IdleReason::Available); 3],
+        "successful idle reasons"
+    );
+    assert_eq!(
+        turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Suspend).count(),
+        3,
+        "confirmed suspends for three queued turns"
+    );
+    assert_eq!(
+        turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Resume).count(),
+        2,
+        "resumes between queued turns"
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    for text in ["history one", "history two", "history three"] {
+        ganja_testkit::seed_message(
+            &hosted.storage,
+            &hosted.session,
+            &ganja_protocol::Message::user(text),
+        );
+    }
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let requests = hosted.server.requests();
+    let message_path = format!("/session/{}/message", hosted.session.as_str());
+    let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let reads: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.method == "GET" && request.path == message_path)
+        .collect();
+    let prompts: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.method == "POST" && request.path == prompt_path)
+        .collect();
+    assert_eq!(reads.len(), 1, "message-list requests during the turn");
+    assert_eq!(prompts.len(), 1, "prompt requests during the turn");
+    assert!(reads[0].0 < prompts[0].0, "message-list request precedes the prompt");
+    assert_eq!(reads[0].1.message_records, Some(3), "message records returned before the prompt");
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_launch_health_gap_does_not_disable_the_first_suspend() {
     let hosted = Hosted::new().await;
     hosted.server.reply_next("/global/health", 502);

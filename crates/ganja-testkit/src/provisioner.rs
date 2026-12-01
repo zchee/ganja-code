@@ -232,6 +232,8 @@ pub struct WorkerRequest {
     pub path: String,
     /// Control-plane state when the request was admitted.
     pub state: WorkerState,
+    /// Number of records returned by a successful message-list response.
+    pub message_records: Option<usize>,
     headers: axum::http::HeaderMap,
 }
 
@@ -242,6 +244,7 @@ impl std::fmt::Debug for WorkerRequest {
             .field("method", &self.method)
             .field("path", &self.path)
             .field("state", &self.state)
+            .field("message_records", &self.message_records)
             .finish_non_exhaustive()
     }
 }
@@ -265,6 +268,7 @@ enum InitStep {
 #[derive(Default)]
 struct HttpScript {
     requests: Vec<WorkerRequest>,
+    count_message_records: bool,
     routes: VecDeque<(String, RouteStep)>,
     bootstrap: VecDeque<InitStep>,
     bootstrap_calls: usize,
@@ -338,6 +342,11 @@ impl FakeServer {
     /// Every routed request in arrival order, with redacting Debug output.
     pub fn requests(&self) -> Vec<WorkerRequest> {
         self.script.lock().expect("HTTP script lock").requests.clone()
+    }
+
+    /// Enables buffering successful message-list replies to record their lengths.
+    pub fn count_message_records(&self) {
+        self.script.lock().expect("HTTP script lock").count_message_records = true;
     }
 
     /// Counts admitted clone operations, not POST attempts.
@@ -498,21 +507,24 @@ async fn routed(
         }
         observed
     };
-    let step = {
+    let (step, request_index, count_message_records) = {
         let mut script = state.script.lock().expect("HTTP script lock");
+        let request_index = script.requests.len();
         script.requests.push(WorkerRequest {
             worker: worker.clone(),
             method: parts.method.to_string(),
             path: path.clone(),
             state: observed.clone(),
+            message_records: None,
             headers: parts.headers.clone(),
         });
-        script
+        let step = script
             .routes
             .iter()
             .position(|(match_path, _)| *match_path == path)
             .and_then(|position| script.routes.remove(position))
-            .map(|(_, step)| step)
+            .map(|(_, step)| step);
+        (step, request_index, script.count_message_records)
     };
     if observed == WorkerState::Gone {
         return plain_response(404);
@@ -532,6 +544,9 @@ async fn routed(
     let Ok(body) = axum::body::to_bytes(body, 4 * 1024 * 1024).await else {
         return plain_response(400);
     };
+    let is_message_list = parts.method == axum::http::Method::GET
+        && path.starts_with("/session/")
+        && path.ends_with("/message");
     let response = state
         .client
         .request(parts.method, format!("{target}{route}"))
@@ -544,8 +559,18 @@ async fn routed(
     let mut headers = response.headers().clone();
     headers.remove(axum::http::header::TRANSFER_ENCODING);
     headers.remove(axum::http::header::CONTENT_LENGTH);
-    let mut result =
-        axum::response::Response::new(axum::body::Body::from_stream(response.bytes_stream()));
+    let body = if count_message_records && is_message_list && status.is_success() {
+        let Ok(bytes) = response.bytes().await else { return plain_response(502) };
+        let count = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.as_array().map(Vec::len));
+        state.script.lock().expect("HTTP script lock").requests[request_index].message_records =
+            count;
+        axum::body::Body::from(bytes)
+    } else {
+        axum::body::Body::from_stream(response.bytes_stream())
+    };
+    let mut result = axum::response::Response::new(body);
     *result.status_mut() = status;
     *result.headers_mut() = headers;
     result
