@@ -1169,19 +1169,30 @@ impl CloudMember {
         Ok(pending)
     }
 
+    async fn read_messages_after(
+        &self,
+        client: &Client,
+        session: &SessionId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, &'static str> {
+        match after {
+            Some(after) => self.rest(client.messages_after(session, after)).await,
+            None => self.rest(client.messages(session)).await,
+        }
+    }
+
     async fn read_turn_floor(
         &self,
         client: &Client,
         session: &SessionId,
         mark: Option<&MessageId>,
     ) -> Result<Option<MessageId>, &'static str> {
-        if let Some(mark) = mark
-            && let Some(message) = self.rest(client.messages_after(session, mark)).await?.pop()
-        {
-            return Ok(Some(message.id));
-        }
+        let mut messages = self.read_messages_after(client, session, mark).await?;
         // An empty suffix cannot distinguish unchanged history from a cut-back transcript.
-        Ok(self.rest(client.messages(session)).await?.pop().map(|message| message.id))
+        if mark.is_some() && messages.is_empty() {
+            messages = self.rest(client.messages(session)).await?;
+        }
+        Ok(messages.pop().map(|message| message.id))
     }
 
     async fn turn(&self, from: &str, text: &str) -> Result<PhaseEpoch, TurnFailure> {
@@ -1219,7 +1230,7 @@ impl CloudMember {
                     if attempt != 0 {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
-                    let messages = self.rest(client.messages(&session)).await?;
+                    let messages = self.read_messages_after(client, &session, last.as_ref()).await?;
                     accepted = messages.iter().any(|message| message.role == Role::User
                         && last.as_ref().is_none_or(|last| message.id > *last)
                         && message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == &prompt_text)));
@@ -1349,7 +1360,7 @@ impl CloudMember {
                         let message = match message {
                             Some(message) => Some(message),
                             None => self
-                                .rest(client.messages(&session))
+                                .read_messages_after(client, &session, last.as_ref())
                                 .await?
                                 .into_iter()
                                 .find(|message| message.id == message_id),

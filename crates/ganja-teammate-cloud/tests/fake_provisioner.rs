@@ -1678,6 +1678,111 @@ async fn an_empty_history_suffix_is_followed_by_a_full_read_before_prompting() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_prompt_is_found_after_the_turn_floor_without_resending() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("earlier history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let reply = hosted.server.hold_next_response(&path, 502);
+    hosted.send("second request");
+    hosted
+        .wait_for(
+            "the second assistant reply is durable before the prompt response is lost",
+            || {
+                hosted.storage.load_transcript(&hosted.session).expect("transcript").iter().any(
+                    |message| {
+                        message.time.completed.is_some()
+                            && message
+                                .parts
+                                .iter()
+                                .any(|part| part.as_text() == Some("second answer"))
+                    },
+                )
+            },
+        )
+        .await;
+    reply.notify_one();
+    hosted.wait_idle(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2), Some(2)]);
+    assert_eq!(hosted.prompts(), 2, "the accepted prompt was never resent");
+    assert_eq!(hosted.mail_containing("second answer"), 1);
+    hosted.close().await;
+}
+
+struct HeldFinish {
+    text: String,
+    finish: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl ganja_core::provider::Provider for HeldFinish {
+    fn id(&self) -> &str {
+        "held-finish"
+    }
+
+    async fn stream(
+        &self,
+        _: ganja_core::provider::ChatRequest,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        futures::stream::BoxStream<'static, ganja_core::provider::ProviderEvent>,
+        ganja_core::provider::ProviderError,
+    > {
+        use futures::StreamExt as _;
+        use ganja_core::provider::ProviderEvent;
+
+        let finish = Arc::clone(&self.finish);
+        let delta = futures::stream::iter([ProviderEvent::TextDelta(self.text.clone())]);
+        Ok(delta
+            .chain(futures::stream::once(async move {
+                finish.notified().await;
+                ProviderEvent::Finish(ganja_protocol::FinishReason::Completed)
+            }))
+            .boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_finish_after_a_gap_recovers_the_assistant_already_found_by_resync() {
+    use std::num::NonZeroUsize;
+
+    let journal = ganja_serve::EventJournal::with_limits(
+        NonZeroUsize::new(512).expect("nonzero frames"),
+        NonZeroUsize::new(4096).expect("nonzero bytes"),
+    );
+    // A delta too large to enter the journal forces a gap while the assistant is still open.
+    let text = "recover the exact assistant ".repeat(512);
+    let finish = Arc::new(Notify::new());
+    let provider = Arc::new(HeldFinish { text: text.clone(), finish: Arc::clone(&finish) });
+    let hosted =
+        Hosted::with_provider(std::time::Duration::from_secs(5), None, provider, journal).await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("earlier history"),
+    );
+    hosted.start().await;
+    hosted
+        .wait_for("the gap resync reads the full history including the pending assistant", || {
+            hosted.message_request_counts() == [Some(1), Some(3)]
+        })
+        .await;
+    finish.notify_one();
+    hosted.wait_suspended(1).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2)]);
+    assert_eq!(hosted.mail_containing(&text), 1, "the exact assistant is recovered once");
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_launch_health_gap_does_not_disable_the_first_suspend() {
     let hosted = Hosted::new().await;
     hosted.server.reply_next("/global/health", 502);
