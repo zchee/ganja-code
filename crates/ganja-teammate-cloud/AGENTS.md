@@ -60,30 +60,30 @@ Report worker reverts: a transcript read cannot detect an unannounced restore.
 
 `src/provisioner/substrate/` talks to the installed Agent Substrate release.
 
-- The wire is checked in: a verbatim v1.0.0 `ateapi.proto` plus the Rust that
-  `buf.gen.yaml`'s pinned plugins generate from it. Hash and regenerate-and-
-  compare tests refuse drift; `buf generate` rewrites, hands never do.
-- Separate credential boundaries: the `ate-users/ganja` TokenRequest bearer
-  (audience `api.ate-system.svc`) goes only to ateapi; a locally keyed
-  PodCertificateRequest certificate for `atenet-client` admits the router
-  mTLS CONNECT hop. Neither the control bearer nor the router client key
-  enters an Actor. The worker Basic password is deliberately installed by
-  its template in the Actor and travels inside the established tunnel.
-  Credentials stay out of ganja's own logs, mail and errors under the shipped
-  `info` and `info,ganja=debug` filters. Enabling debug for third-party HTTP or
-  Kubernetes client targets is unsupported: those targets can print remote
-  response bodies containing credentials.
-- Settings are `<config home>/cloud/substrate.toml`, strict against
-  `schema/ganja-cloud-substrate.schema.json` (one shared fixture corpus keeps
-  loader and schema classifying identically). The serve password is
-  `GANJA_CLOUD_PASSWORD` only, never a file key.
-  Like the main configuration, location-only settings and the selected kubectl
-  executable have no extra owner/mode check; the operator owns their permissions.
+- The checked-in wire is a verbatim v1.0.0 `ateapi.proto` plus Rust from `buf.gen.yaml`'s pinned plugins.
+  Hash and regenerate-and-compare tests refuse drift; `buf generate` rewrites, not hand edits.
+- Separate credential boundaries: the `ate-users/ganja` TokenRequest bearer (audience
+  `api.ate-system.svc`) goes only to ateapi. A locally keyed PodCertificateRequest certificate
+  for `atenet-client` admits the router mTLS CONNECT. Neither the control bearer nor the router client key
+  enters an Actor. The template installs the worker Basic password in the Actor; it travels
+  inside the tunnel. Credentials stay out of ganja's logs, mail and errors under the shipped
+  `info` and `info,ganja=debug` filters. Third-party HTTP/Kubernetes debug is unsupported:
+  those targets can print remote response bodies containing credentials.
+- Settings are `<config home>/cloud/substrate.toml`, strict against `schema/ganja-cloud-substrate.schema.json`;
+  a shared fixture corpus pins loader/schema parity. The serve password comes only from
+  `GANJA_CLOUD_PASSWORD`. As with main configuration, the operator owns permissions on
+  location-only settings and the selected kubectl executable; ganja adds no owner/mode check.
+- After configuration checks, startup overlaps the control bearer request and read-only serving-trust discovery.
+  Bearer failure drops discovery; only bearer success lets the trust result be used or its error returned.
+  After both succeed, in-process startup reuses each discovered certificate API inventory for issuance
+  (one read when both are on stable, two on beta-only); renewal discovers afresh. Kubectl needs no issuance resource.
+  Issuance reads status immediately, then waits 100, 200, 400, then 500 ms after pending reads only.
+  Cancellation after create starts triggers bounded, best-effort deletion even without a create reply.
 - The in-process kube tunnel caches the actor router route for 3 s; it resolves the control route on every new connection.
   The explicitly selected `tunnel = "kubectl"` uses the released `kubectl ate proxy actor`
   child. The latter requires an absolute executable path and `router_service = "atenet-router"`;
   it is not an automatic fallback. `--kubeconfig=...` and optional `--context=...`
-  follow the plugin name; startup has a 120-second budget and bounded child reaping.
+  follow the plugin name; plugin startup has a 120-second budget and bounded child reaping.
   Readiness is its own stderr line, never a probe connection, which would wake a suspended actor.
   The child receives only absolute entries from operator-owned `PATH`, `HOME`,
   and the explicit settings `KUBECONFIG`, with `/` as its neutral working

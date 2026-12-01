@@ -10,11 +10,13 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::{Pod, Service};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{ApiResource, DynamicObject, ListParams, Portforwarder};
 use kube::{Api, Client, ResourceExt};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tower_service::Service as TowerService;
@@ -150,10 +152,29 @@ impl KubeTunnel {
         api_service: &str,
         router_service: &str,
     ) -> Result<Self, ProvisionError> {
+        Self::check_services(api_service, router_service)?;
+        let discovery = CertificateDiscovery::new(&client);
+        let trust = discovery.serving_trust().await?;
+        Self::from_trust(&discovery, api_service, router_service, trust).await
+    }
+
+    pub(super) fn check_services(
+        api_service: &str,
+        router_service: &str,
+    ) -> Result<(), ProvisionError> {
         super::tunnel::parse_actor(&format!("{api_service}/{router_service}"))?;
-        let trust = serving_trust(&client).await?;
+        Ok(())
+    }
+
+    pub(super) async fn from_trust(
+        discovery: &CertificateDiscovery<'_>,
+        api_service: &str,
+        router_service: &str,
+        trust: Vec<u8>,
+    ) -> Result<Self, ProvisionError> {
+        let client = discovery.client.clone();
         let channel = control_channel(client.clone(), &trust, api_service).await?;
-        let identity = RouterIdentity::new(client.clone(), trust).await?;
+        let identity = RouterIdentity::new(client.clone(), trust, discovery).await?;
         Ok(Self {
             client,
             channel,
@@ -264,67 +285,88 @@ impl TowerService<http::Uri> for KubeConnector {
     }
 }
 
-/// Discover only the requested certificate API, preferring stable over beta.
-pub(super) async fn certificate_api(
-    client: &Client,
-    plural: &str,
-    kind: &str,
-    namespace: Option<&str>,
-) -> Result<(Api<DynamicObject>, ApiResource), ProvisionError> {
-    for version in ["v1", "v1beta1"] {
-        let resources = match client
-            .list_api_group_resources(&format!("certificates.k8s.io/{version}"))
-            .await
-        {
-            Ok(resources) => resources,
-            Err(kube::Error::Api(response)) if response.code == 404 => continue,
-            Err(_) => return Err(failure("certificate discovery", ProvisionErrorKind::Refused)),
-        };
-        if !resources.resources.iter().any(|resource| resource.name == plural) {
-            continue;
-        }
-        let resource = ApiResource {
-            group: "certificates.k8s.io".to_owned(),
-            version: version.to_owned(),
-            api_version: format!("certificates.k8s.io/{version}"),
-            kind: kind.to_owned(),
-            plural: plural.to_owned(),
-        };
-        let api = match namespace {
-            Some(namespace) => Api::namespaced_with(client.clone(), namespace, &resource),
-            None => Api::all_with(client.clone(), &resource),
-        };
-        return Ok((api, resource));
-    }
-    Err(failure("certificate discovery", ProvisionErrorKind::Refused))
+/// The inventories are shared for one startup, never retained for renewal.
+pub(super) struct CertificateDiscovery<'a> {
+    client: &'a Client,
+    stable: OnceCell<Option<APIResourceList>>,
+    beta: OnceCell<Option<APIResourceList>>,
 }
 
-pub(super) async fn serving_trust(client: &Client) -> Result<Vec<u8>, ProvisionError> {
-    let (api, _) =
-        certificate_api(client, "clustertrustbundles", "ClusterTrustBundle", None).await?;
-    let bundles = api
-        .list(&ListParams::default().labels("podcert.ate.dev/canarying=live"))
-        .await
-        .map_err(|_| failure("serving trust", ProvisionErrorKind::Refused))?;
-    let mut trust = Vec::new();
-    for bundle in bundles {
-        if bundle.data.pointer("/spec/signerName").and_then(serde_json::Value::as_str)
-            != Some("servicedns.podcert.ate.dev/identity")
-        {
-            continue;
+impl<'a> CertificateDiscovery<'a> {
+    pub(super) fn new(client: &'a Client) -> Self {
+        Self { client, stable: OnceCell::new(), beta: OnceCell::new() }
+    }
+
+    /// Each resource independently prefers the stable API to the beta API.
+    pub(super) async fn api(
+        &self,
+        plural: &str,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> Result<(Api<DynamicObject>, ApiResource), ProvisionError> {
+        let refused = || failure("certificate discovery", ProvisionErrorKind::Refused);
+        for (version, inventory) in [("v1", &self.stable), ("v1beta1", &self.beta)] {
+            let resources = inventory
+                .get_or_try_init(|| async {
+                    match self
+                        .client
+                        .list_api_group_resources(&format!("certificates.k8s.io/{version}"))
+                        .await
+                    {
+                        Ok(resources) => Ok(Some(resources)),
+                        Err(kube::Error::Api(response)) if response.code == 404 => Ok(None),
+                        Err(_) => Err(refused()),
+                    }
+                })
+                .await?;
+            if !resources
+                .as_ref()
+                .is_some_and(|list| list.resources.iter().any(|resource| resource.name == plural))
+            {
+                continue;
+            }
+            let resource = ApiResource {
+                group: "certificates.k8s.io".to_owned(),
+                version: version.to_owned(),
+                api_version: format!("certificates.k8s.io/{version}"),
+                kind: kind.to_owned(),
+                plural: plural.to_owned(),
+            };
+            let api = match namespace {
+                Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, &resource),
+                None => Api::all_with(self.client.clone(), &resource),
+            };
+            return Ok((api, resource));
         }
-        let pem = bundle
-            .data
-            .pointer("/spec/trustBundle")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| failure("serving trust", ProvisionErrorKind::Refused))?;
-        trust.extend_from_slice(pem.as_bytes());
-        trust.push(b'\n');
+        Err(refused())
     }
-    if trust.is_empty() {
-        return Err(failure("serving trust", ProvisionErrorKind::Refused));
+
+    pub(super) async fn serving_trust(&self) -> Result<Vec<u8>, ProvisionError> {
+        let (api, _) = self.api("clustertrustbundles", "ClusterTrustBundle", None).await?;
+        let bundles = api
+            .list(&ListParams::default().labels("podcert.ate.dev/canarying=live"))
+            .await
+            .map_err(|_| failure("serving trust", ProvisionErrorKind::Refused))?;
+        let mut trust = Vec::new();
+        for bundle in bundles {
+            if bundle.data.pointer("/spec/signerName").and_then(serde_json::Value::as_str)
+                != Some("servicedns.podcert.ate.dev/identity")
+            {
+                continue;
+            }
+            let pem = bundle
+                .data
+                .pointer("/spec/trustBundle")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| failure("serving trust", ProvisionErrorKind::Refused))?;
+            trust.extend_from_slice(pem.as_bytes());
+            trust.push(b'\n');
+        }
+        if trust.is_empty() {
+            return Err(failure("serving trust", ProvisionErrorKind::Refused));
+        }
+        Ok(trust)
     }
-    Ok(trust)
 }
 
 async fn forward_service(

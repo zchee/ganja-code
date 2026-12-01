@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,8 +15,10 @@ use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ganja_teammate_cloud::provisioner::ProvisionError;
+use ganja_teammate_cloud::provisioner::substrate::SubstrateProvisioner;
 use ganja_teammate_cloud::provisioner::substrate::ateapi_v1::*;
 use ganja_teammate_cloud::provisioner::substrate::kube::KubeTunnel;
+use ganja_teammate_cloud::provisioner::substrate::settings::{Settings, TunnelMode};
 use ganja_teammate_cloud::provisioner::substrate::tunnel::{ActorProxy, Tunnel, TunnelIo};
 use http::{Method, StatusCode, Uri};
 use rcgen::{CertificateParams, CertificateSigningRequestParams, IsCa, Issuer, KeyPair, SanType};
@@ -37,8 +40,8 @@ const TOKEN_CANARY: &str = "synthetic-ateapi-bearer-canary";
 enum CertificateEvent {
     Created(String),
     Pending(String),
-    Cancelled(String, std::time::Instant),
-    DeleteReceived(String, std::time::Instant),
+    Cancelled(String),
+    DeleteReceived(String),
     Removed(String, bool),
 }
 
@@ -78,8 +81,20 @@ struct RouterBehavior {
     captured: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
+struct CertificateDiscovery {
+    trust_version: Option<&'static str>,
+    request_version: Option<&'static str>,
+    refuse_stable: bool,
+}
+
 struct KubeState {
-    version: &'static str,
+    discovery: CertificateDiscovery,
+    bearer_pause: Mutex<Option<Pause>>,
+    discovery_pause: Mutex<Option<Pause>>,
+    beta_discovery_pause: Mutex<Option<Pause>>,
+    create_pause: Mutex<Option<Pause>>,
+    pending_reads: AtomicUsize,
+    status_reads: Mutex<Vec<tokio::time::Instant>>,
     mode: AtomicU8,
     requests: AtomicUsize,
     deletes: AtomicUsize,
@@ -119,12 +134,27 @@ impl Drop for KubeFixture {
 
 impl KubeFixture {
     async fn start(version: &'static str, mode: u8) -> Self {
+        let discovery = CertificateDiscovery {
+            trust_version: Some(version),
+            request_version: Some(version),
+            refuse_stable: false,
+        };
+        Self::with_discovery(discovery, mode).await
+    }
+
+    async fn with_discovery(discovery: CertificateDiscovery, mode: u8) -> Self {
         let key = KeyPair::generate().expect("generate local CA");
         let mut parameters = CertificateParams::default();
         parameters.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = parameters.self_signed(&key).expect("issue local CA");
         let state = Arc::new(KubeState {
-            version,
+            discovery,
+            bearer_pause: Mutex::new(None),
+            discovery_pause: Mutex::new(None),
+            beta_discovery_pause: Mutex::new(None),
+            create_pause: Mutex::new(None),
+            pending_reads: AtomicUsize::new(0),
+            status_reads: Mutex::new(Vec::new()),
             mode: AtomicU8::new(mode),
             requests: AtomicUsize::new(0),
             deletes: AtomicUsize::new(0),
@@ -165,6 +195,14 @@ impl KubeFixture {
         let client = ganja_teammate_cloud::provisioner::substrate::kube::client_from_config(config)
             .expect("loopback Kubernetes client");
         Self { client, state, server }
+    }
+
+    fn in_process_client(&self) -> kube::Client {
+        // Drive the real Kubernetes request and response code without socket scheduling
+        // while stepping a held response or using the paused clock.
+        let service =
+            axum::Router::new().fallback(kube_request).with_state(Arc::clone(&self.state));
+        kube::Client::new(service, "default")
     }
 
     fn set_router_behavior(&self, pod: &str, behavior: RouterBehavior) {
@@ -241,6 +279,10 @@ async fn kube_request(
         assert_eq!(request["spec"]["audiences"], json!(["api.ate-system.svc"]));
         assert_eq!(request["spec"]["expirationSeconds"], 3600);
         let count = state.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+        let pause = state.bearer_pause.lock().expect("bearer pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
         let mode = state.token_mode.load(Ordering::SeqCst);
         if mode == 1 {
             return (
@@ -304,36 +346,58 @@ async fn kube_request(
             );
         }
     }
-    if path == "/apis/certificates.k8s.io/v1" || path == "/apis/certificates.k8s.io/v1beta1" {
+    let Some(suffix) = path.strip_prefix("/apis/certificates.k8s.io/") else {
+        return missing();
+    };
+    let (version, resource_path) = suffix.split_once('/').unwrap_or((suffix, ""));
+    let group_version = format!("certificates.k8s.io/{version}");
+    let has_trust = state.discovery.trust_version == Some(version);
+    let has_requests = state.discovery.request_version == Some(version);
+    if resource_path.is_empty() {
         state.discoveries.fetch_add(1, Ordering::SeqCst);
-    }
-    let discovery = format!("/apis/certificates.k8s.io/{}", state.version);
-    if path == discovery {
+        let pause =
+            if version == "v1beta1" { &state.beta_discovery_pause } else { &state.discovery_pause };
+        let pause = pause.lock().expect("discovery pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+        if version == "v1" && state.discovery.refuse_stable {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403,"message":CERT_CANARY}),
+                ),
+            );
+        }
+        let mut resources = Vec::new();
+        if has_trust {
+            resources.push(json!({"name":"clustertrustbundles","kind":"ClusterTrustBundle","namespaced":false,"verbs":["list"]}));
+        }
+        if has_requests {
+            resources.push(json!({"name":"podcertificaterequests","kind":"PodCertificateRequest","namespaced":true,"verbs":["create","get","delete"]}));
+        }
+        if resources.is_empty() {
+            return missing();
+        }
         return (
             StatusCode::OK,
             Json(
-                json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":format!("certificates.k8s.io/{}",state.version),"resources":[
-                    {"name":"clustertrustbundles","kind":"ClusterTrustBundle","namespaced":false,"verbs":["list"]},
-                    {"name":"podcertificaterequests","kind":"PodCertificateRequest","namespaced":true,"verbs":["create","get","delete"]}
-                ]}),
+                json!({"apiVersion":"v1","kind":"APIResourceList","groupVersion":group_version,"resources":resources}),
             ),
         );
     }
-    if !path.starts_with(&discovery) {
-        return missing();
-    }
-    if path.ends_with("/clustertrustbundles") {
+    if has_trust && resource_path == "clustertrustbundles" {
         assert!(uri.query().is_some_and(|query| query.contains("labelSelector=")));
         return (
             StatusCode::OK,
             Json(
-                json!({"apiVersion":format!("certificates.k8s.io/{}",state.version),"kind":"ClusterTrustBundleList","metadata":{},"items":[
-                    {"apiVersion":format!("certificates.k8s.io/{}",state.version),"kind":"ClusterTrustBundle","metadata":{"name":"serving"},"spec":{"signerName":"servicedns.podcert.ate.dev/identity","trustBundle":state.ca_pem}}
+                json!({"apiVersion":group_version,"kind":"ClusterTrustBundleList","metadata":{},"items":[
+                    {"apiVersion":group_version,"kind":"ClusterTrustBundle","metadata":{"name":"serving"},"spec":{"signerName":"servicedns.podcert.ate.dev/identity","trustBundle":state.ca_pem}}
                 ]}),
             ),
         );
     }
-    if !path.contains("/namespaces/ate-system/podcertificaterequests") {
+    if !has_requests || !resource_path.starts_with("namespaces/ate-system/podcertificaterequests") {
         return missing();
     }
     if method == Method::POST {
@@ -369,11 +433,24 @@ async fn kube_request(
         let name = object["metadata"]["name"].as_str().expect("request name").to_owned();
         state.objects.lock().expect("objects lock").insert(name.clone(), object.clone());
         state.certificate_events.send_modify(|events| events.push(CertificateEvent::Created(name)));
+        let pause = state.create_pause.lock().expect("create pause lock").take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
         return (StatusCode::CREATED, Json(object));
     }
     let name = path.rsplit('/').next().expect("last path component");
     if method == Method::GET {
-        let object = state.objects.lock().expect("objects lock").get(name).cloned();
+        state.status_reads.lock().expect("status reads lock").push(tokio::time::Instant::now());
+        let mut object = state.objects.lock().expect("objects lock").get(name).cloned();
+        if state
+            .pending_reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+            && let Some(object) = object.as_mut()
+        {
+            object["status"] = json!({"conditions":[]});
+        }
         if object.as_ref().is_some_and(|object| object["status"]["conditions"] == json!([])) {
             state
                 .certificate_events
@@ -382,10 +459,9 @@ async fn kube_request(
         return object.map(|object| (StatusCode::OK, Json(object))).unwrap_or_else(missing);
     }
     if method == Method::DELETE {
-        state.certificate_events.send_modify(|events| {
-            events
-                .push(CertificateEvent::DeleteReceived(name.to_owned(), std::time::Instant::now()));
-        });
+        state
+            .certificate_events
+            .send_modify(|events| events.push(CertificateEvent::DeleteReceived(name.to_owned())));
         let removed = state.objects.lock().expect("objects lock").remove(name).is_some();
         state
             .certificate_events
@@ -472,8 +548,8 @@ async fn selecting_the_command_proxy_warns_once_about_its_unprotected_ports() {
 }
 
 #[tokio::test]
-async fn certificate_discovery_uses_stable_or_beta_and_refreshes_after_half_life() {
-    for version in ["v1", "v1beta1"] {
+async fn certificate_renewal_fetches_a_fresh_inventory_after_half_life() {
+    for (version, discoveries_per_lookup) in [("v1", 1), ("v1beta1", 2)] {
         let fixture = KubeFixture::start(version, 0).await;
         let tunnel = KubeTunnel::connect(fixture.client.clone())
             .await
@@ -483,9 +559,11 @@ async fn certificate_discovery_uses_stable_or_beta_and_refreshes_after_half_life
         // No fake pods exist: the actor dial fails after exercising renewal.
         assert!(tunnel.actor(&actor).await.is_err());
         assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2 * discoveries_per_lookup);
         fixture.state.mode.store(1, Ordering::SeqCst);
         assert!(tunnel.actor(&actor).await.is_err());
         assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 3 * discoveries_per_lookup);
         fixture.wait_for_cleanup(3).await;
     }
 }
@@ -505,7 +583,7 @@ async fn denied_failed_and_expired_certificates_are_redacted_and_cleaned_up() {
 #[tokio::test]
 async fn cancelled_issuance_deletes_the_request_without_waiting_for_the_signer() {
     let fixture = KubeFixture::start("v1", 3).await;
-    let mut connect = Box::pin(KubeTunnel::connect(fixture.client.clone()));
+    let mut connect = Box::pin(start_substrate(fixture.client.clone(), TunnelMode::InProcess));
     let pending = tokio::select! {
         result = &mut connect => panic!("pending signer unexpectedly completed: {result:?}"),
         event = fixture.wait_for_certificate_event(|event| matches!(event, CertificateEvent::Pending(_))) => event,
@@ -514,22 +592,18 @@ async fn cancelled_issuance_deletes_the_request_without_waiting_for_the_signer()
         unreachable!("wait selected a pending request");
     };
     assert!(fixture.state.objects.lock().expect("objects lock").contains_key(&name));
-    let cancelled_at = std::time::Instant::now();
-    fixture
-        .state
-        .certificate_events
-        .send_modify(|events| events.push(CertificateEvent::Cancelled(name.clone(), cancelled_at)));
+    let cancelled = CertificateEvent::Cancelled(name.clone());
+    let deleted = CertificateEvent::DeleteReceived(name.clone());
+    fixture.state.certificate_events.send_modify(|events| events.push(cancelled.clone()));
     drop(connect);
-    let deleted = fixture
-        .wait_for_certificate_event(|event| matches!(event, CertificateEvent::DeleteReceived(deleted, _) if deleted == &name))
-        .await;
-    let CertificateEvent::DeleteReceived(_, received_at) = deleted else {
-        unreachable!("wait selected a delete request");
-    };
-    assert!(received_at >= cancelled_at, "cleanup must follow cancellation");
     fixture
         .wait_for_certificate_event(|event| *event == CertificateEvent::Removed(name.clone(), true))
         .await;
+    let events = fixture.state.certificate_events.borrow();
+    let cancelled_at =
+        events.iter().position(|event| *event == cancelled).expect("cancellation recorded");
+    let deleted_at = events.iter().position(|event| *event == deleted).expect("delete recorded");
+    assert!(cancelled_at < deleted_at, "cleanup must follow cancellation: {events:?}");
     assert!(
         fixture.state.objects.lock().expect("objects lock").is_empty(),
         "request remains after cleanup; events: {:?}",
@@ -769,14 +843,306 @@ async fn router_fixture_can_fail_before_or_after_receiving_connect() {
 }
 
 #[tokio::test]
-async fn startup_discovers_both_certificate_resources_separately() {
+async fn startup_fetches_each_certificate_inventory_at_most_once() {
+    for (version, expected) in [("v1", 1), ("v1beta1", 2)] {
+        let fixture = KubeFixture::start(version, 0).await;
+        let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+            .await
+            .expect("start in-process provisioner");
+        assert_eq!(
+            fixture.state.discoveries.load(Ordering::SeqCst),
+            expected,
+            "{version} inventories at startup"
+        );
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn startup_selects_certificate_resources_in_different_versions() {
+    for (trust_version, request_version) in [("v1", "v1beta1"), ("v1beta1", "v1")] {
+        let fixture = KubeFixture::with_discovery(
+            CertificateDiscovery {
+                trust_version: Some(trust_version),
+                request_version: Some(request_version),
+                refuse_stable: false,
+            },
+            0,
+        )
+        .await;
+        let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+            .await
+            .expect("start with split certificate API versions");
+        assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn startup_refuses_a_missing_certificate_request_resource_but_kubectl_does_not_need_it() {
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1"),
+            request_version: None,
+            refuse_stable: false,
+        },
+        0,
+    )
+    .await;
+    let error = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+        .await
+        .expect_err("no issuance resource");
+    assert!(error.to_string().contains("router certificate"));
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 2);
+    let _provisioner = start_substrate(fixture.client.clone(), TunnelMode::Kubectl)
+        .await
+        .expect("kubectl requires only serving trust");
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn startup_does_not_fall_back_to_beta_after_stable_discovery_is_refused() {
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1beta1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: true,
+        },
+        0,
+    )
+    .await;
+    let error = start_substrate(fixture.client.clone(), TunnelMode::InProcess)
+        .await
+        .expect_err("forbidden is not missing");
+    assert!(error.to_string().contains("certificate discovery"));
+    assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
+    assert_eq!(fixture.state.discoveries.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+fn start_substrate(
+    client: kube::Client,
+    mode: TunnelMode,
+) -> impl Future<Output = Result<SubstrateProvisioner, ProvisionError>> {
+    let mut settings = Settings::parse("kubeconfig = '/operator/config'\ntemplate = 'worker'\ngit_credential_uri = 'ate-secret://kubernetes/ganja-cloud/git/token'\n").expect("startup settings");
+    settings.tunnel = mode;
+    if mode == TunnelMode::Kubectl {
+        settings.kubectl = Some("/operator/kubectl".into());
+    }
+    SubstrateProvisioner::with_kubernetes_client(
+        settings,
+        "ganja".to_owned(),
+        "stub-worker-password".into(),
+        client,
+    )
+}
+
+fn pause_request(slot: &Mutex<Option<Pause>>) -> (Pause, watch::Sender<bool>) {
+    let (pause, release) = Pause::new();
+    let mut slot = slot.lock().expect("request pause lock");
+    assert!(slot.is_none(), "request already paused");
+    *slot = Some(pause.clone());
+    (pause, release)
+}
+
+async fn await_startup_requests(
+    mut startup: Pin<&mut impl Future<Output = Result<SubstrateProvisioner, ProvisionError>>>,
+    bearer: &Pause,
+    discovery: &Pause,
+) {
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before the requests were released: {result:?}"),
+        () = async {
+            tokio::join!(bearer.entered("startup bearer"), discovery.entered("startup serving trust discovery"));
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn startup_enters_both_requests_before_either_completes_in_both_tunnel_modes() {
+    for mode in [TunnelMode::InProcess, TunnelMode::Kubectl] {
+        let fixture = KubeFixture::start("v1", 0).await;
+        let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+        let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+        let mut startup = Box::pin(start_substrate(fixture.client.clone(), mode));
+        await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+        release_bearer.send(true).expect("release entered bearer request");
+        assert!(futures::poll!(&mut startup).is_pending(), "startup must wait for trust");
+        assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+        release_discovery.send(true).expect("release entered serving trust discovery");
+        watchdog("startup finished", startup).await.expect("start configured tunnel");
+        assert_eq!(
+            fixture.state.requests.load(Ordering::SeqCst),
+            usize::from(mode == TunnelMode::InProcess)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_bearer_drops_held_discovery_without_creating_a_certificate_request() {
     let fixture = KubeFixture::start("v1", 0).await;
-    let _tunnel = KubeTunnel::connect(fixture.client.clone()).await.expect("create tunnel");
+    fixture.state.token_mode.store(1, Ordering::SeqCst);
+    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+    drop(discovery);
+    release_bearer.send(true).expect("release entered bearer request");
+    let error = watchdog("bearer error while discovery is held", startup)
+        .await
+        .expect_err("bearer refused");
+    assert!(error.to_string().contains("ateapi identity"));
+    assert!(!format!("{error:?} {error}").contains(TOKEN_CANARY));
+    assert_eq!(release_discovery.receiver_count(), 0, "held discovery must be dropped");
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_trust_failure_is_held_until_the_bearer_succeeds() {
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1beta1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: true,
+        },
+        0,
+    )
+    .await;
+    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+    drop(discovery);
+    release_discovery.send(true).expect("release entered serving trust discovery");
+    // The in-process response becomes ready in this poll, with the bearer still held.
+    assert!(futures::poll!(&mut startup).is_pending(), "trust failure must wait for the bearer");
+    assert_eq!(release_discovery.receiver_count(), 0, "discovery produced its refusal");
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+    release_bearer.send(true).expect("release entered bearer request");
+    let error = watchdog("held trust failure", startup).await.expect_err("discovery refused");
+    assert!(error.to_string().contains("certificate discovery"));
+    assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_before_create_drops_issuance_discovery_without_scheduling_cleanup() {
+    // Trust uses v1, so only issuance can enter the held beta discovery.
+    let fixture = KubeFixture::with_discovery(
+        CertificateDiscovery {
+            trust_version: Some("v1"),
+            request_version: Some("v1beta1"),
+            refuse_stable: false,
+        },
+        0,
+    )
+    .await;
+    let (discovery, release_discovery) = pause_request(&fixture.state.beta_discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before issuance discovery: {result:?}"),
+        () = discovery.entered("issuance discovery held") => {}
+    }
+    drop(discovery);
     assert_eq!(
-        fixture.state.discoveries.load(Ordering::SeqCst),
-        2,
-        "certificate discovery requests at startup"
+        fixture.state.requests.load(Ordering::SeqCst),
+        0,
+        "a create was sent before cancellation"
     );
+
+    // Spawn registers a task immediately even though it cannot run on this thread yet.
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let tasks = metrics.num_alive_tasks();
+    drop(startup);
+    assert_eq!(metrics.num_alive_tasks(), tasks, "cancellation spawned a task before create");
+    assert_eq!(release_discovery.receiver_count(), 0, "issuance discovery was dropped");
+}
+
+#[tokio::test]
+async fn cancelling_with_a_create_reply_held_still_deletes_the_request() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    let (create, release_create) = pause_request(&fixture.state.create_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before the create reply: {result:?}"),
+        () = create.entered("create reply held") => {}
+    }
+    let name = {
+        let events = fixture.state.certificate_events.borrow();
+        let [CertificateEvent::Created(name)] = events.as_slice() else {
+            panic!("expected exactly one created request");
+        };
+        name.clone()
+    };
+    assert!(fixture.state.status_reads.lock().expect("status reads lock").is_empty());
+    drop(create);
+    drop(startup);
+    assert_eq!(release_create.receiver_count(), 0, "create reply was never delivered");
+    fixture
+        .wait_for_certificate_event(|event| *event == CertificateEvent::Removed(name.clone(), true))
+        .await;
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    assert!(fixture.state.objects.lock().expect("objects lock").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_certificate_issuance_backs_off_and_then_polls_at_the_cap() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    fixture.state.pending_reads.store(5, Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    let _provisioner = start_substrate(fixture.in_process_client(), TunnelMode::InProcess)
+        .await
+        .expect("signer issues after five pending reads");
+    let reads = fixture.state.status_reads.lock().expect("status reads lock");
+    assert_eq!(reads.first(), Some(&start), "the first status read is immediate");
+    assert_eq!(
+        reads.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<_>>(),
+        [100, 200, 400, 500, 500].map(Duration::from_millis),
+    );
+    assert_eq!(reads.last().copied(), Some(tokio::time::Instant::now()), "no wait after issuance");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_certificate_status_on_the_first_read_never_waits() {
+    for mode in [0, 1] {
+        let fixture = KubeFixture::start("v1", mode).await;
+        let start = tokio::time::Instant::now();
+        let result = start_substrate(fixture.in_process_client(), TunnelMode::InProcess).await;
+        if mode == 0 {
+            result.expect("signer issues immediately");
+        } else {
+            let error = result.expect_err("signer denies immediately");
+            assert!(error.to_string().contains("router certificate"));
+        }
+        let reads = fixture.state.status_reads.lock().expect("status reads lock");
+        assert_eq!(reads.as_slice(), &[start]);
+        assert_eq!(tokio::time::Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outer_startup_deadline_stops_pending_issuance_and_cleans_up() {
+    let fixture = KubeFixture::start("v1", 3).await;
+    let start = tokio::time::Instant::now();
+    let budget = Duration::from_millis(250);
+    tokio::time::timeout(
+        budget,
+        start_substrate(fixture.in_process_client(), TunnelMode::InProcess),
+    )
+    .await
+    .expect_err("outer deadline must expire before certificate issuance does");
+    assert_eq!(tokio::time::Instant::now(), start + budget);
+    assert_eq!(
+        fixture.state.status_reads.lock().expect("status reads lock").as_slice(),
+        &[start, start + Duration::from_millis(100)],
+    );
+    fixture
+        .wait_for_certificate_event(|event| matches!(event, CertificateEvent::Removed(_, true)))
+        .await;
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    assert!(fixture.state.objects.lock().expect("objects lock").is_empty());
 }
 
 async fn actor_tunnel() -> (KubeFixture, KubeTunnel) {
