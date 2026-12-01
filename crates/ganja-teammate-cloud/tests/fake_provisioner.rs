@@ -631,6 +631,38 @@ impl Hosted {
             .count()
     }
 
+    fn history_and_prompt_requests(&self) -> Vec<(&'static str, Option<usize>)> {
+        let message_path = format!("/session/{}/message", self.session.as_str());
+        let prompt_path = format!("/session/{}/prompt_async", self.session.as_str());
+        self.server
+            .requests()
+            .iter()
+            .filter_map(|request| match request.method.as_str() {
+                "GET" if request.path == message_path => Some(("GET", request.message_records)),
+                "POST" if request.path == prompt_path => Some(("POST", request.message_records)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn message_request_counts(&self) -> Vec<Option<usize>> {
+        let path = format!("/session/{}/message", self.session.as_str());
+        self.server
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path == path)
+            .map(|request| request.message_records)
+            .collect()
+    }
+
+    fn cut_back_after(&self, kept: &ganja_protocol::MessageId) {
+        for message in self.storage.load_transcript(&self.session).expect("transcript") {
+            if message.id > *kept {
+                self.storage.delete_message(&self.session, &message.id).expect("cut back history");
+            }
+        }
+    }
+
     fn resumes(&self) -> usize {
         self.provisioner
             .calls()
@@ -1615,35 +1647,309 @@ async fn a_stream_gap_inside_a_burst_is_reconciled_before_the_worker_suspends() 
 }
 
 #[tokio::test]
-async fn a_turn_reads_the_full_stored_message_history_before_prompting() {
+async fn the_first_turn_reads_all_history_and_the_next_reads_only_the_suffix() {
     let hosted = Hosted::new().await;
     hosted.server.count_message_records();
-    for text in ["history one", "history two", "history three"] {
+    for _ in 0..200 {
         ganja_testkit::seed_message(
             &hosted.storage,
             &hosted.session,
-            &ganja_protocol::Message::user(text),
+            &ganja_protocol::Message::user("stored history"),
         );
     }
     hosted.start().await;
     hosted.wait_suspended(1).await;
-    let requests = hosted.server.requests();
-    let message_path = format!("/session/{}/message", hosted.session.as_str());
-    let prompt_path = format!("/session/{}/prompt_async", hosted.session.as_str());
-    let reads: Vec<_> = requests
-        .iter()
-        .enumerate()
-        .filter(|(_, request)| request.method == "GET" && request.path == message_path)
-        .collect();
-    let prompts: Vec<_> = requests
-        .iter()
-        .enumerate()
-        .filter(|(_, request)| request.method == "POST" && request.path == prompt_path)
-        .collect();
-    assert_eq!(reads.len(), 1, "message-list requests during the turn");
-    assert_eq!(prompts.len(), 1, "prompt requests during the turn");
-    assert!(reads[0].0 < prompts[0].0, "message-list request precedes the prompt");
-    assert_eq!(reads[0].1.message_records, Some(3), "message records returned before the prompt");
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+
+    assert_eq!(
+        hosted.history_and_prompt_requests(),
+        [("GET", Some(200)), ("POST", None), ("GET", Some(2)), ("POST", None)],
+        "the two warm records are the first turn's user message and assistant reply"
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_empty_history_suffix_is_followed_by_a_full_read_before_prompting() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    let kept = ganja_protocol::Message::user("retained history");
+    ganja_testkit::seed_message(&hosted.storage, &hosted.session, &kept);
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    hosted.cut_back_after(&kept.id);
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(
+        hosted.history_and_prompt_requests(),
+        [("GET", Some(1)), ("POST", None), ("GET", Some(0)), ("GET", Some(1)), ("POST", None)],
+        "the empty suffix and full history read both precede the next prompt"
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_prompt_is_found_after_the_turn_floor_without_resending() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("earlier history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let reply = hosted.server.hold_next_response(&path, 502);
+    hosted.send("second request");
+    hosted
+        .wait_for(
+            "the second assistant reply is durable before the prompt response is lost",
+            || {
+                hosted.storage.load_transcript(&hosted.session).expect("transcript").iter().any(
+                    |message| {
+                        message.time.completed.is_some()
+                            && message
+                                .parts
+                                .iter()
+                                .any(|part| part.as_text() == Some("second answer"))
+                    },
+                )
+            },
+        )
+        .await;
+    reply.notify_one();
+    hosted.wait_idle(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2), Some(2)]);
+    assert_eq!(hosted.prompts(), 2, "the accepted prompt was never resent");
+    assert_eq!(hosted.mail_containing("second answer"), 1);
+    hosted.close().await;
+}
+
+struct HeldFinish {
+    text: String,
+    finish: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl ganja_core::provider::Provider for HeldFinish {
+    fn id(&self) -> &str {
+        "held-finish"
+    }
+
+    async fn stream(
+        &self,
+        request: ganja_core::provider::ChatRequest,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        futures::stream::BoxStream<'static, ganja_core::provider::ProviderEvent>,
+        ganja_core::provider::ProviderError,
+    > {
+        use futures::StreamExt as _;
+        use ganja_core::provider::ProviderEvent;
+
+        if ganja_testkit::transcript(&request).contains("a warm request after the gap") {
+            return Ok(futures::stream::iter(ganja_testkit::says("warm reply")).boxed());
+        }
+        let finish = Arc::clone(&self.finish);
+        let delta = futures::stream::iter([ProviderEvent::TextDelta(self.text.clone())]);
+        Ok(delta
+            .chain(futures::stream::once(async move {
+                finish.notified().await;
+                ProviderEvent::Finish(ganja_protocol::FinishReason::Completed)
+            }))
+            .boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_finish_after_a_gap_recovers_the_assistant_already_found_by_resync() {
+    use std::num::NonZeroUsize;
+
+    let journal = ganja_serve::EventJournal::with_limits(
+        NonZeroUsize::new(512).expect("nonzero frames"),
+        NonZeroUsize::new(4096).expect("nonzero bytes"),
+    );
+    // A delta too large to enter the journal forces a gap while the assistant is still open.
+    let text = "recover the exact assistant ".repeat(512);
+    let finish = Arc::new(Notify::new());
+    let provider = Arc::new(HeldFinish { text: text.clone(), finish: Arc::clone(&finish) });
+    let hosted =
+        Hosted::with_provider(std::time::Duration::from_secs(5), None, provider, journal).await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("earlier history"),
+    );
+    hosted.start().await;
+    hosted
+        .wait_for("the gap resync reads the full history including the pending assistant", || {
+            hosted.message_request_counts() == [Some(1), Some(3)]
+        })
+        .await;
+    finish.notify_one();
+    hosted.wait_suspended(1).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2)]);
+    assert_eq!(hosted.mail_containing(&text), 1, "the exact assistant is recovered once");
+
+    hosted.send("a warm request after the gap");
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2), Some(3)]);
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.mail_containing("warm reply"), 1);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_owner_revert_between_turns_forces_a_full_pre_prompt_read() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    let kept = ganja_protocol::Message::user("retained history");
+    ganja_testkit::seed_message(&hosted.storage, &hosted.session, &kept);
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    hosted.cut_back_after(&kept.id);
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("history written after the revert"),
+    );
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    control.report_external_revert().await;
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(
+        hosted.message_request_counts(),
+        [Some(1), Some(2), Some(2)],
+        "both gap resync and the next pre-prompt read see both retained records"
+    );
+    assert_eq!(hosted.prompts(), 2);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt() {
+    use ganja_teammate_cloud::state::Phase;
+
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("prior history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/message", hosted.session.as_str());
+    let history = hosted.server.hold_next(&path);
+    hosted.send("must not be sent");
+    hosted
+        .wait_for("the next pre-prompt read is in flight", || {
+            hosted.message_request_counts() == [Some(1), None]
+        })
+        .await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.owner_recover(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    control.report_external_revert().await;
+    history.notify_one();
+    hosted
+        .wait_for("the owner is told the history changed before the prompt", || {
+            hosted.mail_containing(
+                "message was not completed (nothing was sent): worker history changed before the prompt",
+            ) == 1
+        })
+        .await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2)]);
+    assert_eq!(hosted.phase(), Phase::Suspended);
+    assert_eq!(hosted.prompts(), 1);
+    assert_eq!(hosted.suspends(), 1);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_successful_history_reply_after_crash_inspection_cannot_send_a_prompt() {
+    use ganja_teammate_cloud::state::Phase;
+
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("prior history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/message", hosted.session.as_str());
+    let history = hosted.server.hold_next(&path);
+    hosted.send("must not be sent");
+    hosted
+        .wait_for("the pre-prompt read is in flight", || {
+            hosted.message_request_counts() == [Some(1), None]
+        })
+        .await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.crash(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    assert!(control.resume_for_inspection().await.is_err());
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    history.notify_one();
+    hosted
+        .wait_for("the owner is told the phase changed before the prompt", || {
+            hosted.mail_containing(
+                "message was not completed (nothing was sent): worker phase changed before the prompt",
+            ) == 1
+        })
+        .await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2)]);
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    assert_eq!(hosted.prompts(), 1);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_ignores_the_bound_still_triggers_fallback_for_an_empty_suffix() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    hosted.server.ignore_message_after();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("retained history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let first_turn_end = hosted
+        .storage
+        .load_transcript(&hosted.session)
+        .expect("transcript")
+        .pop()
+        .expect("finished first turn")
+        .id;
+
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(3)]);
+
+    hosted.cut_back_after(&first_turn_end);
+    hosted.send("third request");
+    hosted.wait_suspended(3).await;
+    assert_eq!(
+        hosted.message_request_counts(),
+        [Some(1), Some(3), Some(3), Some(3)],
+        "the unbounded reply is filtered to empty locally, so the full read follows it"
+    );
+    assert_eq!(hosted.prompts(), 3);
     hosted.close().await;
 }
 

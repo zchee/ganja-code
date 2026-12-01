@@ -140,7 +140,7 @@ async fn every_tcp_response_identifies_the_same_journal_epoch() {
 }
 
 /// A persistent engine over a scripted provider, its store seeded with one
-/// session holding one user message, served on a loopback socket.
+/// session, served on a loopback socket.
 struct Fixture {
     engine: Arc<Engine>,
     handle: ganja_serve::Handle,
@@ -152,10 +152,20 @@ async fn fixture(
     scripts: Vec<Vec<ganja_core::provider::ProviderEvent>>,
     tools: Registry,
 ) -> Fixture {
+    fixture_with_history(scripts, tools, &[Message::user("hello from the seed")]).await
+}
+
+async fn fixture_with_history(
+    scripts: Vec<Vec<ganja_core::provider::ProviderEvent>>,
+    tools: Registry,
+    messages: &[Message],
+) -> Fixture {
     let data = ganja_testkit::temp_dir();
     let storage = Storage::open(data.path().join("storage"));
     let seeded = ganja_testkit::seed_session(&storage, 0);
-    seed_message(&storage, &seeded, &Message::user("hello from the seed"));
+    for message in messages {
+        seed_message(&storage, &seeded, message);
+    }
 
     let (provider, _requests) = ScriptedProvider::new(scripts);
     let engine = Arc::new(Engine::persistent(
@@ -173,6 +183,145 @@ async fn fixture(
         .expect("a loopback server with no password comes up");
 
     Fixture { engine, handle, seeded, _data: data }
+}
+
+async fn history_fixture() -> Fixture {
+    let messages = ["msg-e", "msg-a", "msg-c"].map(|id| {
+        let mut message = Message::user(id);
+        message.id = id.to_owned().into();
+        message.parts[0].id = "part-text".to_owned().into();
+        message.time.created = 10;
+        message.time.completed = Some(10);
+        message
+    });
+    fixture_with_history(Vec::new(), Registry::new(Vec::new()), &messages).await
+}
+
+#[tokio::test]
+async fn a_message_read_without_a_bound_preserves_the_raw_history_body() {
+    let fixture = history_fixture().await;
+    let response =
+        reqwest::get(url(&fixture, &format!("/session/{}/message", fixture.seeded.as_str())))
+            .await
+            .expect("history response");
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.expect("raw history body");
+    let expected = concat!(
+        r#"[{"id":"msg-a","parts":[{"id":"part-text","text":"msg-a","type":"text"}],"role":"user","time":{"completed":10,"created":10}},"#,
+        r#"{"id":"msg-c","parts":[{"id":"part-text","text":"msg-c","type":"text"}],"role":"user","time":{"completed":10,"created":10}},"#,
+        r#"{"id":"msg-e","parts":[{"id":"part-text","text":"msg-e","type":"text"}],"role":"user","time":{"completed":10,"created":10}}]"#,
+    );
+    assert_eq!(body.as_ref(), expected.as_bytes(), "raw history: {body:?}");
+
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_message_bound_returns_only_ids_that_sort_after_it() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let full = full.as_array().expect("unbounded transcript");
+    for (after, first) in [
+        ("msg-e", 3),
+        ("msg-c", 2),
+        ("msg-0", 0),
+        ("msg-b", 1),
+        ("msg-z", 3),
+        ("msg%2Dc", 2),
+        ("", 0),
+        ("%zz", 0),
+    ] {
+        let response = reqwest::get(url(&fixture, &format!("{path}?after={after}")))
+            .await
+            .expect("bounded history response");
+        assert_eq!(response.status(), 200, "after={after}");
+        let body = response.bytes().await.expect("raw history body");
+        let expected = serde_json::to_vec(&full[first..]).expect("encoded suffix");
+        assert_eq!(body.as_ref(), expected.as_slice(), "after={after}: {body:?}");
+    }
+
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn empty_and_invalid_bounds_are_distinct_from_absent_and_literal_bounds() {
+    let messages = ["", "msg-a", "msg-c"].map(|id| {
+        let mut message = Message::user(id);
+        message.id = id.to_owned().into();
+        message
+    });
+    let fixture = fixture_with_history(Vec::new(), Registry::new(Vec::new()), &messages).await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let full = full.as_array().expect("unbounded transcript");
+    let ids: Vec<_> = full.iter().map(|message| message["id"].as_str().expect("id")).collect();
+    assert_eq!(ids, ["", "msg-a", "msg-c"]);
+
+    let (status, bounded) = get_json(&fixture, &format!("{path}?after=")).await;
+    assert_eq!(status, 200);
+    assert_eq!(bounded, serde_json::json!(full[1..]));
+
+    let (status, invalid) = get_json(&fixture, &format!("{path}?after=msg-z%ZZ")).await;
+    assert_eq!(status, 200);
+    assert_eq!(invalid, serde_json::json!(full));
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_first_message_bound_wins_when_the_query_repeats_it() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message?after=msg-c&after=msg-e", fixture.seeded.as_str());
+    let (status, body) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let ids: Vec<_> = body
+        .as_array()
+        .expect("transcript")
+        .iter()
+        .map(|m| m["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["msg-e"]);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn an_invalid_first_message_bound_prevents_a_second_bound() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let (status, body) = get_json(&fixture, &format!("{path}?after=msg-z%ZZ&after=msg-c")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, full);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn an_invalid_query_key_before_the_message_bound_prevents_filtering() {
+    let fixture = history_fixture().await;
+    let path = format!("/session/{}/message", fixture.seeded.as_str());
+    let (status, full) = get_json(&fixture, &path).await;
+    assert_eq!(status, 200);
+    let (status, body) = get_json(&fixture, &format!("{path}?bad%ZZ=value&after=msg-c")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, full);
+    fixture.handle.shutdown().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_message_bound_does_not_change_the_missing_session_refusal() {
+    let fixture = history_fixture().await;
+    let path = "/session/not-a-stored-session/message";
+    let unbounded = reqwest::get(url(&fixture, path)).await.expect("unbounded refusal");
+    let bounded =
+        reqwest::get(url(&fixture, &format!("{path}?after=msg-c"))).await.expect("bounded refusal");
+    assert_eq!(unbounded.status(), 404);
+    assert_eq!(bounded.status(), 404);
+    assert_eq!(bounded.bytes().await.expect("body"), unbounded.bytes().await.expect("body"));
+
+    fixture.handle.shutdown().await.expect("a clean stop");
 }
 
 fn url(fixture: &Fixture, path: &str) -> String {

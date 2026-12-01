@@ -52,9 +52,9 @@ bootstrap/health 180/90 s are inside launch. Preceding-holder formulas: `CloudCo
 synchronous calls, not arbitrary-kernel-stall exit guarantees. Native payload work retains
 no member/registry; delivery, runner return, ordinary Tokio shutdown and Gone are separate.
 
-Owner-reported reverts and contradictory lifecycle observations invalidate the
-held cursor before reconnect. An unannounced revert with no such observation is
-unsupported; snapshot fields and cursor ordering cannot identify one.
+Reported reverts and state contradictions clear the cursor and history mark.
+Read all on a missing mark, empty suffix or gap. Keep the turn floor fixed.
+Report worker reverts: a transcript read cannot detect an unannounced restore.
 
 ## The Substrate provisioner
 

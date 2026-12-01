@@ -231,12 +231,43 @@ impl CloudControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhaseEpoch(u64);
 
+#[derive(Clone, Default)]
+struct HistoryMark {
+    generation: u64,
+    last: Option<MessageId>,
+}
+
+impl HistoryMark {
+    fn clear(&mut self) {
+        self.last = None;
+        self.generation += 1;
+    }
+}
+
 struct PhaseVersion {
     phase: Phase,
     epoch: PhaseEpoch,
+    // A pre-prompt read must not publish a mark or take phase ownership over a revert.
+    history: HistoryMark,
 }
 
 impl PhaseVersion {
+    fn begin_prompt(
+        &mut self,
+        generation: u64,
+        epoch: PhaseEpoch,
+        floor: &Option<MessageId>,
+    ) -> Result<PhaseEpoch, &'static str> {
+        if self.history.generation != generation {
+            return Err("worker history changed before the prompt");
+        }
+        if self.epoch != epoch {
+            return Err("worker phase changed before the prompt");
+        }
+        self.history.last.clone_from(floor);
+        Ok(self.set(Phase::Prompting))
+    }
+
     fn set(&mut self, phase: Phase) -> PhaseEpoch {
         self.phase = phase;
         self.epoch.0 += 1;
@@ -363,7 +394,11 @@ impl CloudMember {
             gate,
             transition: AsyncMutex::new(()),
             control_task: AsyncMutex::new(None),
-            phase: Mutex::new(PhaseVersion { phase: Phase::Creating, epoch: PhaseEpoch(0) }),
+            phase: Mutex::new(PhaseVersion {
+                phase: Phase::Creating,
+                epoch: PhaseEpoch(0),
+                history: HistoryMark::default(),
+            }),
             session: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             alive: AtomicBool::new(true),
@@ -592,7 +627,11 @@ impl CloudMember {
         self.terminal.lock().expect("terminal decision lock").clear();
         self.observed_text.lock().expect("observed text lock").clear();
         self.needs_resync.store(true, Ordering::SeqCst);
-        self.set_phase(phase);
+        {
+            let mut state = self.phase.lock().expect("member phase lock");
+            state.history.clear();
+            state.set(phase);
+        }
         self.remember(reason.to_owned());
     }
 
@@ -701,6 +740,7 @@ impl CloudMember {
         }
         if recovering {
             self.gate.close();
+            self.phase.lock().expect("member phase lock").history.clear();
             timeout(delivery::OBSERVATION, self.events()?.invalidate())
                 .await
                 .map_err(|_| "worker event invalidation timed out")?;
@@ -1110,6 +1150,7 @@ impl CloudMember {
         after: Option<&MessageId>,
         observed: &BTreeMap<MessageId, usize>,
     ) -> Result<Option<MessageId>, &'static str> {
+        self.phase.lock().expect("member phase lock").history.clear();
         let cold = self
             .epoch
             .lock()
@@ -1157,6 +1198,34 @@ impl CloudMember {
         Ok(pending)
     }
 
+    async fn read_messages_after(
+        &self,
+        client: &Client,
+        session: &SessionId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, &'static str> {
+        match after {
+            Some(after) => self.rest(client.messages_after(session, after)).await,
+            None => self.rest(client.messages(session)).await,
+        }
+    }
+
+    async fn read_turn_floor<F>(
+        mark: Option<MessageId>,
+        mut read: impl FnMut(Option<MessageId>) -> F,
+    ) -> Result<Option<MessageId>, &'static str>
+    where
+        F: Future<Output = Result<Vec<Message>, &'static str>>,
+    {
+        let had_mark = mark.is_some();
+        let mut messages = read(mark).await?;
+        // An empty suffix cannot distinguish unchanged history from a cut-back transcript.
+        if had_mark && messages.is_empty() {
+            messages = read(None).await?;
+        }
+        Ok(messages.pop().map(|message| message.id))
+    }
+
     async fn turn(&self, from: &str, text: &str) -> Result<PhaseEpoch, TurnFailure> {
         let (mut epoch, resumed) = self.resume().await;
         let mut prompt_sent = false;
@@ -1164,10 +1233,23 @@ impl CloudMember {
             resumed?;
             let client = self.client()?;
             let session = self.session()?;
-            let before = self.rest(client.messages(&session)).await?;
-            let last = before.last().map(|message| message.id.clone());
+            let history = {
+                let state = self.phase.lock().expect("member phase lock");
+                if state.epoch != epoch {
+                    return Err("worker phase changed before reading history");
+                }
+                state.history.clone()
+            };
+            let last = Self::read_turn_floor(history.last, |after| {
+                let session = &session;
+                async move { self.read_messages_after(client, session, after.as_ref()).await }
+            })
+            .await?;
+            {
+                let mut state = self.phase.lock().expect("member phase lock");
+                epoch = state.begin_prompt(history.generation, epoch, &last)?;
+            }
             let prompt_text = runner::envelope(from, text);
-            epoch = self.set_phase(Phase::Prompting);
             let prompt = async {
                 // Closed admission does not poll this future or send a prompt.
                 prompt_sent = true;
@@ -1179,7 +1261,7 @@ impl CloudMember {
                     if attempt != 0 {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
-                    let messages = self.rest(client.messages(&session)).await?;
+                    let messages = self.read_messages_after(client, &session, last.as_ref()).await?;
                     accepted = messages.iter().any(|message| message.role == Role::User
                         && last.as_ref().is_none_or(|last| message.id > *last)
                         && message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == &prompt_text)));
@@ -1309,7 +1391,7 @@ impl CloudMember {
                         let message = match message {
                             Some(message) => Some(message),
                             None => self
-                                .rest(client.messages(&session))
+                                .read_messages_after(client, &session, last.as_ref())
                                 .await?
                                 .into_iter()
                                 .find(|message| message.id == message_id),

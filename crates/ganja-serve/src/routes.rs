@@ -470,13 +470,18 @@ fn unstored(id: &str) -> ApiError {
 }
 
 /// `GET /session/{id}/message` (`groups/session.ts:85`): the stored
-/// transcript, oldest first, read-only.
+/// transcript, in ascending id order, read-only. `after` is an exclusive lexical
+/// bound, not a lookup. `after=` uses the empty string as the bound; an
+/// undecodable query value is treated as absent, just like `directory`.
+/// The first `after` wins; an undecodable first value or an undecodable query
+/// key before it ends the lookup without applying a bound.
 async fn messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (storage, wanted) = stored(&state, &id)?;
-    let transcript = tokio::task::spawn_blocking(move || {
+    let mut transcript = tokio::task::spawn_blocking(move || {
         if storage.load_info(&wanted)?.is_none() {
             return Ok(None);
         }
@@ -486,6 +491,10 @@ async fn messages(
     .expect("the transcript load neither panics nor is aborted")
     .map_err(|error: ganja_core::StorageError| ApiError::Internal(error.to_string()))?
     .ok_or_else(|| unstored(&id))?;
+
+    if let Some(after) = uri.query().and_then(|query| auth::query_param(query, "after")) {
+        transcript.retain(|message| message.id.as_str() > after.as_str());
+    }
 
     Ok(Json(serde_json::to_value(transcript).unwrap_or_default()))
 }
