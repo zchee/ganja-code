@@ -59,10 +59,28 @@ impl HeldInbox {
         let (paired, reader) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel::<Vec<u8>>();
         let fifo = path.clone();
+        let runtime = tokio::runtime::Handle::current();
         let writer = std::thread::spawn(move || {
             use std::io::Write as _;
+            use std::time::{Duration, Instant};
 
-            let mut file = std::fs::OpenOptions::new().write(true).open(fifo).expect("FIFO paired");
+            let _runtime = runtime.enter();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut file = loop {
+                if paired.is_closed() {
+                    return;
+                }
+                // A blocking FIFO open would strand this thread if no read starts.
+                match tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
+                    Ok(sender) => {
+                        break std::fs::File::from(sender.into_blocking_fd().expect("FIFO file"));
+                    }
+                    Err(error) => {
+                        assert!(Instant::now() < deadline, "FIFO reader never paired: {error}");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
             if paired.send(()).is_ok()
                 && let Ok(contents) = released.recv()
             {
@@ -80,10 +98,19 @@ impl HeldInbox {
     }
 
     async fn wait_paired(&mut self) {
-        tokio::time::timeout(std::time::Duration::from_secs(3), &mut self.paired)
-            .await
-            .expect("runner opens FIFO read-only")
-            .expect("paired");
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match self.paired.try_recv() {
+                Ok(()) => return,
+                Err(TryRecvError::Closed) => panic!("FIFO writer exited before opening"),
+                Err(TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < deadline, "runner never opened FIFO");
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
     }
 }
 
