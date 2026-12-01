@@ -738,7 +738,7 @@ impl Hosted {
 }
 
 #[tokio::test]
-async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
+async fn three_queued_turns_suspend_once_without_resuming_between_turns() {
     use ganja_testkit::provisioner::ProvisionOperation;
 
     let hosted = Hosted::new().await;
@@ -771,17 +771,7 @@ async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
             matches!(operation, ProvisionOperation::Suspend | ProvisionOperation::Resume)
         })
         .collect();
-    assert_eq!(
-        operations,
-        [
-            ProvisionOperation::Suspend,
-            ProvisionOperation::Resume,
-            ProvisionOperation::Suspend,
-            ProvisionOperation::Resume,
-            ProvisionOperation::Suspend
-        ],
-        "suspends and between-turn resumes in order"
-    );
+    assert_eq!(operations, [ProvisionOperation::Suspend], "only the final queued turn suspends");
     let transcript = hosted.storage.load_transcript(&hosted.session).expect("stored transcript");
     let prompts: Vec<_> = transcript
         .iter()
@@ -814,12 +804,12 @@ async fn three_queued_turns_suspend_each_time_and_resume_between_turns() {
     );
     assert_eq!(
         turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Suspend).count(),
-        3,
-        "confirmed suspends for three queued turns"
+        1,
+        "confirmed suspend for three queued turns"
     );
     assert_eq!(
         turns.iter().filter(|(operation, _)| *operation == ProvisionOperation::Resume).count(),
-        2,
+        0,
         "resumes between queued turns"
     );
     hosted.close().await;
