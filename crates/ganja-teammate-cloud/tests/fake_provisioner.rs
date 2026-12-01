@@ -1365,6 +1365,35 @@ async fn a_bare_502_on_an_accepted_prompt_reports_uncertainty_before_waiting_on_
     hosted.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn uncertainty_is_reported_while_the_next_already_queued_turn_waits_for_its_prune() {
+    let hosted = Hosted::new().await;
+    let path = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let first = hosted.server.hold_next_response(&path, 502);
+    hosted.start_with_queue(&["second request"]).await;
+    hosted.wait_for("first request reaches the router", || hosted.prompts() == 1).await;
+    let queued = std::fs::read(hosted.inbox()).expect("saved turn row");
+    let mut prune = HeldInbox::install(hosted.inbox());
+    let clock = ManualClock::pause();
+    first.notify_one();
+    prune.wait_paired().await;
+    hosted
+        .wait_for("uncertainty notice arrives before the queued prune is released", || {
+            hosted.mail_containing("earlier request") == 1
+        })
+        .await;
+    assert_eq!(hosted.prompts(), 1, "the second row's prune has not finished");
+    assert_eq!(hosted.suspends(), 0);
+    prune.finish(queued.clone(), &queued);
+    drop(clock);
+    hosted.wait_idle(2).await;
+    assert_eq!(hosted.prompts(), 2);
+    assert_eq!(hosted.mail_containing("earlier request"), 1);
+    assert_eq!(hosted.suspends(), 0);
+    hosted.close().await;
+}
+
 #[tokio::test]
 async fn an_owner_revert_survives_a_turn_failure_before_the_prompt_is_sent() {
     let hosted = Hosted::new().await;
