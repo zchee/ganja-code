@@ -1104,6 +1104,47 @@ async fn a_failed_prune_pays_the_debt_before_the_next_poll_retries_the_row() {
 }
 
 #[tokio::test]
+async fn a_rejected_prune_ends_the_snapshot_and_pays_the_debt_before_polling() {
+    let (delivery, _log_scope) = ganja_testkit::LogCapture::install(tracing::Level::DEBUG);
+    let hosted = Hosted::new().await;
+    // The file mailbox accepts this row; the member's delivery lane cannot
+    // admit its over-capacity prune payload.
+    let oversized = "x".repeat(2 << 20);
+    let first = hosted.start_with_held_prompt(&[&oversized, "must remain queued"]).await;
+    let clock = ManualClock::pause();
+    first.notify_one();
+    hosted
+        .wait_for("the rejected prune is followed by a confirmed suspend", || {
+            hosted.phase() == ganja_teammate_cloud::state::Phase::Suspended
+        })
+        .await;
+    assert_eq!(hosted.suspends(), 1);
+    assert_eq!(hosted.prompts(), 1, "neither remaining row was dispatched");
+    let log = delivery.logged();
+    assert!(
+        log.lines().any(|line| line.contains("cloud delivery dropped before admission")
+            && line.contains("kind=\"prune\"")
+            && line.contains("reason=Oversize")),
+        "the prune itself was not admitted"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(
+                |line| line.contains("cloud delivery admitted") && line.contains("kind=\"read\"")
+            )
+            .count(),
+        1,
+        "the ordinary poll has not started"
+    );
+    let remaining = ganja_team::mailbox::read(&hosted.inbox()).expect("worker inbox").valid;
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].text.len(), oversized.len());
+    assert_eq!(remaining[1].text, "must remain queued");
+    drop(clock);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_failed_middle_turn_reports_recovery_once_and_the_next_row_recovers() {
     let hosted = Hosted::new().await;
     let first = hosted.start_with_held_prompt(&["second request", "third request"]).await;
