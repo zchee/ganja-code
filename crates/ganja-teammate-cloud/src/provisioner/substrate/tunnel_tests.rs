@@ -80,6 +80,17 @@ async fn incomplete_and_oversized_heads_keep_their_error_kinds() {
 }
 
 #[tokio::test]
+async fn a_head_at_the_limit_preserves_payload_buffered_with_its_delimiter() {
+    let mut expected = b"GET / HTTP/1.1\r\nX-Padding: ".to_vec();
+    expected.resize(HEADER_LIMIT - 4, b'x');
+    expected.extend_from_slice(b"\r\n\r\nbody\r\n\r\nmore body");
+    let (earlier, final_read) = expected.split_at(HEADER_LIMIT - 2);
+    let mut reader = chunked(earlier.chunks(4096).map(<[u8]>::to_vec).chain([final_read.to_vec()]));
+
+    assert_eq!(read_head(&mut reader).await.expect("head and buffered payload"), expected);
+}
+
+#[tokio::test]
 async fn incremental_head_scan_matches_full_scan_for_each_chunking() {
     for input in [b"head\r\n\r\npayload".as_slice(), b"unfinished\r\n"] {
         for size in 1..=input.len() {
