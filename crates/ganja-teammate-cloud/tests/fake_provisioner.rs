@@ -1069,9 +1069,15 @@ impl ManualClock {
         }))
     }
     #[cfg(unix)]
+    async fn almost_finish_observation(&self) {
+        tokio::time::advance(std::time::Duration::from_millis(249)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[cfg(unix)]
     async fn finish_observation(&self) {
         // Tokio rounds a timer deadline up to the next millisecond tick.
-        tokio::time::advance(std::time::Duration::from_millis(251)).await;
+        tokio::time::advance(std::time::Duration::from_millis(2)).await;
     }
 }
 
@@ -1093,6 +1099,12 @@ async fn a_stalled_extra_read_starts_quiesce_without_waiting_for_the_receipt() {
     let clock = ManualClock::pause();
     first.notify_one();
     read.wait_paired().await;
+    clock.almost_finish_observation().await;
+    assert_eq!(
+        hosted.phase(),
+        ganja_teammate_cloud::state::Phase::Idle,
+        "quiesce cannot start before a full observation period"
+    );
     assert_eq!(hosted.suspends(), 0, "the receipt has not used its observation period");
     clock.finish_observation().await;
     hosted
@@ -1122,6 +1134,12 @@ async fn a_stalled_control_prune_starts_quiesce_when_no_turn_is_queued() {
     let clock = ManualClock::pause();
     first.notify_one();
     prune.wait_paired().await;
+    clock.almost_finish_observation().await;
+    assert_eq!(
+        hosted.phase(),
+        ganja_teammate_cloud::state::Phase::Idle,
+        "quiesce cannot start before a full observation period"
+    );
     assert_eq!(hosted.suspends(), 0);
     clock.finish_observation().await;
     hosted
@@ -1158,16 +1176,17 @@ async fn a_stalled_turn_prune_neither_suspends_nor_dispatches_until_the_same_pru
     let clock = ManualClock::pause();
     first.notify_one();
     prune.wait_paired().await;
-    clock.finish_observation().await;
-    hosted
-        .wait_for("the native prune is observed late", || {
-            delivery.logged().lines().any(|line| {
-                line.contains("cloud delivery observation")
-                    && line.contains("kind=\"prune\"")
-                    && line.contains("outcome=\"Late\"")
-            })
+    let observed_late = || {
+        delivery.logged().lines().any(|line| {
+            line.contains("cloud delivery observation")
+                && line.contains("kind=\"prune\"")
+                && line.contains("outcome=\"Late\"")
         })
-        .await;
+    };
+    clock.almost_finish_observation().await;
+    assert!(!observed_late(), "prune cannot be late before a full observation period");
+    clock.finish_observation().await;
+    hosted.wait_for("the native prune is observed late", observed_late).await;
     assert_eq!(hosted.suspends(), 0);
     assert_eq!(hosted.prompts(), 1);
     prune.finish(queued.clone(), &queued);
