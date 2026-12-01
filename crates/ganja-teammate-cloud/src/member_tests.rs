@@ -1318,47 +1318,28 @@ fn a_pre_prompt_read_cannot_publish_over_a_newer_phase() {
 
 #[tokio::test]
 async fn a_cut_back_transcript_rebases_a_legacy_mark_that_sorts_above_new_ids() {
-    let home = tempfile::tempdir().expect("history store");
-    let storage = ganja_core::Storage::open(home.path().join("storage"));
-    let session = ganja_testkit::seed_session(&storage, 0);
-    let (provider, _) = ganja_testkit::ScriptedProvider::new(Vec::new());
-    let engine = Arc::new(ganja_core::Engine::persistent(
-        provider,
-        "fake",
-        Arc::new(ganja_core::tool::Registry::new(Vec::new())),
-        ganja_core::permission::Permissions::default(),
-        storage.clone(),
-    ));
-    let mut config = ganja_serve::ServeConfig::in_directory(home.path().to_owned());
-    config.storage = Some(storage.clone());
-    let server = ganja_serve::serve(engine, config).await.expect("serve transcript");
-    let fixture = Fixture::with_endpoint(Endpoint {
-        base_url: format!("http://{}", server.address()),
-        headers: Default::default(),
-        username: "test".to_owned(),
-        password: secrecy::SecretString::from("test-password"),
-    })
-    .await;
-    let client = fixture.member.client().expect("loopback client");
-    let mut legacy = Message::user("legacy history");
-    legacy.id = MessageId::from("msg_legacy".to_owned());
-    ganja_testkit::seed_message(&storage, &session, &legacy);
-    let mark = fixture.member.read_turn_floor(client, &session, None).await.expect("initial floor");
-    assert_eq!(mark.as_ref(), Some(&legacy.id));
-
-    storage.delete_message(&session, &legacy.id).expect("cut back history without reporting it");
+    let legacy = MessageId::from("msg_legacy".to_owned());
+    let earlier = Message::user("retained history");
     let new = Message::user("new history");
-    assert!(new.id < legacy.id, "the old-style mark sorts after minted IDs");
-    ganja_testkit::seed_message(&storage, &session, &new);
-    assert_eq!(
-        fixture
-            .member
-            .read_turn_floor(client, &session, mark.as_ref())
-            .await
-            .expect("rebased floor"),
-        Some(new.id)
-    );
-    server.shutdown().await.expect("join fixture server");
+    assert!(earlier.id < new.id && new.id < legacy);
+    let expected = new.id.clone();
+    let cut_back = [earlier, new];
+    let mut bounds = Vec::new();
+
+    let floor = CloudMember::read_turn_floor(Some(legacy.clone()), |after| {
+        let messages = cut_back
+            .iter()
+            .filter(|message| after.as_ref().is_none_or(|id| message.id > *id))
+            .cloned()
+            .collect();
+        bounds.push(after);
+        std::future::ready(Ok(messages))
+    })
+    .await
+    .expect("rebased floor");
+
+    assert_eq!(bounds, [Some(legacy), None]);
+    assert_eq!(floor, Some(expected));
 }
 
 #[tokio::test(start_paused = true)]

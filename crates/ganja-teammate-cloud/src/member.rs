@@ -1210,16 +1210,18 @@ impl CloudMember {
         }
     }
 
-    async fn read_turn_floor(
-        &self,
-        client: &Client,
-        session: &SessionId,
-        mark: Option<&MessageId>,
-    ) -> Result<Option<MessageId>, &'static str> {
-        let mut messages = self.read_messages_after(client, session, mark).await?;
+    async fn read_turn_floor<F>(
+        mark: Option<MessageId>,
+        mut read: impl FnMut(Option<MessageId>) -> F,
+    ) -> Result<Option<MessageId>, &'static str>
+    where
+        F: Future<Output = Result<Vec<Message>, &'static str>>,
+    {
+        let had_mark = mark.is_some();
+        let mut messages = read(mark).await?;
         // An empty suffix cannot distinguish unchanged history from a cut-back transcript.
-        if mark.is_some() && messages.is_empty() {
-            messages = self.rest(client.messages(session)).await?;
+        if had_mark && messages.is_empty() {
+            messages = read(None).await?;
         }
         Ok(messages.pop().map(|message| message.id))
     }
@@ -1238,7 +1240,11 @@ impl CloudMember {
                 }
                 state.history.clone()
             };
-            let last = self.read_turn_floor(client, &session, history.last.as_ref()).await?;
+            let last = Self::read_turn_floor(history.last, |after| {
+                let session = &session;
+                async move { self.read_messages_after(client, session, after.as_ref()).await }
+            })
+            .await?;
             {
                 let mut state = self.phase.lock().expect("member phase lock");
                 epoch = state.begin_prompt(history.generation, epoch, &last)?;
