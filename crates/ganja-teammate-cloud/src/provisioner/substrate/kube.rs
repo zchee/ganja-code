@@ -90,6 +90,7 @@ impl RouteCache {
 
 struct RouteDial<'a> {
     cache: &'a RouteCache,
+    service: &'a str,
     generation: u64,
     connected: bool,
 }
@@ -100,9 +101,17 @@ impl Drop for RouteDial<'_> {
             return;
         }
         // Cancellation bypasses error handlers, but must not leave the failed route installed.
-        let mut state = self.cache.state();
-        if state.installed.as_ref().is_some_and(|entry| entry.generation == self.generation) {
-            state.installed = None;
+        let invalidated = {
+            let mut state = self.cache.state();
+            let matches =
+                state.installed.as_ref().is_some_and(|entry| entry.generation == self.generation);
+            if matches {
+                state.installed = None;
+            }
+            matches
+        };
+        if invalidated {
+            tracing::debug!(service = self.service, "actor route invalidated");
         }
     }
 }
@@ -180,8 +189,18 @@ impl Tunnel for KubeTunnel {
         let mut retried = false;
         loop {
             let (route, resolved_here) = self.actor_route().await?;
+            let service = self.router_service.as_str();
+            if resolved_here {
+                tracing::debug!(service, "actor route resolved");
+            } else {
+                tracing::debug!(service, "actor route cached");
+            }
+            if retried {
+                tracing::debug!(service, "second actor route dial");
+            }
             let mut dial = RouteDial {
                 cache: &self.actor_route,
+                service,
                 generation: route.generation,
                 connected: false,
             };
