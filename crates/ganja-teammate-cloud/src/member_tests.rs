@@ -1275,6 +1275,18 @@ impl Fixture {
     }
 }
 
+#[test]
+fn a_pre_prompt_read_returning_after_a_clear_cannot_restore_the_mark() {
+    let mut history = HistoryMark { generation: 0, last: Some(MessageId::ascending()) };
+    let in_flight = history.clone();
+    history.clear();
+    let stale_floor = Some(MessageId::ascending());
+
+    assert!(history.publish(in_flight.generation, &stale_floor).is_err());
+    assert!(history.last.is_none(), "a stale reply cannot put back a cleared mark");
+    assert_ne!(history.generation, in_flight.generation);
+}
+
 #[tokio::test]
 async fn a_cut_back_transcript_rebases_a_legacy_mark_that_sorts_above_new_ids() {
     let home = tempfile::tempdir().expect("history store");

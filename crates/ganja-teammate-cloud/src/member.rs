@@ -237,6 +237,21 @@ struct HistoryMark {
     last: Option<MessageId>,
 }
 
+impl HistoryMark {
+    fn clear(&mut self) {
+        self.last = None;
+        self.generation += 1;
+    }
+
+    fn publish(&mut self, generation: u64, floor: &Option<MessageId>) -> Result<(), &'static str> {
+        if self.generation != generation {
+            return Err("worker history changed before the prompt");
+        }
+        self.last.clone_from(floor);
+        Ok(())
+    }
+}
+
 struct PhaseVersion {
     phase: Phase,
     epoch: PhaseEpoch,
@@ -604,7 +619,11 @@ impl CloudMember {
         self.terminal.lock().expect("terminal decision lock").clear();
         self.observed_text.lock().expect("observed text lock").clear();
         self.needs_resync.store(true, Ordering::SeqCst);
-        self.set_phase(phase);
+        {
+            let mut state = self.phase.lock().expect("member phase lock");
+            state.history.clear();
+            state.set(phase);
+        }
         self.remember(reason.to_owned());
     }
 
@@ -713,6 +732,7 @@ impl CloudMember {
         }
         if recovering {
             self.gate.close();
+            self.phase.lock().expect("member phase lock").history.clear();
             timeout(delivery::OBSERVATION, self.events()?.invalidate())
                 .await
                 .map_err(|_| "worker event invalidation timed out")?;
@@ -1122,6 +1142,7 @@ impl CloudMember {
         after: Option<&MessageId>,
         observed: &BTreeMap<MessageId, usize>,
     ) -> Result<Option<MessageId>, &'static str> {
+        self.phase.lock().expect("member phase lock").history.clear();
         let cold = self
             .epoch
             .lock()
@@ -1212,10 +1233,7 @@ impl CloudMember {
             let last = self.read_turn_floor(client, &session, history.last.as_ref()).await?;
             {
                 let mut state = self.phase.lock().expect("member phase lock");
-                if state.history.generation != history.generation {
-                    return Err("worker history changed before the prompt");
-                }
-                state.history.last.clone_from(&last);
+                state.history.publish(history.generation, &last)?;
                 epoch = state.set(Phase::Prompting);
             }
             let prompt_text = runner::envelope(from, text);

@@ -641,6 +641,14 @@ impl Hosted {
             .collect()
     }
 
+    fn cut_back_after(&self, kept: &ganja_protocol::MessageId) {
+        for message in self.storage.load_transcript(&self.session).expect("transcript") {
+            if message.id > *kept {
+                self.storage.delete_message(&self.session, &message.id).expect("cut back history");
+            }
+        }
+    }
+
     fn resumes(&self) -> usize {
         self.provisioner
             .calls()
@@ -1665,11 +1673,7 @@ async fn an_empty_history_suffix_is_followed_by_a_full_read_before_prompting() {
     hosted.start().await;
     hosted.wait_suspended(1).await;
 
-    for message in hosted.storage.load_transcript(&hosted.session).expect("transcript") {
-        if message.id > kept.id {
-            hosted.storage.delete_message(&hosted.session, &message.id).expect("cut back history");
-        }
-    }
+    hosted.cut_back_after(&kept.id);
     hosted.send("second request");
     hosted.wait_suspended(2).await;
     assert_eq!(hosted.message_request_counts(), [Some(1), Some(0), Some(1)]);
@@ -1779,6 +1783,77 @@ async fn a_finish_after_a_gap_recovers_the_assistant_already_found_by_resync() {
     hosted.wait_suspended(1).await;
     assert_eq!(hosted.message_request_counts(), [Some(1), Some(3), Some(2)]);
     assert_eq!(hosted.mail_containing(&text), 1, "the exact assistant is recovered once");
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_owner_revert_between_turns_forces_a_full_pre_prompt_read() {
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    let kept = ganja_protocol::Message::user("retained history");
+    ganja_testkit::seed_message(&hosted.storage, &hosted.session, &kept);
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    hosted.cut_back_after(&kept.id);
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("history written after the revert"),
+    );
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    control.report_external_revert().await;
+    hosted.send("second request");
+    hosted.wait_suspended(2).await;
+    assert_eq!(
+        hosted.message_request_counts(),
+        [Some(1), Some(2), Some(2)],
+        "both gap resync and the next pre-prompt read see both retained records"
+    );
+    assert_eq!(hosted.prompts(), 2);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt() {
+    use ganja_teammate_cloud::state::Phase;
+
+    let hosted = Hosted::new().await;
+    hosted.server.count_message_records();
+    ganja_testkit::seed_message(
+        &hosted.storage,
+        &hosted.session,
+        &ganja_protocol::Message::user("prior history"),
+    );
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+
+    let path = format!("/session/{}/message", hosted.session.as_str());
+    let history = hosted.server.hold_next(&path);
+    hosted.send("must not be sent");
+    hosted
+        .wait_for("the next pre-prompt read is in flight", || {
+            hosted.message_request_counts() == [Some(1), None]
+        })
+        .await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.owner_recover(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    control.report_external_revert().await;
+    history.notify_one();
+    hosted
+        .wait_for("the owner is told the history changed before the prompt", || {
+            hosted.mail_containing(
+                "message was not completed (nothing was sent): worker history changed before the prompt",
+            ) == 1
+        })
+        .await;
+    assert_eq!(hosted.message_request_counts(), [Some(1), Some(2)]);
+    assert_eq!(hosted.phase(), Phase::Suspended);
+    assert_eq!(hosted.prompts(), 1);
+    assert_eq!(hosted.suspends(), 1);
     hosted.close().await;
 }
 
