@@ -13,11 +13,11 @@ Hosted teammate lifecycle above `ganja-core`. The engine never imports this crat
 
 ## Lifecycle
 
-Worker requests need a `WorkerGate` permit except bounded launch health probes
-after bootstrap success through the first decoded health. Stream and REST have
-separate doors. Suspend closes both, holds reconnect with an ack, closes and joins
-the stream, drains REST, and checks typed worker answers before control-plane suspend.
-Each wait emits one INFO event `launch health wait ended`: member, attempts, failures, unfinished, nine fixed kind counters, elapsed ms and outcome.
+Separate stream and REST doors gate worker requests, except bounded launch health probes after bootstrap through the first decoded health.
+The member attempts automatic suspend at the end of queued turns, without idle linger. A late extra read or failed prune can start settlement sooner; a later phase write voids pending suspend.
+Quiesce closes both doors; the stream hold acknowledges after interrupting any active read or attempt and dropping the stream and its permit.
+Then quiesce drains REST and checks the permanent uncertainty latch.
+Each health wait emits one INFO event `launch health wait ended`: member, attempts, failures, unfinished, nine fixed kind counters, elapsed ms and outcome.
 Ordinary logs: `$XDG_DATA_HOME/ganja/log/ganja.<local-date>.log`, default `~/.local/share/ganja/log/` on every platform, including macOS.
 `attempts = failures + unfinished + (outcome == ready ? 1 : 0)`; the nine kind counters sum to failures.
 `http_status` is an extra aggregate of `http_3xx`, `http_4xx`, `http_5xx` and `http_other`, not a tenth kind.
@@ -52,9 +52,9 @@ bootstrap/health 180/90 s are inside launch. Preceding-holder formulas: `CloudCo
 synchronous calls, not arbitrary-kernel-stall exit guarantees. Native payload work retains
 no member/registry; delivery, runner return, ordinary Tokio shutdown and Gone are separate.
 
-Owner-reported reverts and contradictory lifecycle observations invalidate the
-held cursor before reconnect. An unannounced revert with no such observation is
-unsupported; snapshot fields and cursor ordering cannot identify one.
+Reported reverts and state contradictions clear the cursor and history mark.
+Read all on a missing mark, empty suffix or gap. Keep the turn floor fixed.
+Report worker reverts: a transcript read cannot detect an unannounced restore.
 
 ## The Substrate provisioner
 

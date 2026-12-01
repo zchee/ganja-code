@@ -173,6 +173,140 @@ fn long_answer() -> Vec<ProviderEvent> {
     answer
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum DebtEnd {
+    Cancel,
+    Retire,
+    Shutdown,
+}
+
+#[cfg(unix)]
+async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
+    use std::io::Write as _;
+    use std::task::Poll;
+
+    let running = Running::new(vec![ganja_testkit::says("first answer")]).await;
+    let member = &running.fixture.member;
+    let inbox = member.spec.inbox();
+    mailbox::write(&inbox, MailboxMessage::new("team-lead", "first turn", record::now_iso8601()))
+        .expect("first inbox row");
+    {
+        let mut runner = std::pin::pin!(member.run_inbox());
+        timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                assert!(runner.as_mut().poll(cx).is_pending());
+                if member.gate.state().rest > 0 { Poll::Ready(()) } else { Poll::Pending }
+            }),
+        )
+        .await
+        .expect("the first turn starts REST after its row was pruned");
+        assert!(mailbox::read(&inbox).expect("pruned inbox").valid.is_empty());
+        std::fs::remove_file(&inbox).expect("replace drained inbox");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&inbox)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+
+        tokio::time::pause();
+        let watchdog = std::time::Instant::now() + Duration::from_secs(3);
+        let writer = tokio::select! {
+            () = &mut runner => panic!("member exited before its extra read"),
+            writer = async {
+                loop {
+                    if let Ok(sender) = tokio::net::unix::pipe::OpenOptions::new().open_sender(&inbox) {
+                        break std::fs::File::from(sender.into_blocking_fd().expect("FIFO writer"));
+                    }
+                    assert!(std::time::Instant::now() < watchdog, "the extra read never opened the FIFO");
+                    tokio::task::yield_now().await;
+                }
+            } => writer,
+        };
+        assert_eq!(member.phase(), Phase::Idle);
+        assert_eq!(member.terminal.lock().expect("terminal decisions").len(), 1);
+        assert_eq!(running.fixture.suspends(), 0, "settlement is held by the extra read");
+        let calls_before = running.fixture.provisioner.calls.lock().expect("calls").len();
+
+        let mut writer = Some(writer);
+        match action {
+            DebtEnd::Cancel => member.lent.cancel.cancel(),
+            DebtEnd::Retire => CloudControl(Arc::clone(member)).retire().await.expect("retired"),
+            DebtEnd::Shutdown => {
+                std::fs::remove_file(&inbox).expect("unlink paired FIFO");
+                mailbox::write(&inbox, shutdown_mail()).expect("shutdown inbox row");
+                let contents = std::fs::read(&inbox).expect("shutdown snapshot");
+                writer
+                    .take()
+                    .expect("held read writer")
+                    .write_all(&contents)
+                    .expect("deliver shutdown snapshot");
+            }
+        }
+        let runner_completed = if matches!(action, DebtEnd::Shutdown) {
+            // Keep the clock held until the native read is observed and the member
+            // selects shutdown, so the receipt cannot expire ahead of that choice.
+            let watchdog = std::time::Instant::now() + Duration::from_secs(3);
+            tokio::select! {
+                () = &mut runner => true,
+                () = async {
+                    while !member.lent.cancel.is_cancelled() {
+                        assert!(std::time::Instant::now() < watchdog, "shutdown was not selected");
+                        tokio::task::yield_now().await;
+                    }
+                } => false,
+            }
+        } else {
+            false
+        };
+        tokio::time::resume();
+        if !runner_completed {
+            timeout(Duration::from_secs(2), &mut runner).await.expect("member inbox loop returns");
+        }
+        drop(writer);
+
+        let (expected, phase, worker): (&[&str], _, _) = match action {
+            DebtEnd::Cancel => (&[], Phase::Idle, WorkerState::Running),
+            DebtEnd::Retire | DebtEnd::Shutdown => {
+                (&["kill", "state"], Phase::Gone, WorkerState::Gone)
+            }
+        };
+        assert_eq!(
+            &running.fixture.provisioner.calls.lock().expect("calls")[calls_before..],
+            expected,
+            "the voided debt must not add any suspend or resume call"
+        );
+        assert_eq!(member.phase(), phase);
+        assert_eq!(running.fixture.provisioner.current(&running.fixture.worker), worker);
+        if matches!(action, DebtEnd::Shutdown) {
+            assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(ref approved)) if approved.request_id == "held-inbox-shutdown")));
+        }
+    }
+    running.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_voids_suspend_debt_while_the_extra_read_is_held() {
+    assert_held_suspend_debt_is_voided(DebtEnd::Cancel).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retirement_voids_suspend_debt_while_the_extra_read_is_held() {
+    assert_held_suspend_debt_is_voided(DebtEnd::Retire).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_selected_from_the_held_extra_read_voids_suspend_debt() {
+    assert_held_suspend_debt_is_voided(DebtEnd::Shutdown).await;
+}
+
 #[tokio::test]
 async fn a_late_prune_dispatches_once_only_after_confirmed_success() {
     for outcome in ["success", "failure", "cancel"] {

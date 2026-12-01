@@ -8,6 +8,12 @@ use crate::gate::Permit;
 use crate::provisioner::{Author, Endpoint, Provisioner, WorkerSpec};
 use crate::state::Deadlines;
 
+impl CloudMember {
+    async fn quiesce_current(&self) {
+        self.quiesce(self.phase_epoch()).await;
+    }
+}
+
 #[path = "member_recovery_tests.rs"]
 mod recovery;
 
@@ -566,7 +572,7 @@ async fn a_blocked_notification_does_not_hold_the_transition_lock() {
     mailbox::seed(&fixture.member.lent.lead_inbox).expect("seed");
     let (release, holder) = hold_inbox(fixture.member.lent.lead_inbox.clone());
     fixture.provisioner.failures.lock().expect("failures").insert("suspend", "ambiguous");
-    timeout(Duration::from_secs(1), fixture.member.quiesce())
+    timeout(Duration::from_secs(1), fixture.member.quiesce_current())
         .await
         .expect("quiesce returns while notification is blocked");
     wait_local_call(&fixture.member, "write").await;
@@ -1269,6 +1275,92 @@ impl Fixture {
     }
 }
 
+#[test]
+fn a_pre_prompt_read_returning_after_a_clear_cannot_restore_the_mark() {
+    let mut state = PhaseVersion {
+        phase: Phase::Idle,
+        epoch: PhaseEpoch(0),
+        history: HistoryMark { generation: 0, last: Some(MessageId::ascending()) },
+    };
+    let generation = state.history.generation;
+    let epoch = state.epoch;
+    state.history.clear();
+    state.set(Phase::Suspended);
+    let stale_floor = Some(MessageId::ascending());
+
+    assert_eq!(
+        state.begin_prompt(generation, epoch, &stale_floor),
+        Err("worker history changed before the prompt")
+    );
+    assert!(state.history.last.is_none(), "a stale reply cannot put back a cleared mark");
+    assert_eq!(state.phase, Phase::Suspended);
+}
+
+#[test]
+fn a_pre_prompt_read_cannot_publish_over_a_newer_phase() {
+    let mark = Some(MessageId::ascending());
+    let mut state = PhaseVersion {
+        phase: Phase::Idle,
+        epoch: PhaseEpoch(0),
+        history: HistoryMark { generation: 0, last: mark.clone() },
+    };
+    let epoch = state.epoch;
+    state.set(Phase::RecoveryRequired);
+    let stale_floor = Some(MessageId::ascending());
+
+    assert_eq!(
+        state.begin_prompt(0, epoch, &stale_floor),
+        Err("worker phase changed before the prompt")
+    );
+    assert_eq!(state.history.last, mark, "the stale reply cannot publish its floor");
+    assert_eq!(state.phase, Phase::RecoveryRequired);
+}
+
+#[tokio::test]
+async fn a_cut_back_transcript_rebases_a_legacy_mark_that_sorts_above_new_ids() {
+    let legacy = MessageId::from("msg_legacy".to_owned());
+    let earlier = Message::user("retained history");
+    let new = Message::user("new history");
+    assert!(earlier.id < new.id && new.id < legacy);
+    let expected = new.id.clone();
+    let cut_back = [earlier, new];
+    let mut bounds = Vec::new();
+
+    let floor = CloudMember::read_turn_floor(Some(legacy.clone()), |after| {
+        let messages = cut_back
+            .iter()
+            .filter(|message| after.as_ref().is_none_or(|id| message.id > *id))
+            .cloned()
+            .collect();
+        bounds.push(after);
+        std::future::ready(Ok(messages))
+    })
+    .await
+    .expect("rebased floor");
+
+    assert_eq!(bounds, [Some(legacy), None]);
+    assert_eq!(floor, Some(expected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovering_resume_clears_history_even_if_invalidation_times_out() {
+    let fixture = Fixture::new().await;
+    fixture.member.set_phase(Phase::RecoveryRequired);
+    fixture.member.phase.lock().expect("state").history.last = Some(MessageId::ascending());
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    let mut resume = std::pin::pin!(fixture.member.resume());
+    tokio::select! {
+        _ = &mut resume => panic!("resume must still be invalidating its event source"),
+        () = fixture.source.hold_started.notified() => {},
+    }
+
+    let history = fixture.member.phase.lock().expect("state").history.clone();
+    assert!(history.last.is_none(), "the mark is cleared before gap recovery");
+    assert_eq!(history.generation, 1);
+    tokio::time::advance(delivery::OBSERVATION).await;
+    assert_eq!(resume.await.1, Err("worker event invalidation timed out"));
+}
+
 #[tokio::test]
 async fn terminal_resume_failures_deliver_exactly_one_notice_after_the_lane_drains() {
     for (kind, phase, sentence) in [
@@ -1564,7 +1656,7 @@ async fn an_owner_action_includes_the_prior_transition_remote_budget() {
                     "resume" => {
                         let _ = member.resume().await;
                     }
-                    "quiesce" => member.quiesce().await,
+                    "quiesce" => member.quiesce_current().await,
                     _ => unreachable!(),
                 }
             }
@@ -1826,7 +1918,7 @@ async fn worker_clients_require_trusted_endpoints_and_separate_auth_headers() {
 async fn an_already_suspended_result_invalidates_history_without_reconnecting() {
     let fixture = Fixture::new().await;
     fixture.provisioner.owner_recover(&fixture.worker);
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.member.phase(), Phase::Suspended);
     assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), 1);
     assert!(fixture.member.needs_resync.load(Ordering::SeqCst));
@@ -1863,13 +1955,34 @@ async fn a_crashed_state_followed_by_external_recovery_invalidates_before_reconn
     assert_eq!(fixture.member.phase(), Phase::RecoveryRequired);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_crash_inspection_voids_suspend_debt_even_if_its_barrier_times_out() {
+    let fixture = Fixture::new().await;
+    let turning = fixture.member.set_phase(Phase::Turning);
+    let debt = fixture.member.suspend_debt(turning).await.expect("successful turn earns debt");
+    *fixture.provisioner.state.lock().expect("state") = WorkerState::Crashed;
+    *fixture.source.hold_release.lock().expect("hold release") = Some(Arc::new(Notify::new()));
+
+    let result = {
+        let _transition = fixture.member.transition.lock().await;
+        fixture.member.inspect_state().await
+    };
+    assert_eq!(result, Err("worker event barrier timed out"));
+    fixture.member.quiesce(debt).await;
+
+    assert_eq!(fixture.suspends(), 0, "the stale debt cannot suspend a crashed worker");
+    assert_eq!(fixture.member.phase(), Phase::RecoveryRequired);
+    let gate = fixture.member.gate.state();
+    assert!(!gate.stream_open && !gate.rest_open, "owner admission remains closed");
+}
+
 #[tokio::test]
 async fn an_unexpected_resumed_transition_keeps_uncertainty_and_requires_new_inspection() {
     let fixture = Fixture::new().await;
     fixture.member.gate.admit(Door::Rest).expect("open").finish(AttemptOutcome::Uncertain);
     fixture.member.set_phase(Phase::RecoveryRequired);
     fixture.provisioner.owner_recover(&fixture.worker);
-    assert!(fixture.member.resume().await.is_err());
+    assert!(fixture.member.resume().await.1.is_err());
     assert!(fixture.member.needs_resync.load(Ordering::SeqCst));
     assert!(fixture.member.gate.state().uncertain);
     assert!(!fixture.member.gate.state().stream_open);
@@ -1901,11 +2014,64 @@ async fn an_absent_initial_envelope_does_not_wait_forever_or_claim_idle() {
 }
 
 #[tokio::test]
+async fn a_turn_that_loses_the_idle_compare_and_set_earns_no_suspend_debt() {
+    let fixture = Fixture::new().await;
+    let turning = fixture.member.set_phase(Phase::Turning);
+    let control = CloudControl(Arc::clone(&fixture.member));
+    control.report_external_revert().await;
+
+    assert!(fixture.member.suspend_debt(turning).await.is_none());
+    assert_eq!(fixture.member.phase(), Phase::Suspended);
+    assert!(!fixture.member.gate.state().rest_open);
+    assert!(!fixture.member.gate.state().stream_open);
+    assert_eq!(fixture.suspends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_receipt_cannot_force_quiesce_before_its_full_observation_period() {
+    let fixture = Fixture::new().await;
+    let inbox = fixture.member.spec.inbox();
+    mailbox::seed(&inbox).expect("member inbox");
+    let (release, holder) = hold_inbox(inbox.clone());
+    let mut debt = Some(fixture.member.phase_epoch());
+    let mut observation =
+        std::pin::pin!(fixture.member.observe_io(Payload::prune(inbox, &[]), Some(&mut debt)));
+    let started = Instant::now();
+    assert!(futures::poll!(observation.as_mut()).is_pending());
+    wait_local_call(&fixture.member, "prune").await;
+    let receipt = fixture.member.inbound.watch("prune");
+    assert_eq!(receipt.snapshot().observation_budget, Some(Duration::from_millis(250)));
+
+    // Await a registered timer checkpoint, then poll the receipt in this task
+    // so the negative assertion does not race the runtime's ready queue.
+    let mut checkpoint =
+        tokio::time::interval_at(started + Duration::from_millis(248), Duration::from_millis(2));
+    assert!(futures::poll!(futures::future::poll_fn(|cx| checkpoint.poll_tick(cx))).is_pending());
+    tokio::time::advance(Duration::from_millis(249)).await;
+    checkpoint.tick().await;
+    assert!(futures::poll!(observation.as_mut()).is_pending());
+    assert_eq!(receipt.snapshot().observation, None);
+    assert_eq!(fixture.suspends(), 0);
+    assert_eq!(fixture.member.phase(), Phase::Idle);
+
+    assert!(futures::poll!(futures::future::poll_fn(|cx| checkpoint.poll_tick(cx))).is_pending());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    checkpoint.tick().await;
+    assert!(futures::poll!(observation.as_mut()).is_pending(), "same prune is still held");
+    assert_eq!(receipt.snapshot().observation, Some("Late"));
+    assert_eq!(fixture.suspends(), 1);
+    assert_eq!(fixture.member.phase(), Phase::Suspended);
+    release.send(()).expect("release prune");
+    holder.join().expect("inbox lock holder joins");
+    assert!(matches!(observation.await, Some(Value::Prune(Ok(_)))));
+}
+
+#[tokio::test]
 async fn a_healthy_stream_is_actively_ended_before_suspend() {
     let fixture = Fixture::new().await;
     let source = fixture.source.clone();
     let reader = tokio::spawn(async move { source.next().await });
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert!(reader.await.expect("reader joined").is_none());
     assert_eq!(fixture.member.gate.state().streams, 0);
     assert_eq!(fixture.provisioner.current(&fixture.worker), WorkerState::Suspended);
@@ -1918,7 +2084,7 @@ async fn suspend_waits_for_stream_hold_acknowledgement_with_both_doors_closed() 
     let release = Arc::new(Notify::new());
     *fixture.source.hold_release.lock().expect("hold release") = Some(release.clone());
     let member = fixture.member.clone();
-    let quiesce = tokio::spawn(async move { member.quiesce().await });
+    let quiesce = tokio::spawn(async move { member.quiesce_current().await });
     timeout(Duration::from_secs(1), fixture.source.hold_started.notified())
         .await
         .expect("hold requested");
@@ -1938,7 +2104,7 @@ async fn an_inflight_rest_request_completes_before_suspend() {
     let fixture = Fixture::new().await;
     let permit = fixture.member.gate.admit(Door::Rest).expect("REST open");
     let member = fixture.member.clone();
-    let quiesce = tokio::spawn(async move { member.quiesce().await });
+    let quiesce = tokio::spawn(async move { member.quiesce_current().await });
     tokio::time::timeout(Duration::from_secs(1), async {
         while !fixture.source.held.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
@@ -1958,13 +2124,13 @@ async fn an_inflight_rest_request_completes_before_suspend() {
 async fn a_rest_drain_deadline_defers_without_latching_uncertainty() {
     let fixture = Fixture::new().await;
     let permit = fixture.member.gate.admit(Door::Rest).expect("REST open");
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 0);
     assert_eq!(fixture.member.phase(), Phase::Idle);
     assert!(!fixture.member.gate.state().uncertain);
     assert!(fixture.member.gate.state().rest_open);
     permit.finish(AttemptOutcome::Serve);
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 1);
 }
 
@@ -1973,13 +2139,13 @@ async fn a_post_launch_health_failure_still_latches_uncertainty() {
     let fixture = Fixture::new().await;
     let client = fixture.member.client().expect("client");
     assert!(fixture.member.rest(client.health()).await.is_err());
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 0, "a failed post-launch health request forbids suspend");
     assert!(fixture.member.gate.state().uncertain);
     fixture.member.rest(async { Ok(()) }).await.expect("later successful answer");
     fixture.provisioner.owner_recover(&fixture.worker);
     fixture.provisioner.resume(&fixture.worker).await.expect("owner resumes");
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 0, "later success and owner recovery are not fences");
     assert!(fixture.member.gate.state().uncertain);
     fixture.flush_notifications().await;
@@ -2011,7 +2177,7 @@ async fn a_non_health_launch_attempt_keeps_the_uncertain_latch() {
     );
     assert!(fixture.member.gate.state().uncertain, "non-health launch calls remain accounted");
     fixture.member.rest(async { Ok(()) }).await.expect("later successful answer");
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 0, "a launch phase never exempts generic REST");
     assert!(fixture.member.gate.state().uncertain);
     fixture.flush_notifications().await;
@@ -2026,10 +2192,10 @@ async fn a_non_health_launch_attempt_keeps_the_uncertain_latch() {
 async fn an_unproven_rest_attempt_stays_uncertain_after_owner_recovery() {
     let fixture = Fixture::new().await;
     fixture.member.gate.admit(Door::Rest).expect("REST open").finish(AttemptOutcome::Uncertain);
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     fixture.provisioner.owner_recover(&fixture.worker);
     fixture.provisioner.resume(&fixture.worker).await.expect("owner resumes");
-    fixture.member.quiesce().await;
+    fixture.member.quiesce_current().await;
     assert_eq!(fixture.suspends(), 0);
     assert!(fixture.member.gate.state().uncertain);
     fixture.flush_notifications().await;

@@ -737,6 +737,30 @@ impl Client {
         &self,
         session: &SessionId,
     ) -> Result<Vec<ganja_protocol::Message>, ClientError> {
+        self.read_messages(session, None).await
+    }
+
+    /// Reads stored messages whose ids sort strictly after `after`, in server order.
+    ///
+    /// Older servers may return the full transcript; the same bound is always
+    /// applied locally, after decoding the entire reply.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::messages`].
+    pub async fn messages_after(
+        &self,
+        session: &SessionId,
+        after: &ganja_protocol::MessageId,
+    ) -> Result<Vec<ganja_protocol::Message>, ClientError> {
+        self.read_messages(session, Some(after)).await
+    }
+
+    async fn read_messages(
+        &self,
+        session: &SessionId,
+        after: Option<&ganja_protocol::MessageId>,
+    ) -> Result<Vec<ganja_protocol::Message>, ClientError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StoredMessage {
@@ -755,8 +779,18 @@ impl Client {
             #[serde(default)]
             command: Option<String>,
         }
-        let messages: Vec<StoredMessage> =
-            self.get(&format!("/session/{}/message", session.as_str())).await?;
+        let path = format!("/session/{}/message", session.as_str());
+        let messages: Vec<StoredMessage> = if let Some(after) = after {
+            let (http, request) = self.request(reqwest::Method::GET, &path).build_split();
+            let mut request = request.map_err(|source| self.transport(source))?;
+            request.url_mut().query_pairs_mut().append_pair("after", after.as_str());
+            let response = http.execute(request).await.map_err(|source| self.transport(source))?;
+            let mut messages: Vec<StoredMessage> = self.read_json("GET", &path, response).await?;
+            messages.retain(|message| message.id > *after);
+            messages
+        } else {
+            self.get(&path).await?
+        };
         Ok(messages
             .into_iter()
             .map(|message| ganja_protocol::Message {
@@ -1032,11 +1066,15 @@ impl Client {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, ClientError> {
-        let text = self.text(method, path, body).await?;
+        let verb = reqwest::Method::from_bytes(method.as_bytes())
+            .expect("every method this crate sends is a valid one");
+        let mut builder = self.request(verb, path);
+        if let Some(body) = body {
+            builder = builder.json(&body);
+        }
 
-        serde_json::from_str(&text).map_err(|error| ClientError::Skew {
-            detail: format!("{method} {path} answered a body this build cannot read: {error}"),
-        })
+        let response = builder.send().await.map_err(|source| self.transport(source))?;
+        self.read_json(method, path, response).await
     }
 
     /// One request whose answer is a `204` nobody reads.
@@ -1062,23 +1100,18 @@ impl Client {
         Ok(())
     }
 
-    async fn text(
+    async fn read_json<T: serde::de::DeserializeOwned>(
         &self,
         method: &'static str,
         path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<String, ClientError> {
-        let verb = reqwest::Method::from_bytes(method.as_bytes())
-            .expect("every method this crate sends is a valid one");
-        let mut builder = self.request(verb, path);
-        if let Some(body) = body {
-            builder = builder.json(&body);
-        }
-
-        let response = builder.send().await.map_err(|source| self.transport(source))?;
+        response: reqwest::Response,
+    ) -> Result<T, ClientError> {
         let response = self.checked(method, path, response).await?;
+        let text = self.bounded(method, path, response).await?;
 
-        self.bounded(method, path, response).await
+        serde_json::from_str(&text).map_err(|error| ClientError::Skew {
+            detail: format!("{method} {path} answered a body this build cannot read: {error}"),
+        })
     }
 }
 
