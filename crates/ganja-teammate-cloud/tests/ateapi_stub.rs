@@ -580,7 +580,7 @@ async fn denied_failed_and_expired_certificates_are_redacted_and_cleaned_up() {
 #[tokio::test]
 async fn cancelled_issuance_deletes_the_request_without_waiting_for_the_signer() {
     let fixture = KubeFixture::start("v1", 3).await;
-    let mut connect = Box::pin(KubeTunnel::connect(fixture.client.clone()));
+    let mut connect = Box::pin(start_substrate(fixture.client.clone(), TunnelMode::InProcess));
     let pending = tokio::select! {
         result = &mut connect => panic!("pending signer unexpectedly completed: {result:?}"),
         event = fixture.wait_for_certificate_event(|event| matches!(event, CertificateEvent::Pending(_))) => event,
@@ -1026,6 +1026,51 @@ async fn a_trust_failure_is_held_until_the_bearer_succeeds() {
     assert!(error.to_string().contains("certificate discovery"));
     assert!(!format!("{error:?} {error}").contains(CERT_CANARY));
     assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelling_before_create_drops_the_requests_without_scheduling_cleanup() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    let (bearer, release_bearer) = pause_request(&fixture.state.bearer_pause);
+    let (discovery, release_discovery) = pause_request(&fixture.state.discovery_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    await_startup_requests(startup.as_mut(), &bearer, &discovery).await;
+    drop(bearer);
+    drop(discovery);
+    drop(startup);
+
+    assert_eq!(release_bearer.receiver_count(), 0);
+    assert_eq!(release_discovery.receiver_count(), 0);
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.deletes.load(Ordering::SeqCst), 0);
+    assert!(fixture.state.certificate_events.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_with_a_create_reply_held_still_deletes_the_request() {
+    let fixture = KubeFixture::start("v1", 0).await;
+    let (create, release_create) = pause_request(&fixture.state.create_pause);
+    let mut startup = Box::pin(start_substrate(fixture.in_process_client(), TunnelMode::InProcess));
+    tokio::select! {
+        result = &mut startup => panic!("startup returned before the create reply: {result:?}"),
+        () = create.entered("create reply held") => {}
+    }
+    let name = {
+        let events = fixture.state.certificate_events.borrow();
+        let [CertificateEvent::Created(name)] = events.as_slice() else {
+            panic!("expected exactly one created request");
+        };
+        name.clone()
+    };
+    assert!(fixture.state.status_reads.lock().expect("status reads lock").is_empty());
+    drop(create);
+    drop(startup);
+    assert_eq!(release_create.receiver_count(), 0, "create reply was never delivered");
+    fixture
+        .wait_for_certificate_event(|event| *event == CertificateEvent::Removed(name.clone(), true))
+        .await;
+    assert_eq!(fixture.state.requests.load(Ordering::SeqCst), 1);
+    assert!(fixture.state.objects.lock().expect("objects lock").is_empty());
 }
 
 async fn actor_tunnel() -> (KubeFixture, KubeTunnel) {
