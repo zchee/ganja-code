@@ -266,9 +266,26 @@ async fn the_socket_still_serves_its_four_routes_without_a_credential() {
         .await
         .expect("socket receipt");
     assert_eq!(receipt.status(), 204);
-    let absent =
-        client.post(format!("{SOCKET_URL}/session/x/shell")).send().await.expect("socket response");
-    assert_eq!(absent.status(), 404, "the shell route is not registered on the socket");
+    let session = engine.session_id();
+    for (method, route) in support::tcp_routes() {
+        if matches!(
+            (&method, route),
+            (&reqwest::Method::GET, "/global/health" | "/team")
+                | (&reqwest::Method::POST, "/team/{name}/message" | "/peer/receipt")
+        ) {
+            continue;
+        }
+        let path = route.replace("{id}", session.as_str());
+        assert!(!path.contains(['{', '}']), "supply a concrete path for {route}");
+        let absent = client
+            .request(method.clone(), format!("{SOCKET_URL}{path}"))
+            .timeout(support::DEADLINE)
+            .send()
+            .await
+            .expect("socket response");
+        assert_eq!(absent.status(), 404, "{method} {route}");
+        assert!(absent.bytes().await.expect("socket response body").is_empty(), "{method} {route}");
+    }
 
     tcp.shutdown().await.expect("the TCP server stops");
     socket.shutdown().await.expect("the socket server stops");

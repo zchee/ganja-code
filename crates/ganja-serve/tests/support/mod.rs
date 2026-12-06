@@ -97,6 +97,38 @@ pub fn with_listen(listen: Listen) -> ServeConfig {
     config
 }
 
+/// Method/path pairs registered by the private TCP router. Fail on an unknown
+/// registration shape rather than silently omitting a route from either suite.
+pub fn tcp_routes() -> Vec<(reqwest::Method, &'static str)> {
+    let (_, source) =
+        include_str!("../../src/routes.rs").split_once("fn tcp_routes()").expect("TCP router");
+    let (body, _) = source.split_once("\n}").expect("end of TCP router");
+    let (_, registrations) = body.split_once("axum::Router::new()\n").expect("route registrations");
+    let mut routes = Vec::new();
+    for line in registrations
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+    {
+        let (path, methods) = line
+            .strip_prefix(".route(\"")
+            .and_then(|line| line.strip_suffix("))"))
+            .and_then(|line| line.split_once("\", "))
+            .unwrap_or_else(|| panic!("unrecognized TCP route: {line}"));
+        for handler in methods.split(").") {
+            let (verb, _) = handler.split_once('(').expect("method with handler");
+            let method = match verb {
+                "get" => reqwest::Method::GET,
+                "post" => reqwest::Method::POST,
+                _ => panic!("unrecognized TCP method: {handler}"),
+            };
+            routes.push((method, path));
+        }
+    }
+    assert!(!routes.is_empty(), "expected registered TCP routes");
+    routes
+}
+
 /// The URL a socket-bound client is given: the host is a label, unread by
 /// the router, because `reqwest` resolves nothing once a socket is set.
 pub const SOCKET_URL: &str = "http://ganja";

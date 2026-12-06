@@ -305,49 +305,25 @@ async fn every_tcp_route_answers_401_without_the_credential() {
         .build()
         .expect("fixture client");
 
-    // The private router has no method/path iterator. Consume each registration rather
-    // than maintaining another route list; a new builder form must not be skipped.
-    let (_, source) =
-        include_str!("../src/routes.rs").split_once("fn tcp_routes()").expect("TCP router");
-    let (body, _) = source.split_once("\n}").expect("end of TCP router");
-    let (_, registrations) = body.split_once("axum::Router::new()\n").expect("route registrations");
-    let exempt = [("get", "/readyz")];
+    let exempt = [(reqwest::Method::GET, "/readyz")];
     let mut observed_exempt = Vec::new();
     let mut saw_protected = false;
-    for line in registrations
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-    {
-        let (path, methods) = line
-            .strip_prefix(".route(\"")
-            .and_then(|line| line.strip_suffix("))"))
-            .and_then(|line| line.split_once("\", "))
-            .unwrap_or_else(|| panic!("unrecognized TCP route: {line}"));
+    for (method, path) in support::tcp_routes() {
         let url = format!("{base}{}", path.replace("{id}", "x"));
         assert!(!url.contains(['{', '}']), "supply a concrete path for {path}");
-        for handler in methods.split(").") {
-            let (verb, _) = handler.split_once('(').expect("method with handler");
-            let method = match verb {
-                "get" => reqwest::Method::GET,
-                "post" => reqwest::Method::POST,
-                _ => panic!("unrecognized TCP method: {handler}"),
-            };
-            let response =
-                client.request(method.clone(), &url).send().await.expect("fixture response");
-            if exempt.contains(&(verb, path)) {
-                assert_eq!(response.status(), 200, "{method} {path}");
-                assert!(response.bytes().await.expect("readiness body").is_empty());
-                observed_exempt.push((verb, path));
-            } else {
-                assert_eq!(response.status(), 401, "{method} {path}");
-                assert_eq!(
-                    response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
-                    Some("Basic realm=\"Secure Area\""),
-                    "{method} {path}"
-                );
-                saw_protected = true;
-            }
+        let response = client.request(method.clone(), &url).send().await.expect("fixture response");
+        if exempt.contains(&(method.clone(), path)) {
+            assert_eq!(response.status(), 200, "{method} {path}");
+            assert!(response.bytes().await.expect("readiness body").is_empty());
+            observed_exempt.push((method, path));
+        } else {
+            assert_eq!(response.status(), 401, "{method} {path}");
+            assert_eq!(
+                response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
+                Some("Basic realm=\"Secure Area\""),
+                "{method} {path}"
+            );
+            saw_protected = true;
         }
     }
     assert_eq!(observed_exempt, exempt, "all named exemptions must be registered");
