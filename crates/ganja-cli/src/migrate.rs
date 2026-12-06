@@ -86,6 +86,23 @@ mod reason {
     pub const NULL: &str = "null";
 }
 
+/// Reports the loader's decisions without changing the candidate document.
+pub(crate) fn preview_project(
+    baseline: ganja_core::config::TrustedBaseline,
+    root: &Project,
+    path: &Path,
+    candidate: Config,
+) -> Result<ganja_core::config::ProjectPreview> {
+    let preview = baseline.preview_project(candidate, path)?;
+    let home = ganja_core::config::config_home();
+    for (file, key) in &preview.notices {
+        let line =
+            ganja_tui::disabled_project_entry_notice(file, key, root.root(), home.as_deref());
+        eprintln!("warning: {line}");
+    }
+    Ok(preview)
+}
+
 /// Reads a legacy config file and writes the `ganja.toml` it maps to.
 ///
 /// `file` migrates exactly that file and skips discovery. `global` reads the
@@ -148,6 +165,27 @@ pub fn migrate(file: Option<PathBuf>, global: bool, dry_run: bool) -> Result<()>
             source.display(),
             dropped(&report)
         );
+    }
+
+    let directory = fs::canonicalize(
+        source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+    )?;
+    let project = Project::resolve(&cwd);
+    if !global && directory.starts_with(project.root()) {
+        match Config::trusted_baseline(&cwd, &Default::default()) {
+            Ok(baseline) => {
+                preview_project(baseline, &project, &directory.join(DESTINATION), migrated)?;
+            }
+            Err(ganja_core::ConfigError::Legacy { path })
+                if fs::canonicalize(&path).is_ok_and(|p| !p.starts_with(project.root())) =>
+            {
+                eprintln!(
+                    "warning: cannot list project settings that will not be read until {} is migrated; use `ganja config migrate --file <path>`",
+                    path.to_string_lossy().escape_debug()
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 
     if dry_run {

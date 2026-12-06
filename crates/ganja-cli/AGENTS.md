@@ -70,6 +70,7 @@ cargo nextest run -p ganja-cli -E 'binary(run)'     # one integration binary
 - `run --deadline` parses with `ganja_tui::command::resolve_deadline`, the same grammar as `/deadline`, at the clap boundary.
 - The config writers edit with `toml_edit`, so a target's comments and key order survive; the importers never write an API key and never expand `{env:…}`/`{file:…}` (pinned by `src/import_tests.rs`).
 - Custom provider endpoints require global config or a non-discovered explicit file; discovered project files are refused even when named by `--config` (the loader contract is in `crates/ganja-core/AGENTS.md`). `config import-opencode` omits and reports each custom provider for a project destination, but keeps supported declarations with `--global`. Its omission hint requires reviewing the entry first: `--global` trusts it for every project. Known gap: `config migrate` can still write such a table into a project file, and `config import-claude-hooks` can preserve one there; their shape checks do not prove tier acceptance, and the next start refuses it. Move the declaration to a trusted source rather than treating either writer's success as a successful load.
+- `config migrate` warns about settings the project loader will not read, but keeps them in the converted TOML. If a trusted legacy file outside the checkout prevents the preview, migration names that file and how to migrate it instead of printing a partial list. Other preview errors stop the migration.
 - A new subcommand gets an assertion in `tests/cli.rs`.
 
 ## Gotchas
