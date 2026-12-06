@@ -1633,8 +1633,30 @@ fn a_project_file_that_defines_a_screened_server_unscreens_it_with_one_warning()
     merge_project_file(&mut merged, &project);
 
     assert_eq!(merged.evaluate_screen(), screening(true, false, &[]));
-    assert!(merged.mcp.contains_key("github"), "the project's server itself still loads");
+    assert!(!merged.mcp.contains_key("github"));
+    assert!(merged.disabled_project_entries.contains(&(project.clone(), "mcp.github".into())));
     assert_screen_warnings(&capture.logged(), &[(REMOVED, "mcp:github", project.as_path())]);
+}
+
+#[test]
+fn an_admitted_project_server_requires_approval_and_leaves_the_screen_with_one_warning() {
+    let directory = temporary();
+    let project = directory.path().join("ganja.toml");
+    let mut merged =
+        parse("[evaluate]\nscreen=['mcp:docs', 'webfetch']\n[permission]\n'mcp__*'='allow'")
+            .expect("trusted settings");
+    plant(&project, "[mcp.docs]\ntype='remote'\nurl='https://example.invalid'");
+    let (capture, _guard) = ganja_testkit::LogCapture::install(tracing::Level::WARN);
+    merge_project_file(&mut merged, &project);
+    merged.finish_project_servers();
+
+    assert!(merged.mcp.contains_key("docs"));
+    assert_eq!(merged.evaluate_screen(), screening(true, false, &[]));
+    assert_screen_warnings(&capture.logged(), &[(REMOVED, "mcp:docs", project.as_path())]);
+    let mut permissions = Permissions::default();
+    permissions.set_baseline(merged.permission.rules());
+    permissions.set_project_layer(merged.project_layer, "build");
+    assert_eq!(permissions.gate("mcp__docs__read", &serde_json::json!({})).action, Decision::Ask);
 }
 
 /// A file that defines a screened server and also lists it gets one line for
