@@ -13469,3 +13469,73 @@ async fn a_confirmation_key_cannot_change_the_mode_until_the_request_is_visible(
         );
     }
 }
+
+#[tokio::test]
+async fn a_queued_mode_confirmation_retires_without_displacing_other_dialogs() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    use ganja_protocol::team::{Frame, ModeSetRequest, RequestedMode};
+
+    for superseded in [false, true] {
+        let directory = temporary();
+        let (mut app, mut events) = membered(&directory).await;
+        let forward = |app: &mut App, id: &str| {
+            let (reply, answered) = tokio::sync::oneshot::channel();
+            app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+                teammate: "worker".into(),
+                request: permission_event(id),
+                reply,
+            });
+            answered
+        };
+        let first = forward(&mut app, "perm_first");
+        let received = if superseded {
+            Instant::now()
+        } else {
+            Instant::now()
+                - app.engine.inbound().dialog_expiry().deadline().expect("the default expires")
+        };
+        app.receive_member_mode(
+            RequestedMode { sender: "team-lead".into(), target: Bypass },
+            received,
+        )
+        .await;
+        let last = forward(&mut app, "perm_last");
+        assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
+        assert_eq!(app.queued_permissions.len(), 2);
+        if superseded {
+            let (inbox, _) = member_paths(&app);
+            crate::member::write_frame(
+                &inbox,
+                "team-lead",
+                &Frame::ModeSetRequest(ModeSetRequest {
+                    mode: "default".into(),
+                    from: "team-lead".into(),
+                }),
+            );
+        }
+        app.handle(AppEvent::Tick).await.expect("retire the queued mode request");
+        let front = app.permission.as_ref().and_then(PendingDialog::permission_id);
+        assert_eq!(front.map(PermissionId::as_str), Some("perm_first"));
+        assert_eq!(app.queued_permissions.len(), 1);
+        assert_eq!(
+            app.queued_permissions
+                .front()
+                .and_then(PendingDialog::permission_id)
+                .map(PermissionId::as_str),
+            Some("perm_last")
+        );
+        for answered in [first, last] {
+            app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE))
+                .await
+                .expect("answer the next tool dialog");
+            assert_eq!(answered.await, Ok(PermissionReply::Reject));
+        }
+        assert!(app.permission.is_none());
+        assert_eq!(app.engine.permission_mode(), Ask);
+        assert!(
+            !drained(&mut events)
+                .iter()
+                .any(|e| matches!(e, CoreEvent::PermissionModeChanged { .. }))
+        );
+    }
+}
