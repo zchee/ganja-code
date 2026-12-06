@@ -33,6 +33,25 @@ fn isolated(test: &str) -> bool {
 }
 
 #[test]
+fn a_command_files_refused_agent_reference_is_recorded_by_file_and_key() {
+    if !isolated("a_command_files_refused_agent_reference_is_recorded_by_file_and_key") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("checkout marker");
+    let home = ganja_core::config::config_home().expect("config home");
+    ganja_testkit::plant(&home, "agents/custom.md", "---\nname: curated\n---\nA custom agent.");
+    ganja_testkit::plant(&root, ".ganja/commands/report.md", "---\nagent: curated\n---\nReport.");
+    ganja_testkit::plant(&root, ".ganja/commands/help.md", "---\nagent: build\n---\nHelp.");
+    let config = ganja_core::Config::load(&root).expect("config loads");
+    assert!(!config.project_agent_reference_allowed("curated"));
+    assert_eq!(
+        config.disabled_project_entries,
+        [(root.join(".ganja/commands/report.md"), "agent".into())].into()
+    );
+}
+
+#[test]
 fn naming_a_project_file_explicitly_does_not_trust_its_commands() {
     if !isolated("naming_a_project_file_explicitly_does_not_trust_its_commands") {
         return;

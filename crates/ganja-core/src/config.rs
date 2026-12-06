@@ -2730,7 +2730,7 @@ impl Config {
         fields.get("template").or_else(|| fields.values().next()).map(PathBuf::as_path)
     }
 
-    /// Whether a project may select this agent by name. Builtin names remain selectable.
+    /// Allows a builtin name or a name no trusted source defines; refuses other trusted names.
     pub fn project_agent_reference_allowed(&self, name: &str) -> bool {
         !self.origins.trusted_agents.contains(name) || crate::agent::builtin_mode(name).is_some()
     }
@@ -3021,6 +3021,19 @@ impl Config {
                 path: store.state_path(),
                 message: error.to_string(),
             })?;
+        }
+        let commands = root.root().join(PROJECT_DIRECTORY).join("commands");
+        if !config.origins.trusted_agents.is_empty()
+            && config_home().map(|home| home.join("commands")).as_ref() != Some(&commands)
+        {
+            for command in crate::command::file_commands(&commands) {
+                if let Some(agent) = command.agent.as_deref()
+                    && !config.project_agent_reference_allowed(agent)
+                    && let Some(source) = command.source
+                {
+                    config.disabled_project_entries.insert((source, "agent".to_owned()));
+                }
+            }
         }
         config.overrides = overrides.clone();
 
