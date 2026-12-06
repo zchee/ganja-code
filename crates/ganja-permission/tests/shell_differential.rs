@@ -104,7 +104,13 @@ fn started(shell: &str, options: &[&str], command: &str, stubs: &std::path::Path
         String::from_utf8_lossy(&output.stderr)
     );
 
-    std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect()
+    // No log means no stub ran; any other failure to read it is a lost log,
+    // which must not read as "nothing started".
+    match std::fs::read_to_string(&log) {
+        Ok(logged) => logged.lines().map(str::to_owned).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{shell}: {command:?}: the stub log could not be read: {error}"),
+    }
 }
 
 /// Whether a deny on `program`'s name refuses `command`.
@@ -140,7 +146,11 @@ fn unjudged(cases: &[&str]) -> Vec<(String, String, String)> {
     let mut missed = Vec::new();
     for (shell, options) in shells() {
         for command in cases {
-            for program in started(shell, options, command, stubs.path()) {
+            // Every case in both corpora starts at least one stub, so an empty
+            // log is a broken fixture, not a pass.
+            let programs = started(shell, options, command, stubs.path());
+            assert!(!programs.is_empty(), "{shell}: {command:?} started nothing");
+            for program in programs {
                 if !refused_by_name(command, &program) {
                     missed.push((shell.to_owned(), (*command).to_owned(), program));
                 }
