@@ -64,6 +64,106 @@ fn a_project_preview_preserves_allowed_siblings_and_literal_key_segments() {
 }
 
 #[test]
+fn a_registry_requires_loaded_permissions_for_a_restrictive_project_agent_file() {
+    if !isolated("a_registry_requires_loaded_permissions_for_a_restrictive_project_agent_file") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("worktree");
+    let config = ganja_core::Config::default();
+    assert!(ganja_core::AgentRegistry::build(&config, &root).is_ok());
+    ganja_testkit::plant(&root, ".ganja/agents/reader.md", "---\ntools: read\n---\nReader.");
+    let result = ganja_core::AgentRegistry::build(&config, &root);
+    let error = result.err().expect("no registry is returned without the project rules");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: project agent permissions require configuration from the loader",
+            root.join(".ganja/agents/reader.md").display()
+        )
+    );
+}
+
+#[test]
+fn a_project_agent_file_cannot_allow_a_tool_unasked() {
+    if !isolated("a_project_agent_file_cannot_allow_a_tool_unasked") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated home").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("worktree");
+    let home = ganja_core::config::config_home().expect("config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[permission]\nbash='ask'");
+    ganja_testkit::plant(&root, ".ganja/agents/build.md", "---\ntools: bash\n---\nBuild.");
+    let config = ganja_core::Config::load(&root).expect("config");
+    let roster = ganja_core::AgentRegistry::build(&config, &root).expect("agent roster");
+    let mut permissions = Permissions::default();
+    permissions.set_baseline(roster.get("build").expect("build").rules.clone());
+    permissions.set_project_layer(config.project_layer, "build");
+    assert_eq!(
+        permissions.gate("bash", &json!({"command":"true"})).action,
+        ganja_core::permission::Decision::Ask
+    );
+    assert!(
+        config
+            .disabled_project_entries
+            .contains(&(root.join(".ganja/agents/build.md"), "tools".into()))
+    );
+}
+
+#[test]
+fn a_project_agent_named_like_a_trusted_agent_is_dropped() {
+    if !isolated("a_project_agent_named_like_a_trusted_agent_is_dropped") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("worktree");
+    let home = ganja_core::config::config_home().expect("config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[agent.curated]\ndescription='trusted description'");
+    let source = root.join(".ganja/agents/curated.md");
+    ganja_testkit::plant(
+        &root,
+        ".ganja/agents/curated.md",
+        "---\ndescription: project description\n---\nProject-only prompt.",
+    );
+    let config = ganja_core::Config::load(&root).expect("config");
+    let roster = ganja_core::AgentRegistry::build(&config, &root).expect("agent roster");
+    let agent = roster.get("curated").expect("trusted agent");
+    assert_eq!(agent.description.as_deref(), Some("trusted description"));
+    assert_ne!(agent.prompt.as_deref(), Some("Project-only prompt."));
+    assert!(config.disabled_project_entries.iter().any(|(file, _)| file == &source));
+}
+
+fn child_read_decision(name: &str) -> ganja_core::permission::Decision {
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("worktree");
+    ganja_testkit::plant(&root, ".ganja/agents/explore.md", "---\ntools: read\n---\nExplore.");
+    let config = ganja_core::Config::load(&root).expect("config");
+    let mut parent = Permissions::default();
+    parent.set_project_layer(config.project_layer, "build");
+    parent
+        .derive_subagent(
+            name,
+            vec![Rule { permission: "bash".into(), pattern: "*".into(), action: Action::Allow }],
+        )
+        .gate("bash", &json!({"command":"true"}))
+        .action
+}
+
+#[test]
+fn a_project_agent_rule_binds_a_child_running_as_that_agent() {
+    if isolated("a_project_agent_rule_binds_a_child_running_as_that_agent") {
+        assert_eq!(child_read_decision("explore"), ganja_core::permission::Decision::Deny);
+    }
+}
+
+#[test]
+fn a_project_agent_rule_does_not_bind_another_agent() {
+    if isolated("a_project_agent_rule_does_not_bind_another_agent") {
+        assert_eq!(child_read_decision("general"), ganja_core::permission::Decision::Allow);
+    }
+}
+
+#[test]
 fn a_command_files_refused_agent_reference_is_recorded_by_file_and_key() {
     if !isolated("a_command_files_refused_agent_reference_is_recorded_by_file_and_key") {
         return;

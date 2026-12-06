@@ -1407,6 +1407,7 @@ pub struct ConfigOrigins {
     project_servers: BTreeMap<String, Vec<PathBuf>>,
     preview_removals: Option<BTreeSet<Vec<String>>>,
     pub(crate) trusted_agents: BTreeSet<String>,
+    pub(crate) agent_files: Option<(PathBuf, Vec<crate::agent::Definition>)>,
 }
 
 impl ConfigOrigins {
@@ -3038,8 +3039,11 @@ impl Config {
                 baseline.apply_project(tier, &path)?;
             }
         }
-        let commands = baseline.root.root().join(PROJECT_DIRECTORY).join("commands");
+        let root = baseline.root.root().to_owned();
+        let commands = root.join(PROJECT_DIRECTORY).join("commands");
         let mut config = baseline.finish()?;
+        let (files, _) = crate::agent::load_files(&mut config, &root);
+        config.origins.agent_files = Some((root, files));
         config.record_command_file_notices(&commands);
         config.overrides = overrides.clone();
         Ok(config)

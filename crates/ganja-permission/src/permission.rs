@@ -703,6 +703,13 @@ struct ProjectRule {
 }
 
 impl ProjectLayer {
+    /// Whether this agent already carries the exact restriction from the named file.
+    pub fn contains_agent_rule(&self, agent: &str, file: &Path, rule: &Rule) -> bool {
+        self.agents.get(agent).is_some_and(|rules| {
+            rules.iter().any(|entry| entry.source == file && entry.rule == *rule)
+        })
+    }
+
     /// Adds default asks before explicit checkout rules so a matching deny retains precedence.
     pub fn add_ask_floors(&mut self, rules: impl IntoIterator<Item = (PathBuf, Rule)>) {
         self.global.splice(
@@ -1078,7 +1085,14 @@ impl Permissions {
         if asker.is_some() {
             learned.clear();
         }
-        CallDecision { action, asker, rules: self.relevant(tool), directories, learned }
+        let mut rules = self.relevant(tool);
+        if let Some(entry) = project
+            && entry.rule.action == Action::Deny
+            && !rules.contains(&entry.rule)
+        {
+            rules.push(entry.rule.clone());
+        }
+        CallDecision { action, asker, rules, directories, learned }
     }
 
     /// Records the "always allow" answer a person gave to `decision`.
