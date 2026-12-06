@@ -2238,3 +2238,20 @@ fn an_option_before_a_ganja_subcommand_names_the_rule() {
         ["ganja --config *"]
     );
 }
+
+/// A project file's deny reaches the other spellings of a command too, and
+/// still cannot be outranked by a trusted allow.
+#[test]
+fn a_project_deny_reaches_a_quoted_spelling() {
+    let source = Path::new("ganja.toml");
+    let mut layer = super::ProjectLayer::default();
+    let rule =
+        Rule { permission: "shell".into(), pattern: "printf *".into(), action: Action::Deny };
+    assert!(layer.insert(None, source, rule));
+    let mut set = shell_rules(&[("*", Action::Allow)]);
+    set.set_project_layer(Arc::new(layer), "build");
+
+    for command in ["'printf' a", "nohup printf a", r#"true "$(pr\intf a)""#] {
+        assert_eq!(set.gate("shell", &shell(command)).action, Decision::Deny, "{command}");
+    }
+}
