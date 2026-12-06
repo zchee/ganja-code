@@ -80,7 +80,7 @@ pub(crate) struct AddArgs {
     /// What to call it. This is the name `/mcp`, `ganja mcp list` and every
     /// tool it lends (`mcp__<name>__<tool>`) will use.
     pub(crate) name: String,
-    /// Write the config home's file instead of this project's.
+    /// Make the server available globally rather than only in this checkout.
     #[arg(long)]
     pub(crate) global: bool,
     /// Replace an entry of this name that the target file already holds.
@@ -127,7 +127,7 @@ pub(crate) struct AddArgs {
 pub(crate) struct RemoveArgs {
     /// The entry's name, as `ganja mcp list` shows it.
     pub(crate) name: String,
-    /// Edit the config home's file instead of this project's.
+    /// Remove from the global table instead of this checkout or its project file.
     #[arg(long)]
     pub(crate) global: bool,
 }
@@ -141,29 +141,21 @@ pub(crate) struct RemoveArgs {
 enum Tier {
     /// `<project root>/ganja.toml`.
     Project,
+    /// The worktree's table in `<config home>/ganja.toml`.
+    Checkout,
     /// `<config home>/ganja.toml`.
     Global,
 }
 
 impl Tier {
-    /// The tier a `--global` flag asks for.
-    fn of(global: bool) -> Self {
-        if global { Self::Global } else { Self::Project }
-    }
-
-    /// The other one, which a write reports about but never touches.
-    fn other(self) -> Self {
-        match self {
-            Self::Project => Self::Global,
-            Self::Global => Self::Project,
-        }
-    }
+    const ALL: [Self; 3] = [Self::Project, Self::Global, Self::Checkout];
 
     /// What a message calls it.
     fn label(self) -> &'static str {
         match self {
-            Self::Project => "this project",
-            Self::Global => "the config home",
+            Self::Project => "project file",
+            Self::Global => "global table",
+            Self::Checkout => "checkout table",
         }
     }
 
@@ -175,7 +167,7 @@ impl Tier {
     fn directory(self, cwd: &Path) -> Result<PathBuf> {
         match self {
             Self::Project => Ok(Project::resolve(cwd).root().to_path_buf()),
-            Self::Global => ganja_core::config::config_home()
+            Self::Global | Self::Checkout => ganja_core::config::config_home()
                 .context("no config home could be resolved, so there is nowhere global to write"),
         }
     }
@@ -190,10 +182,17 @@ pub(crate) fn add(args: &AddArgs) -> Result<()> {
     validate(&args.name, &entry)?;
     let body = shaped(&args.name, &entry)?;
 
-    let tier = Tier::of(args.global);
+    let tier = if args.global {
+        Tier::Global
+    } else if args.url.is_some() {
+        Tier::Project
+    } else {
+        Tier::Checkout
+    };
     let path = writable(tier, &cwd)?;
     let mut document = document(&path)?;
-    let servers = servers(&mut document, &path)?;
+    let root = Project::resolve(&cwd);
+    let servers = scoped_servers(&mut document, &path, tier, root.root(), &args.name)?;
 
     if held(servers, &args.name) && !args.force {
         bail!(
@@ -205,12 +204,16 @@ pub(crate) fn add(args: &AddArgs) -> Result<()> {
     let replaced = put(servers, &args.name, body);
     write(&path, &document)?;
 
-    println!(
-        "{} mcp server \"{}\" in {}",
-        if replaced { "replaced" } else { "added" },
-        args.name,
-        path.display()
-    );
+    let action = if replaced { "replaced" } else { "added" };
+    if !args.global && args.url.is_some() {
+        println!(
+            "{action} mcp server \"{}\" in {}; calls to this server will ask because the checkout declares it",
+            args.name,
+            path.display()
+        );
+    } else {
+        println!("{action} mcp server \"{}\" in {}", args.name, path.display());
+    }
     shadow(tier, &args.name, &cwd);
     println!("a running session picks this up with `/mcp` → Reconnect, or at its next start");
 
@@ -238,10 +241,20 @@ pub(crate) fn get(name: &str) -> Result<()> {
 /// Deletes one entry from a config file.
 pub(crate) fn remove(args: &RemoveArgs) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the working directory")?;
-    let tier = Tier::of(args.global);
+    let root = Project::resolve(&cwd);
+    let tier = if args.global {
+        Tier::Global
+    } else {
+        let path = writable(Tier::Checkout, &cwd)?;
+        if checkout_key(&document(&path)?, root.root(), &args.name).is_some() {
+            Tier::Checkout
+        } else {
+            Tier::Project
+        }
+    };
     let path = writable(tier, &cwd)?;
     let mut document = document(&path)?;
-    let servers = servers(&mut document, &path)?;
+    let servers = scoped_servers(&mut document, &path, tier, root.root(), &args.name)?;
 
     if take(servers, &args.name).is_none() {
         bail!("mcp server \"{}\" is not in {}", args.name, path.display());
@@ -251,10 +264,8 @@ pub(crate) fn remove(args: &RemoveArgs) -> Result<()> {
     println!("removed mcp server \"{}\" from {}", args.name, path.display());
     // The other tier, because a `ganja.toml` there is a file whose entry is
     // still merged, and saying nothing about it would read as "it is gone now".
-    if let Some(file) = tier_file(tier.other(), &cwd)
-        && holds(&file, &args.name)
-    {
-        println!("still configured in {}", file.display());
+    for (remaining, file) in holders(&args.name, &cwd) {
+        println!("still configured in {} ({})", file.display(), remaining.label());
     }
     println!(
         "a running session keeps it until its next start; `/mcp` → Reconnect \
@@ -331,19 +342,64 @@ fn document(path: &Path) -> Result<DocumentMut> {
 /// `[mcp.<name>]` header and not an empty `[mcp]` above it — and, symmetrically,
 /// a table this created and never wrote into leaves no trace.
 fn servers<'a>(document: &'a mut DocumentMut, path: &Path) -> Result<&'a mut Item> {
-    let root = document.as_table_mut();
-    if !root.contains_key(TABLE) {
-        let mut created = Table::new();
-        created.set_implicit(true);
-        root.insert(TABLE, Item::Table(created));
-    }
+    child_table(document.as_item_mut(), TABLE, path)
+}
 
-    let table = root.get_mut(TABLE).expect("the table was just created if it was not there");
-    if table.as_table_like().is_none() {
-        bail!("{}'s `{TABLE}` is not a table", path.display());
+fn child_table<'a>(parent: &'a mut Item, key: &str, path: &Path) -> Result<&'a mut Item> {
+    let inline = parent.is_value();
+    let parent = parent.as_table_like_mut().context("expected a configuration table")?;
+    if !parent.contains_key(key) {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        parent.insert(key, if inline { inline_value(table) } else { Item::Table(table) });
     }
+    let item = parent.get_mut(key).expect("the key was inserted if absent");
+    if item.as_table_like().is_none() {
+        bail!("{}'s `{key}` is not a table", path.display());
+    }
+    Ok(item)
+}
 
-    Ok(table)
+/// The loader merges matching checkout keys in lexical order, including aliases of the root.
+fn checkout_key<'a>(document: &'a DocumentMut, root: &Path, name: &str) -> Option<&'a str> {
+    use etcetera::base_strategy::{BaseStrategy as _, Xdg};
+
+    document
+        .get("checkout")?
+        .as_table_like()?
+        .iter()
+        .filter_map(|(key, table)| {
+            if !table.get(TABLE).is_some_and(|servers| held(servers, name)) {
+                return None;
+            }
+            let path = match key.strip_prefix("~/") {
+                Some(rest) => Xdg::new().ok()?.home_dir().join(rest),
+                None => PathBuf::from(key),
+            };
+            (path.is_absolute() && fs::canonicalize(path).ok().as_deref() == Some(root))
+                .then_some(key)
+        })
+        .max()
+}
+
+fn scoped_servers<'a>(
+    document: &'a mut DocumentMut,
+    path: &Path,
+    tier: Tier,
+    root: &Path,
+    name: &str,
+) -> Result<&'a mut Item> {
+    if tier != Tier::Checkout {
+        return servers(document, path);
+    }
+    let root = fs::canonicalize(root).context("could not resolve the checkout root")?;
+    let key = checkout_key(document, &root, name)
+        .or_else(|| root.to_str())
+        .context("the checkout root is not UTF-8")?
+        .to_owned();
+    let checkout = child_table(document.as_item_mut(), "checkout", path)?;
+    let scope = child_table(checkout, &key, path)?;
+    child_table(scope, TABLE, path)
 }
 
 /// Whether the `mcp` table already declares `name`.
@@ -558,21 +614,18 @@ fn validate(name: &str, entry: &Value) -> Result<()> {
 /// The answer names a *tier*, which is what somebody thinks in when they type
 /// `--global`. Within one tier there is nothing to say: one name, one file.
 fn shadow(written: Tier, name: &str, cwd: &Path) {
-    let other = written.other();
-    let Some(file) = tier_file(other, cwd) else {
-        return;
-    };
-    if !holds(&file, name) {
-        return;
+    let entries = holders(name, cwd);
+    let Some((winner, _)) = entries.last() else { return };
+    for (tier, file) in &entries {
+        if *tier != written {
+            eprintln!(
+                "warning: mcp server \"{name}\" is also in {} ({}); the {}'s entry wins at load",
+                file.display(),
+                tier.label(),
+                winner.label()
+            );
+        }
     }
-
-    // The project tier is merged last, so it wins.
-    let winner = if written == Tier::Project { written } else { other };
-    eprintln!(
-        "warning: mcp server \"{name}\" is also in {}; {}'s entry wins at load",
-        file.display(),
-        winner.label()
-    );
 }
 
 /// Which of the two files this command writes holds `name`, spelled for a
@@ -584,22 +637,17 @@ fn shadow(written: Tier, name: &str, cwd: &Path) {
 /// `$GANJA_CONFIG`, an installed plugin — is reported as exactly that rather
 /// than attributed to a file it is not in.
 fn origin(name: &str, cwd: &Path) -> String {
-    let holders: Vec<PathBuf> = [Tier::Global, Tier::Project]
+    let holders: Vec<String> = holders(name, cwd)
         .into_iter()
-        .filter_map(|tier| tier_file(tier, cwd))
-        .filter(|file| holds(file, name))
+        .map(|(tier, path)| format!("{} ({})", path.display(), tier.label()))
         .collect();
 
     match holders.as_slice() {
         [] => "not in either file `ganja mcp add` writes — an ancestor directory's \
                 config, $GANJA_CONFIG, or an installed plugin"
             .to_owned(),
-        [only] => only.display().to_string(),
-        [earlier @ .., last] => format!(
-            "{} (overridden by {})",
-            earlier.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "),
-            last.display()
-        ),
+        [only] => only.clone(),
+        [earlier @ .., last] => format!("{} (overridden by {last})", earlier.join(", ")),
     }
 }
 
@@ -615,15 +663,21 @@ fn tier_file(tier: Tier, cwd: &Path) -> Option<PathBuf> {
 /// A question about content and nothing more, so a file that cannot be read or
 /// parsed answers "no" rather than failing a command that was only ever going
 /// to print a warning about it.
-fn holds(path: &Path, name: &str) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(document) = text.parse::<DocumentMut>() else {
-        return false;
-    };
-
-    document.get(TABLE).and_then(Item::as_table_like).is_some_and(|table| table.contains_key(name))
+fn holders(name: &str, cwd: &Path) -> Vec<(Tier, PathBuf)> {
+    let project = Project::resolve(cwd);
+    Tier::ALL
+        .into_iter()
+        .filter_map(|tier| {
+            let path = tier_file(tier, cwd)?;
+            let doc = document(&path).ok()?;
+            let present = if tier == Tier::Checkout {
+                checkout_key(&doc, project.root(), name).is_some()
+            } else {
+                doc.get(TABLE).is_some_and(|servers| held(servers, name))
+            };
+            present.then_some((tier, path))
+        })
+        .collect()
 }
 
 /// One entry's fields, in the order somebody reads them.
