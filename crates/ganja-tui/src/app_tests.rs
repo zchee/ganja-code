@@ -13199,3 +13199,42 @@ async fn a_teammate_dialog_with_its_rules_lists_them() {
     );
     assert!(!screen.contains("nothing will be remembered"), "got:\n{screen}");
 }
+
+/// The "always" key, pressed in a dialog that offers no "always", answers
+/// nothing: the asker is still waiting, and the dialog stays up for a key
+/// it does offer.
+#[tokio::test]
+async fn the_always_key_answers_nothing_in_a_dialog_that_offers_none() {
+    let directory = temporary();
+    let (mut app, _registry, _events) = leading(&directory).await;
+    let (reply, mut answered) = tokio::sync::oneshot::channel();
+    app.spawn_asker
+        .send((
+            ganja_core::SpawnAsk {
+                title: "start teammate w1 on the in-process backend".to_owned(),
+                args: serde_json::json!({"name": "w1"}),
+                directories: Vec::new(),
+            },
+            reply,
+        ))
+        .await
+        .expect("the queue takes the question");
+    app.handle(AppEvent::Tick).await.expect("a tick is handled");
+
+    app.handle(AppEvent::Term(TermEvent::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    ))))
+    .await
+    .expect("the key is handled");
+    assert_eq!(answered.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    assert!(app.permission.is_some(), "the dialog is still up");
+
+    app.handle(AppEvent::Term(TermEvent::Key(KeyEvent::new(
+        KeyCode::Char('y'),
+        KeyModifiers::NONE,
+    ))))
+    .await
+    .expect("the key is handled");
+    assert_eq!(answered.await, Ok(PermissionReply::Once));
+}

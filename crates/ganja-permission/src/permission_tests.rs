@@ -2314,3 +2314,65 @@ fn a_separated_option_destination_is_gated() {
     assert_eq!(inside.action, Decision::Allow);
     assert!(inside.directories.is_empty(), "{:?}", inside.directories);
 }
+
+/// An ask rule on a plain name reaches a quoted spelling of that command,
+/// even where every other command is allowed.
+#[test]
+fn an_ask_rule_reaches_a_quoted_spelling_of_an_allowed_command() {
+    let permissions = shell_rules(&[("*", Action::Allow), ("printf *", Action::Ask)]);
+
+    assert_eq!(permissions.gate("shell", &shell("true a")).action, Decision::Allow);
+    assert_eq!(permissions.gate("shell", &shell("printf a")).action, Decision::Ask);
+    assert_eq!(permissions.gate("shell", &shell("'printf' a")).action, Decision::Ask);
+}
+
+/// A deny rule that matches only zsh's reading of a locale-quoted word
+/// refuses the call: both readings are judged.
+#[test]
+fn a_deny_rule_matching_only_the_other_shells_reading_refuses_the_call() {
+    let permissions = shell_rules(&[("*", Action::Allow), ("$printf *", Action::Deny)]);
+
+    assert_eq!(permissions.gate("shell", &shell(r#"$"printf" a"#)).action, Decision::Deny);
+    assert_eq!(permissions.gate("shell", &shell("printf a")).action, Decision::Allow);
+}
+
+/// A rule on the command behind a listed wrapper is the rule that decides:
+/// a project file's ask on that command names the file, which the ask a
+/// wrapper raises by default would not.
+#[test]
+fn a_project_ask_on_the_command_behind_a_wrapper_names_its_file() {
+    let source = Path::new("ganja.toml");
+    let mut layer = super::ProjectLayer::default();
+    let rule = Rule { permission: "shell".into(), pattern: "printf *".into(), action: Action::Ask };
+    assert!(layer.insert(None, source, rule));
+    let mut set = shell_rules(&[("*", Action::Allow)]);
+    set.set_project_layer(Arc::new(layer), "build");
+
+    let wrapped = set.gate("shell", &shell("nohup printf a"));
+    assert_eq!(wrapped.action, Decision::Ask);
+    assert_eq!(wrapped.asker.as_deref(), Some(source));
+
+    let other = set.gate("shell", &shell("nohup true"));
+    assert_eq!(other.action, Decision::Ask, "a wrapper asks by default");
+    assert_eq!(other.asker, None);
+}
+
+/// resolve, as `cd` does.
+#[test]
+fn a_path_after_a_pushd_resolves_from_its_directory() {
+    let (_store, project, _elsewhere, mut permissions) = beside_a_project();
+    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "cat *".to_owned(),
+        action: Action::Allow,
+    });
+    let parent = resolve(project.path()).parent().expect("a project has a parent").to_owned();
+
+    let inside = permissions.gate("shell", &shell("pushd sub && cat ../notes"));
+    assert_eq!(inside.action, Decision::Allow, "{:?}", inside.directories);
+
+    let outside = permissions.gate("shell", &shell("pushd sub && cat ../../notes"));
+    assert_eq!(outside.action, Decision::Ask);
+    assert!(outside.directories.contains(&parent), "{:?}", outside.directories);
+}
