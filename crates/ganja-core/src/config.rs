@@ -3084,6 +3084,20 @@ impl Config {
         let mut disabled = |key: &str| {
             self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
         };
+        other.command.retain(|name, _| {
+            if name.contains(':') {
+                disabled(&format!("command.{name}"));
+                return false;
+            }
+            true
+        });
+        other.mcp.retain(|name, _| {
+            if name.starts_with("plugin:") {
+                disabled(&format!("mcp.{name}"));
+                return false;
+            }
+            true
+        });
         for rule in std::mem::take(&mut other.permission).rules() {
             if !std::sync::Arc::make_mut(&mut self.project_layer).insert(None, path, rule) {
                 disabled("permission");

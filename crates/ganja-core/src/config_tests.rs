@@ -48,6 +48,27 @@ fn a_project_file_cannot_allow_a_tool_unasked() {
 }
 
 #[test]
+fn a_project_command_key_in_the_plugin_namespace_is_refused() {
+    let path = Path::new("ganja.toml");
+    let project = parse("[command.'p:x']\ntemplate = 'project'").expect("project command parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.command.contains_key("p:x"));
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), "command.p:x".into())));
+}
+
+#[test]
+fn a_project_mcp_key_in_the_plugin_namespace_is_refused() {
+    let path = Path::new("ganja.toml");
+    let project = parse("[mcp.'plugin:p:s']\ntype = 'remote'\nurl = 'https://example.invalid'")
+        .expect("project server parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.mcp.contains_key("plugin:p:s"));
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), "mcp.plugin:p:s".into())));
+}
+
+#[test]
 fn a_project_lsp_map_never_switches_lsp_on() {
     for trusted in [None, Some(LspConfig::Enabled(false))] {
         let mut config = Config { lsp: trusted.clone(), ..Config::default() };
