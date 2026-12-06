@@ -11,6 +11,68 @@ use super::{
 };
 use crate::{Event, SessionId, is_uuidv7};
 
+#[test]
+fn the_backend_declares_whether_ganja_governs_its_calls() {
+    use MemberBackend::{Agy, Claude, Cloud, Codex, Ganja, Grok, InProcess};
+
+    for (backend, governed) in [
+        (InProcess, true),
+        (Ganja, true),
+        (Cloud, true),
+        (Claude, false),
+        (Agy, false),
+        (Codex, false),
+        (Grok, false),
+    ] {
+        assert_eq!(backend.ganja_governs_permissions(), governed, "{backend:?}");
+    }
+}
+
+#[test]
+fn outbound_frames_distinguish_decisions_from_messages() {
+    for kind in [
+        "mode_set_request",
+        "permission_response",
+        "sandbox_permission_response",
+        "team_permission_update",
+    ] {
+        let text = serde_json::json!({"type": kind}).to_string();
+        assert_eq!(Frame::outbound_kind(&text), Some((kind, true)));
+    }
+    for (text, expected) in [
+        (r#"{"type":"plan_approval_response"}"#, Some(("plan_approval_response", false))),
+        (
+            r#"{"permissionMode":null,"type":"plan_approval_response"}"#,
+            Some(("plan_approval_response", true)),
+        ),
+        (
+            r#"{"type":"plan_approval_response","permissionMode":"default"}"#,
+            Some(("plan_approval_response", true)),
+        ),
+        (r#"{"type":"shutdown_request"}"#, Some(("shutdown_request", false))),
+        ("plain text", None),
+    ] {
+        assert_eq!(Frame::outbound_kind(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn outbound_classification_prefers_a_decision_to_an_ordinary_wire_tag() {
+    for (text, first_kind) in [
+        (
+            r#"{"permissionMode":null,"type":"shutdown_request","type":"plan_approval_response"}"#,
+            "shutdown_request",
+        ),
+        (
+            r#"{"type":"plan_approval_response","type":"shutdown_request","permissionMode":null}"#,
+            "plan_approval_response",
+        ),
+    ] {
+        assert_eq!(Frame::reserved_kind(text), Some(first_kind));
+        assert_eq!(Frame::outbound_kind(text), Some(("plan_approval_response", true)));
+    }
+}
+
 /// The timestamp every pinned frame carries, so a golden differs from its
 /// neighbour only where the schema does.
 const WHEN: &str = "2026-08-17T09:00:00.000Z";

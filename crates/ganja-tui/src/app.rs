@@ -562,6 +562,8 @@ enum PendingDialog {
     Permission(Permission),
     /// An inbound peer message held for the person's review (**D524**).
     Held(held::HeldApproval),
+    /// Only the person at this pane can approve a change to its mode.
+    Mode { request: ganja_protocol::team::RequestedMode, expires: Option<Instant>, shown: bool },
 }
 
 impl PendingDialog {
@@ -571,14 +573,14 @@ impl PendingDialog {
     fn permission_id(&self) -> Option<&PermissionId> {
         match self {
             Self::Permission(permission) => Some(permission.id()),
-            Self::Held(_) => None,
+            Self::Held(_) | Self::Mode { .. } => None,
         }
     }
 
     /// The hold this item reviews — [`None`] for a permission request.
     fn held_id(&self) -> Option<&HeldId> {
         match self {
-            Self::Permission(_) => None,
+            Self::Permission(_) | Self::Mode { .. } => None,
             Self::Held(held) => Some(held.id()),
         }
     }
@@ -2072,6 +2074,9 @@ impl App {
                 self.poll_held();
                 self.poll_collision_scan();
                 self.poll_team().await;
+                self.retire_member_modes(|expires| {
+                    expires.is_some_and(|end| Instant::now() >= end)
+                });
                 self.poll_member().await;
                 self.poll_wire_models().await;
                 self.poll_file_walk().await;
@@ -2430,13 +2435,57 @@ impl App {
         self.dirty = true;
     }
 
+    /// Applies a tighter posture or queues a local decision with its receipt deadline.
+    async fn receive_member_mode(
+        &mut self,
+        request: ganja_protocol::team::RequestedMode,
+        received: Instant,
+    ) {
+        // Even a request to keep the current mode supersedes an unanswered change.
+        self.retire_member_modes(|_| true);
+        let current = self.engine.permission_mode();
+        if current.is_loosened_by(request.target) {
+            let expires = self.engine.inbound().dialog_expiry().deadline().map(|d| received + d);
+            self.raise_dialog(
+                "permission mode change requested",
+                PendingDialog::Mode { request, expires, shown: false },
+            );
+        } else if current != request.target
+            && let Err(error) =
+                self.engine.send(Command::SetPermissionMode { mode: request.target }).await
+        {
+            tracing::warn!(%error, "the requested permission mode was refused");
+        }
+    }
+
+    /// Removes obsolete mode confirmations without disturbing unrelated dialogs.
+    fn retire_member_modes(&mut self, retire: impl Fn(Option<Instant>) -> bool) {
+        let remove = |dialog: &PendingDialog| matches!(dialog, PendingDialog::Mode { expires, .. } if retire(*expires));
+        let queued = self.queued_permissions.len();
+        self.queued_permissions.retain(|item| !remove(item));
+        if self.permission.as_ref().is_some_and(remove) {
+            self.permission = self.queued_permissions.pop_front();
+            if self.permission.is_none() {
+                self.status.set_activity(if self.turn_running {
+                    Activity::Streaming
+                } else {
+                    Activity::Ready
+                });
+            }
+        } else if queued == self.queued_permissions.len() {
+            return;
+        }
+        self.sync_dialog_status();
+        self.dirty = true;
+    }
+
     /// The member's side of the mailbox, once a tick (§6.1, §10.3-1).
     ///
     /// [`App::poll_team`]'s mirror at the teammate's own cadence
     /// ([`member::POLL`], half the lead's, because this is the side that has
     /// to notice a shutdown promptly). The pass reads the file and rules on
     /// every entry; what comes back is acted on here in §6.1's order — a
-    /// shutdown ahead of everything, the lead's modes sent to the engine, and
+    /// shutdown ahead of everything, the lead's mode requests considered in order, and
     /// the plain messages handed to the very lane a peer's message takes on
     /// the lead's side, which is what makes the seeded task the first turn
     /// with no mechanism of its own (§10.3-2).
@@ -2460,13 +2509,9 @@ impl App {
         let Some(pass) = self.member_pass().await else {
             return;
         };
-        for mode in pass.modes {
-            // The lead's posture for this member (D-15). A refusal is a log
-            // line rather than a notice: nothing a person at this pane did
-            // asked for it, and the frame has already left the inbox.
-            if let Err(error) = self.engine.send(Command::SetPermissionMode { mode }).await {
-                tracing::warn!(%error, "a permission mode the lead set was refused");
-            }
+        let received = Instant::now();
+        for request in pass.modes {
+            self.receive_member_mode(request, received).await;
         }
         for (id, reply) in pass.answers {
             self.apply_leads_answer(id, reply).await;
@@ -3582,14 +3627,20 @@ impl App {
 
             return;
         };
-        // A yolo session stands in for the person here exactly as it does for
-        // its own dialogs (**D479**), and for the same reason: only an *Ask*
-        // ever reaches this channel, since a teammate's denial refuses the
-        // call inside the teammate's own engine. The answer is `Once` — never
-        // `Always`, which would write a rule into the project's store on the
-        // strength of a flag, and a teammate's rules are not the lead's to
-        // write. Answered here rather than through `auto_permissions`, whose
-        // whole path is a command to *this* engine.
+        // The lead can refuse a delegated call, not grant it on the strength
+        // of an allow stored for its own session. Keep the project layer in
+        // the derived view and judge the tool arguments, not the dialog title.
+        let restrictions = {
+            let agent = self.engine.agent().unwrap_or_default();
+            let permissions = self.engine.permissions();
+            let lead = permissions.lock().expect("the permission rules are never poisoned");
+            lead.derive_subagent(&agent, lead.inherited_by_subagent())
+        };
+        if restrictions.gate(&tool, &args).action == ganja_permission::Decision::Deny {
+            let _ = forwarded.reply.send(PermissionReply::Reject);
+            return;
+        }
+        // A flag answers once; it never stores a rule for another engine.
         if self.yolo {
             let _ = forwarded.reply.send(PermissionReply::Once);
 
@@ -4082,7 +4133,28 @@ impl App {
                 if let Some(question) = &self.question {
                     question.render(transcript, buffer, &self.theme);
                 }
-                match &self.permission {
+                match &mut self.permission {
+                    Some(PendingDialog::Mode { request, shown, .. }) => {
+                        use ratatui::widgets::{Block, Clear, Paragraph, Widget as _, Wrap};
+                        let (popup, width, _) = crate::component::modal(transcript, 80, 8, 0);
+                        let text = ratatui::text::Text::from(format!(
+                            "{}\nrequests {:?} mode\n[y] confirm   [n]/[Esc] keep",
+                            request.sender, request.target
+                        ));
+                        *shown = text.width() <= width
+                            && text.height() <= usize::from(popup.height.saturating_sub(2));
+                        let content = if *shown {
+                            Paragraph::new(text)
+                        } else {
+                            Paragraph::new("Enlarge the pane to confirm, or press Esc to dismiss.")
+                        }
+                        .wrap(Wrap { trim: false });
+                        Clear.render(popup, buffer);
+                        content
+                            .block(Block::bordered().title(" permission mode "))
+                            .style(self.theme.fg)
+                            .render(popup, buffer);
+                    }
                     Some(PendingDialog::Permission(permission)) => {
                         permission.render(transcript, buffer, &self.theme);
                     }
@@ -4590,6 +4662,21 @@ impl App {
         }
 
         match &self.permission {
+            Some(PendingDialog::Mode { request, expires, shown }) => {
+                let expired = expires.is_some_and(|end| Instant::now() >= end);
+                let accept = !expired
+                    && *shown
+                    && key.code == KeyCode::Char('y')
+                    && self.engine.permission_mode().is_loosened_by(request.target);
+                if expired || accept || matches!(key.code, KeyCode::Esc | KeyCode::Char('n')) {
+                    let mode = request.target;
+                    self.retire_member_modes(|_| true);
+                    if accept {
+                        self.engine.send(Command::SetPermissionMode { mode }).await?;
+                    }
+                }
+                return Ok(());
+            }
             Some(PendingDialog::Permission(permission)) => {
                 // Every other key is swallowed while the modal is open: the
                 // editor and the transcript beneath it are not what the user
@@ -5063,6 +5150,7 @@ impl App {
         let pending = match &self.permission {
             Some(PendingDialog::Permission(_)) => "permission",
             Some(PendingDialog::Held(_)) => "held-message",
+            Some(PendingDialog::Mode { .. }) => "permission-mode",
             None => "",
         };
 
@@ -8451,6 +8539,9 @@ fn said(
 ) -> String {
     match outcome {
         Ok(sent) => format!("{}: {}", sent.to, sent.note),
+        Err(refusal @ ganja_tool::team::Undelivered::ConsentFrame { .. }) => {
+            undelivered_reason(refusal)
+        }
         Err(undelivered) => format!("{to}: {}", undelivered_reason(undelivered)),
     }
 }
@@ -8523,6 +8614,7 @@ impl ganja_core::SpawnAsker for DialogAsker {
 /// dialog, which is why it is spelled here rather than reached for.
 fn undelivered_reason(undelivered: &ganja_tool::team::Undelivered) -> String {
     match undelivered {
+        ganja_tool::team::Undelivered::ConsentFrame { .. } => "That message is a permission or mode frame, which teammates do not accept as a message; answer the teammate's dialog instead.".to_owned(),
         ganja_tool::team::Undelivered::Unknown => {
             "nobody on this team answers to that name".to_owned()
         }

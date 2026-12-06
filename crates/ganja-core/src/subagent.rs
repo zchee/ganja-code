@@ -743,14 +743,8 @@ impl Teammates {
                     "agent_type": request.agent_type,
                     "cwd": caller.cwd.to_string_lossy(),
                 });
-                // What the grant actually bounds, for the spawns where this
-                // dialog is the last thing anybody is asked (**D508(c)**).
-                //
-                // Inserted rather than written into the literal above, because
-                // the key is **absent** for P25's three surfaces rather than
-                // `null`: their bounds are the lead's own rules and they go on
-                // asking afterwards, so a null here would invite a reader to
-                // look for a posture that is not a thing those spawns have.
+                // The dialog always names the backend. A Claude spawn asks even
+                // though it has no additional posture text to show.
                 if let Some(posture) = posture_line(backend) {
                     args["posture"] = serde_json::Value::from(posture);
                 }
@@ -2041,6 +2035,9 @@ pub(crate) async fn deliver_to_lead(
         // Unreachable for the lead's own name; the arm is the enum's,
         // answered rather than unwrapped.
         Undelivered::Unknown => NotReceived::Unknown { name: message.lead },
+        Undelivered::ConsentFrame { kind } => {
+            NotReceived::Failed { reason: ganja_tool::team::consent_frame_refusal(kind) }
+        }
         Undelivered::NoTransport { reason }
         | Undelivered::Ambiguous { reason }
         | Undelivered::NameMoved { reason }
@@ -2104,6 +2101,12 @@ impl team::Postbox for Postbox {
     }
 
     async fn deliver(&self, to: Address, body: Body) -> Result<Sent, Undelivered> {
+        match &body {
+            Body::Text { text, .. } => crate::teammate::postbox::check_message(text)?,
+            Body::Frame(document) => {
+                crate::teammate::postbox::check_message(&document.to_string())?
+            }
+        }
         let name = match to {
             Address::Local(name) => name,
             // Validated by the tool, and delivered over the other session's own

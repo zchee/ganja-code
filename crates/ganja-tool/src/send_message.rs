@@ -56,7 +56,8 @@
 //! puts `shutdown_approved` among the ten an agent may send while
 //! `shutdown_rejected` is one of the five only the harness originates. Ganja
 //! reads the rung as being about **`shutdown_approved`** and decides it in
-//! three clauses:
+//! the clauses below. The wire lists stay unchanged; ganja additionally
+//! refuses permission decisions in both plain text and structured messages:
 //!
 //! - a structured `shutdown_approved` must be addressed to the lead, because
 //!   it answers the lead's own request and nobody else's;
@@ -303,7 +304,9 @@ enum Refused {
     Whitespace,
     /// Rung 6: the structured form, addressed to a socket.
     StructuredOverSocket,
-    /// Rung 7: plain text parsing to one of §5.1's ten agent-sendable frames.
+    /// A decision only the person can send through the harness.
+    ConsentFrame { kind: &'static str },
+    /// An ordinary agent-sendable wire kind carried in plain text, not a permission decision.
     ProtocolFrame {
         /// The frame the text read as.
         kind: &'static str,
@@ -334,6 +337,7 @@ impl Refused {
     #[must_use]
     fn sentence(self, to: &str, lead: Option<&str>) -> String {
         match self {
+            Self::ConsentFrame { kind } => crate::team::consent_frame_refusal(kind),
             Self::NoTeam => NO_TEAM.to_owned(),
             Self::Broadcast => BROADCAST.to_owned(),
             Self::UnsupportedScheme { scheme } => format!("{UNSUPPORTED_SCHEME} {scheme}"),
@@ -549,6 +553,7 @@ fn validate(
             // rung 6 has nothing to say on this branch.
             match postbox.classify(&text) {
                 Reserved::No => {}
+                Reserved::Consent { kind } => return Err(Refused::ConsentFrame { kind }),
                 Reserved::AgentSendable { kind } => return Err(Refused::ProtocolFrame { kind }),
                 Reserved::HarnessOnly { kind } => return Err(Refused::LifecycleFrame { kind }),
             }
@@ -569,6 +574,7 @@ fn validate(
             // list of frame names is kept here.
             let document = serde_json::Value::Object(frame);
             let kind = match postbox.classify(&document.to_string()) {
+                Reserved::Consent { kind } => return Err(Refused::ConsentFrame { kind }),
                 Reserved::No => return Err(Refused::StructuredNotAFrame),
                 // D499's second clause, decided before the recipient is even
                 // looked at: this is what "regardless of recipient" means.
@@ -659,6 +665,9 @@ impl Tool for SendMessageTool {
                     "structured": structured,
                 }),
             }),
+            Err(Undelivered::ConsentFrame { kind }) => {
+                Err(ToolError::Failed(crate::team::consent_frame_refusal(kind)))
+            }
             Err(Undelivered::Unknown) => {
                 Err(ToolError::Failed(format!("{UNKNOWN_RECIPIENT} {to:?}")))
             }

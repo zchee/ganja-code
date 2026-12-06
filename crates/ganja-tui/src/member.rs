@@ -27,8 +27,8 @@
 //!    [`Inbox::approve_shutdown`] once the turn has ended, and the app then
 //!    quits through the exit path it always had, so the MCP servers, the jobs
 //!    and the terminal are torn down in the order they always were.
-//!    `mode_set_request` maps onto `Command::SetPermissionMode` (D-15,
-//!    AC-19); `plan_approval_response` is stale by definition here, since
+//!    A `mode_set_request` carries its sender to the pane so a change to a
+//!    looser mode can be confirmed there. A `plan_approval_response` is stale by definition here, since
 //!    nothing in this build raises the request it would answer.
 //!
 //! # What is deliberately not here
@@ -385,8 +385,8 @@ pub struct Pass {
     /// The plain messages, oldest first, still owed a delivery — plus every
     /// `task_assignment` the lead wrote, rendered as a message from the lead.
     pub messages: Vec<Delivered>,
-    /// The permission modes the lead set, in the order it set them (D-15).
-    pub modes: Vec<PermissionMode>,
+    /// The lead's mode requests in receipt order, for local confirmation when needed.
+    pub modes: Vec<ganja_protocol::team::RequestedMode>,
     /// The lead's answers to asks this member forwarded (D-5, AC-8), in the
     /// order they arrived — each the engine's own id and the reply the app
     /// sends it. A stale answer never reaches here: [`Asks::resolve`] ignores
@@ -654,7 +654,10 @@ impl Inbox {
     /// name rather than rounded to the nearest one.
     fn mode_set(&self, request: &ModeSetRequest, message: &MailboxMessage) -> Verdict {
         match PermissionMode::from_claude_name(&request.mode) {
-            Ok(mode) => Verdict::Mode(mode),
+            Ok(target) => Verdict::Mode(ganja_protocol::team::RequestedMode {
+                sender: message.from.clone(),
+                target,
+            }),
             Err(refusal) => {
                 tracing::warn!(
                     member = self.name(),
@@ -691,7 +694,7 @@ impl Inbox {
 /// What one frame turned out to be worth.
 enum Verdict {
     /// A permission mode the lead set, for the app to send the engine.
-    Mode(PermissionMode),
+    Mode(ganja_protocol::team::RequestedMode),
     /// The lead's answer to a forwarded ask, for the app to send the engine.
     Answer(PermissionId, PermissionReply),
     /// Stale, or not this member's to act on. It still leaves the inbox.

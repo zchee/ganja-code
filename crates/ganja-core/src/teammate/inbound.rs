@@ -1210,6 +1210,12 @@ pub struct Inbound {
 }
 
 impl Inbound {
+    /// Returns the trusted expiry setting for local review dialogs.
+    #[must_use]
+    pub fn dialog_expiry(&self) -> DialogExpiry {
+        self.lock().expiry
+    }
+
     /// A gate over `resolved` and `expiry`, and the ordered transition
     /// stream the engine's drain task turns into published events.
     ///

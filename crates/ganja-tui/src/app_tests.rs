@@ -12028,6 +12028,19 @@ async fn a_leads_mode_set_request_reaches_the_pane_teammates_engine() {
 
     app.handle(AppEvent::Tick).await.expect("a tick is handled");
 
+    assert_eq!(owed(&inbox), 0, "the request leaves the inbox on receipt");
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
+    assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
+    let mut term = terminal(80, 24);
+    app.draw(&mut term).expect("the confirmation draws");
+    let shown = screen(&term);
+    assert!(shown.contains("team-lead") && shown.contains("Bypass"), "{shown}");
+    app.handle(key(KeyCode::Char('y'), KeyModifiers::NONE)).await.expect("confirm");
+
     let changed = drained(&mut events).into_iter().find_map(|event| match event {
         CoreEvent::PermissionModeChanged { mode, .. } => Some(mode),
         _ => None,
@@ -13239,4 +13252,306 @@ async fn the_always_key_answers_nothing_in_a_dialog_that_offers_none() {
     .await
     .expect("the key is handled");
     assert_eq!(answered.await, Ok(PermissionReply::Once));
+}
+
+#[tokio::test]
+async fn a_loosening_frame_asks_the_pane_person() {
+    let directory = temporary();
+    let (mut app, mut events) = membered(&directory).await;
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+        teammate: "worker".to_owned(),
+        request: permission_event("perm_first"),
+        reply,
+    });
+    let (inbox, _) = member_paths(&app);
+    crate::member::write_frame(
+        &inbox,
+        "team-lead",
+        &ganja_protocol::team::Frame::ModeSetRequest(ganja_protocol::team::ModeSetRequest {
+            mode: "bypassPermissions".to_owned(),
+            from: "team-lead".to_owned(),
+        }),
+    );
+    app = app.with_yolo(true);
+    app.handle(AppEvent::Tick).await.expect("receive the mode request under auto");
+    assert_eq!(app.queued_permissions.len(), 1);
+    assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
+    assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
+    app.handle(AppEvent::Tick).await.expect("auto cannot answer the local confirmation");
+    app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE)).await.expect("reject the first ask");
+    assert_eq!(answered.await, Ok(PermissionReply::Reject));
+    let mut term = terminal(80, 24);
+    app.draw(&mut term).expect("the local confirmation draws");
+    let shown = screen(&term);
+    assert!(shown.contains("team-lead") && shown.contains("Bypass"), "{shown}");
+    app.handle(key(KeyCode::Esc, KeyModifiers::NONE)).await.expect("dismiss the mode request");
+    assert!(app.permission.is_none());
+    assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
+}
+
+#[tokio::test]
+async fn expired_or_superseded_mode_requests_leave_the_engine_alone() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    use ganja_protocol::team::RequestedMode;
+    let directory = temporary();
+    let (mut app, mut events) = membered(&directory).await;
+    let req = |target| RequestedMode { sender: "team-lead".to_owned(), target };
+    let expired = Instant::now()
+        - app.engine.inbound().dialog_expiry().deadline().expect("the default expires");
+    app.receive_member_mode(req(Bypass), expired).await;
+    let mut term = terminal(80, 24);
+    app.draw(&mut term).expect("draw before answering");
+    app.handle(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .await
+        .expect("answer before another tick");
+    assert!(app.permission.is_none());
+    app.receive_member_mode(req(Bypass), Instant::now()).await;
+    app.receive_member_mode(req(Ask), Instant::now()).await;
+    assert!(app.permission.is_none());
+    assert_eq!(app.engine.permission_mode(), Ask);
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_pane_applies_a_tightening_request_on_receipt() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    let directory = temporary();
+    let (mut app, mut events) = membered(&directory).await;
+    app.engine
+        .send(ganja_protocol::Command::SetPermissionMode { mode: Bypass })
+        .await
+        .expect("start in bypass");
+    let _ = drained(&mut events);
+    let (inbox, _) = member_paths(&app);
+    crate::member::write_frame(
+        &inbox,
+        "team-lead",
+        &ganja_protocol::team::Frame::ModeSetRequest(ganja_protocol::team::ModeSetRequest {
+            mode: "default".to_owned(),
+            from: "team-lead".to_owned(),
+        }),
+    );
+    app.handle(AppEvent::Tick).await.expect("receive the tightening request");
+    assert_eq!(app.engine.permission_mode(), Ask);
+    assert!(app.permission.is_none());
+    assert!(
+        drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { mode: Ask, .. }))
+    );
+}
+
+fn forwarded_call(app: &mut App) -> tokio::sync::oneshot::Receiver<PermissionReply> {
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    let mut request = permission_event("perm_forwarded");
+    if let CoreEvent::PermissionRequested { tool, args, title, .. } = &mut request {
+        *tool = "bash".to_owned();
+        *args = serde_json::json!({ "command": "printf hello" });
+        *title = "display label".to_owned();
+    }
+    app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+        teammate: "worker".to_owned(),
+        request,
+        reply,
+    });
+    answered
+}
+
+#[tokio::test]
+async fn an_auto_lead_refuses_a_teammate_ask_its_deny_rule_covers() {
+    use ganja_permission::permission::{ProjectLayer, Rule};
+    for project in [false, true] {
+        for auto in [false, true] {
+            let mut app = app().with_yolo(auto);
+            let permissions = app.engine.permissions();
+            let rule = Rule {
+                permission: "bash".to_owned(),
+                pattern: "printf hello".to_owned(),
+                action: ganja_permission::Action::Deny,
+            };
+            if project {
+                let mut layer = ProjectLayer::default();
+                assert!(layer.insert(Some("reviewer"), Path::new("ganja.toml"), rule));
+                permissions.lock().expect("rules").set_project_layer(Arc::new(layer), "reviewer");
+            } else {
+                permissions.lock().expect("rules").set_baseline(vec![rule]);
+            }
+            let mut answered = forwarded_call(&mut app);
+            assert_eq!(
+                answered.try_recv(),
+                Ok(PermissionReply::Reject),
+                "project={project}, auto={auto}"
+            );
+            assert!(app.permission.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_attended_lead_allow_rule_does_not_answer_a_teammate_ask() {
+    let mut app = app();
+    app.engine.permissions().lock().expect("rules").set_baseline(vec![
+        ganja_permission::permission::Rule {
+            permission: "bash".to_owned(),
+            pattern: "printf hello".to_owned(),
+            action: ganja_permission::Action::Allow,
+        },
+    ]);
+    let mut answered = forwarded_call(&mut app);
+    assert_eq!(answered.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    assert!(app.permission.is_some());
+    app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE)).await.expect("the lead rejects");
+    assert_eq!(answered.await, Ok(PermissionReply::Reject));
+}
+
+#[tokio::test]
+async fn the_person_door_refuses_a_consent_frame_with_a_person_sentence() {
+    let directory = temporary();
+    let (mut app, registry, _events) = leading(&directory).await;
+    registry_holds_w1(&mut app, &registry).await;
+    let member = ganja_core::team::MemberName::parse("w1").expect("valid member");
+    let inbox = registry.root().inbox_path(registry.team(), &member);
+    // The member removes its own spawn prompt. Compare only after that independent write.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::member::held(&inbox).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member consumed its seed");
+    assert!(registry.view().members.iter().any(|entry| entry.name == "w1" && !entry.is_lead));
+    let before = fs::read(&inbox).expect("the member's inbox exists");
+    let text = serde_json::to_string(&ganja_protocol::team::Frame::ModeSetRequest(
+        ganja_protocol::team::ModeSetRequest { mode: "default".into(), from: "team-lead".into() },
+    ))
+    .expect("typed request serializes");
+    app.run_team_effect(component::team::Effect::Message { to: "w1".into(), text }).await;
+    assert_eq!(
+        app.status.notice(),
+        Some(
+            "That message is a permission or mode frame, which teammates do not accept as a message; answer the teammate's dialog instead."
+        )
+    );
+    assert_eq!(fs::read(&inbox).expect("fixture inbox still exists"), before);
+}
+
+#[tokio::test]
+async fn a_confirmation_key_cannot_change_the_mode_until_the_request_is_visible() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    use ganja_protocol::team::RequestedMode;
+
+    let directory = temporary();
+    let (mut app, mut events) = membered(&directory).await;
+    app.receive_member_mode(
+        RequestedMode { sender: "team-lead".into(), target: Bypass },
+        Instant::now(),
+    )
+    .await;
+    for rendered in [false, true] {
+        if rendered {
+            let mut wide = terminal(80, 24);
+            app.draw(&mut wide).expect("draw the full request");
+            assert!(screen(&wide).contains("requests Bypass mode"));
+            let mut narrow = terminal(16, 24);
+            app.draw(&mut narrow).expect("redraw after shrinking the pane");
+            assert!(!screen(&narrow).contains("Bypass"));
+        }
+        app.handle(key(KeyCode::Char('y'), KeyModifiers::NONE))
+            .await
+            .expect("handle the confirmation key");
+        assert_eq!(app.engine.permission_mode(), Ask, "rendered={rendered}");
+        assert!(
+            drained(&mut events).is_empty(),
+            "no command emitted an event, rendered={rendered}"
+        );
+        assert!(
+            matches!(app.permission, Some(PendingDialog::Mode { .. })),
+            "the same request is still waiting"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_queued_mode_confirmation_retires_without_displacing_other_dialogs() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    use ganja_protocol::team::{Frame, ModeSetRequest, RequestedMode};
+
+    for superseded in [false, true] {
+        let directory = temporary();
+        let (mut app, mut events) = membered(&directory).await;
+        let forward = |app: &mut App, id: &str| {
+            let (reply, answered) = tokio::sync::oneshot::channel();
+            app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+                teammate: "worker".into(),
+                request: permission_event(id),
+                reply,
+            });
+            answered
+        };
+        let first = forward(&mut app, "perm_first");
+        let received = if superseded {
+            Instant::now()
+        } else {
+            Instant::now()
+                - app.engine.inbound().dialog_expiry().deadline().expect("the default expires")
+        };
+        app.receive_member_mode(
+            RequestedMode { sender: "team-lead".into(), target: Bypass },
+            received,
+        )
+        .await;
+        let last = forward(&mut app, "perm_last");
+        assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
+        assert_eq!(app.queued_permissions.len(), 2);
+        if superseded {
+            let (inbox, _) = member_paths(&app);
+            crate::member::write_frame(
+                &inbox,
+                "team-lead",
+                &Frame::ModeSetRequest(ModeSetRequest {
+                    mode: "default".into(),
+                    from: "team-lead".into(),
+                }),
+            );
+        }
+        app.handle(AppEvent::Tick).await.expect("retire the queued mode request");
+        let front = app.permission.as_ref().and_then(PendingDialog::permission_id);
+        assert_eq!(front.map(PermissionId::as_str), Some("perm_first"));
+        assert_eq!(app.queued_permissions.len(), 1);
+        assert_eq!(
+            app.queued_permissions
+                .front()
+                .and_then(PendingDialog::permission_id)
+                .map(PermissionId::as_str),
+            Some("perm_last")
+        );
+        for answered in [first, last] {
+            app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE))
+                .await
+                .expect("answer the next tool dialog");
+            assert_eq!(answered.await, Ok(PermissionReply::Reject));
+        }
+        assert!(app.permission.is_none());
+        assert_eq!(app.engine.permission_mode(), Ask);
+        assert!(
+            !drained(&mut events)
+                .iter()
+                .any(|e| matches!(e, CoreEvent::PermissionModeChanged { .. }))
+        );
+    }
 }

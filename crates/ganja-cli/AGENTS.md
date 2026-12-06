@@ -80,6 +80,7 @@ cargo nextest run -p ganja-cli -E 'binary(run)'     # one integration binary
 - Every subcommand exits 0 or 1 except `evaluate`: 0 answered, 3 not configured, 4 vendor refused, 5 unavailable, 64 bad argument. Clap's own parse failure still exits 2 (`src/evaluate.rs`).
 - `run --json-schema` reads a file first and inline JSON second, requires a JSON object, and is refused unless the provider is `chatgpt` or `openai` (`speaks_options` in `ganja-provider/src/provider/responses/options.rs`).
 - `run` refuses every call that would open a dialog unless `--auto` is given, and always refuses `question`, `plan_enter` and `plan_exit`. It waits `SETTLE_LIMIT` (90 s) for hooks before exit; `serve` installs none of these refusals.
+- In the TUI, `--auto` answers a teammate's forwarded tool request once unless the lead's own restrictions deny that call. It does not confirm a request to loosen this pane's mode.
 - `GANJA_AUTH_ISSUER` redirects every login endpoint and is refused unless it is `http://<loopback>:<port>` (`src/login.rs`).
 - The log file is `$XDG_DATA_HOME/ganja/log/ganja.<date>.log` on every platform, macOS included, seven kept; `RUST_LOG` overrides `-v`.
 - `models` installs the disk catalog with `catalog::load_cached()` before reading; `--refresh` failures only warn.

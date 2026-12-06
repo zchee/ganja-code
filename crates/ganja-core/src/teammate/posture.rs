@@ -84,7 +84,7 @@ use crate::engine::Evicted;
 use crate::permission::{Decision, EXTERNAL_DIRECTORY, Permissions, Rule, matches, resolve};
 use crate::protocol::team::MemberBackend;
 use crate::protocol::{Command, Event, PermissionId, PermissionReply};
-use crate::teammate::{Teammate, backend_name, posture_line};
+use crate::teammate::{Teammate, backend_name};
 
 /// The permission a spawn onto a foreign CLI is judged under (**D508(c)**).
 ///
@@ -185,12 +185,7 @@ pub struct SpawnGate {
     /// there. [`None`] when it is inside the project, which asks nothing.
     pub directory: Option<(PathBuf, Decision)>,
     /// The foreign CLI this spawn would run, and what the rules say about
-    /// running it (**D508(c)**). [`None`] for P25's three surfaces, which is
-    /// what keeps their spawns exactly as silent as they were.
-    ///
-    /// Carries the backend for the same reason [`SpawnGate::directory`]
-    /// carries its path: a refusal a person cannot act on is a refusal that
-    /// does not say which of the six was refused.
+    /// running it. [`None`] when ganja governs the backend's permissions.
     pub foreign: Option<(MemberBackend, Decision)>,
 }
 
@@ -293,22 +288,9 @@ pub fn spawn_gate(
                 .max(lead.project_decision(EXTERNAL_DIRECTORY, &pattern)),
         )
     });
-    // Read only for the shims, so P25's three surfaces keep answering exactly
-    // what they answered before this clause existed.
-    //
-    // `posture_line` is the discriminator rather than a second list of which
-    // backends are foreign, because the two questions have one answer: a
-    // backend has a posture to disclose exactly when *ganja* can ask nothing
-    // after its spawn — a headless child has no channel, and a CLI's native
-    // TUI in a pane (**D512**) puts the CLI's own prompts in front of a
-    // person under the CLI's rules, never this gate's. Two lists would be two
-    // places to add a seventh backend to, and the one that got forgotten
-    // would be this one.
-    //
-    // Never below `Ask`, though here that floor is belt and braces rather
-    // than the mechanism — `inherited_by_subagent` has already dropped any
-    // allow that could have lowered it (see [`FOREIGN`]).
-    let foreign = posture_line(backend).map(|_| {
+    // A backend with its own permission rules needs consent even when it
+    // has no additional posture text to display.
+    let foreign = (!backend.ganja_governs_permissions()).then(|| {
         let name = backend_name(backend);
         (
             backend,

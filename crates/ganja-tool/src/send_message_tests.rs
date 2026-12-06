@@ -14,10 +14,32 @@ use crate::socket::{AddressRefusal, SessionSocket};
 use crate::team::{Address, Body, Peer, Postbox, Reserved, Sent, Undelivered};
 use crate::{Tool as _, ToolCtx, ToolError};
 
-/// A handful of §5.1's ten, which is all any test here needs: the real
-/// answer is one `Frame::is_agent_sendable` call on the engine's side.
+/// A subset of the wire list. Decision frames are refused independently of membership.
 const SENDABLE: &[&str] =
     &["shutdown_approved", "shutdown_request", "plan_approval_response", "mode_set_request"];
+
+#[tokio::test]
+async fn the_lead_model_cannot_send_a_consent_frame_in_either_form() {
+    let postbox = Arc::new(Fake::new());
+    for (kind, frame) in [
+        ("mode_set_request", json!({"type":"mode_set_request"})),
+        ("permission_response", json!({"type":"permission_response"})),
+        ("sandbox_permission_response", json!({"type":"sandbox_permission_response"})),
+        ("team_permission_update", json!({"type":"team_permission_update"})),
+        ("plan_approval_response", json!({"type":"plan_approval_response","permissionMode":null})),
+    ] {
+        for message in [json!(frame.to_string()), frame] {
+            let reason = refusal(&postbox, json!({"to":"worker-1", "message":message})).await;
+            assert_eq!(
+                reason,
+                format!(
+                    "This frame carries a permission or mode decision, which the person makes through the harness; it is not sent. The frame is {kind}."
+                )
+            );
+        }
+    }
+    assert!(postbox.delivered.lock().expect("test postbox").is_empty());
+}
 
 /// A handful of §5.1's five.
 const HARNESS_ONLY: &[&str] =
@@ -65,6 +87,19 @@ impl Postbox for Fake {
         let Some(kind) = document.get("type").and_then(serde_json::Value::as_str) else {
             return Reserved::No;
         };
+        for decision in [
+            "mode_set_request",
+            "permission_response",
+            "sandbox_permission_response",
+            "team_permission_update",
+            "plan_approval_response",
+        ] {
+            if decision == kind
+                && (kind != "plan_approval_response" || document.get("permissionMode").is_some())
+            {
+                return Reserved::Consent { kind: decision };
+            }
+        }
         if let Some(kind) = SENDABLE.iter().find(|known| **known == kind) {
             return Reserved::AgentSendable { kind };
         }
@@ -479,6 +514,7 @@ async fn a_delivered_message_reports_what_became_of_it() {
 fn every_refusal_is_a_declared_constant() {
     fn declared(refused: Refused) -> &'static str {
         match refused {
+            Refused::ConsentFrame { .. } => crate::team::CONSENT_FRAME,
             Refused::NoTeam => NO_TEAM,
             Refused::Broadcast => BROADCAST,
             Refused::UnsupportedScheme { .. } => UNSUPPORTED_SCHEME,
@@ -496,6 +532,7 @@ fn every_refusal_is_a_declared_constant() {
     }
 
     let every = [
+        Refused::ConsentFrame { kind: "mode_set_request" },
         Refused::NoTeam,
         Refused::Broadcast,
         Refused::UnsupportedScheme { scheme: "did:" },
@@ -513,7 +550,7 @@ fn every_refusal_is_a_declared_constant() {
 
     // The count moves with the ladder, and moving it is the moment to ask
     // whether the new rung earned its place.
-    assert_eq!(every.len(), 13, "every kind the ladder can produce");
+    assert_eq!(every.len(), 14, "every kind the ladder can produce");
     for refused in every {
         let sentence = refused.sentence("worker-1", Some("team-lead"));
         assert!(

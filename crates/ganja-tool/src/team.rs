@@ -40,8 +40,12 @@ pub enum Reserved {
     /// Not a frame: ordinary prose, or JSON that means nothing to the
     /// protocol.
     No,
-    /// One of §5.1's ten — frames an agent may legitimately originate, and
-    /// which therefore have a structured door in [`Body::Frame`].
+    /// A permission or mode decision reserved for the harness.
+    Consent {
+        /// The frame's wire kind.
+        kind: &'static str,
+    },
+    /// An ordinary frame with a structured door in [`Body::Frame`].
     AgentSendable {
         /// The frame's `type`.
         kind: &'static str,
@@ -107,9 +111,22 @@ pub struct Sent {
     pub note: String,
 }
 
+pub(crate) const CONSENT_FRAME: &str = "This frame carries a permission or mode decision, which the person makes through the harness; it is not sent. The frame is";
+
+/// Explains to the model why a permission decision was not sent.
+#[must_use]
+pub fn consent_frame_refusal(kind: &str) -> String {
+    format!("{CONSENT_FRAME} {kind}.")
+}
+
 /// Why a message did not reach anybody.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undelivered {
+    /// The frame carries a decision the person makes through the harness.
+    ConsentFrame {
+        /// The reserved frame kind, without message contents.
+        kind: &'static str,
+    },
     /// Nobody this session may address goes by that name. Reported rather
     /// than asked about beforehand, so that the sentence the model reads and
     /// retries on is written in exactly one place — `send_message`'s own

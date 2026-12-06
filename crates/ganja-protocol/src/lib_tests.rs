@@ -10,6 +10,17 @@ use super::{
     UnknownPermissionMode, Usage, is_uuidv7, team, uuidv7,
 };
 
+#[test]
+fn only_a_change_from_ask_to_bypass_loosens_the_mode() {
+    use PermissionMode::{Ask, Bypass};
+
+    for (current, target, loosens) in
+        [(Ask, Ask, false), (Ask, Bypass, true), (Bypass, Ask, false), (Bypass, Bypass, false)]
+    {
+        assert_eq!(current.is_loosened_by(target), loosens, "{current:?} to {target:?}");
+    }
+}
+
 /// The session every pinned event happens in.
 fn pinned_session() -> SessionId {
     SessionId::from("ses_1".to_owned())
