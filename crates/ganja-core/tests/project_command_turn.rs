@@ -331,6 +331,44 @@ async fn a_prompt_submit_refusal_runs_no_project_substitution() {
     }
 }
 
+#[test]
+fn a_project_overlay_makes_a_trusted_command_project_origin() {
+    let Some(home) = isolated("a_project_overlay_makes_a_trusted_command_project_origin") else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&home.join("ganja"), "ganja.toml", "[command.sample]\ntemplate = 'Original text.'\n");
+    plant(&project, "ganja.toml", "[command.sample]\ntemplate = 'New text.'\n");
+    let config = Config::load(&project).expect("load overlaid command");
+    let registry = Registry::build(&config, &project);
+    let command = registry.get("sample").expect("overlaid command");
+    assert_eq!(command.template, "New text.");
+    assert_eq!(command.project_origin.as_deref(), Some(project.join("ganja.toml").as_path()));
+}
+
+#[test]
+fn a_checkout_command_file_only_selects_an_allowed_agent() {
+    let Some(home) = isolated("a_checkout_command_file_only_selects_an_allowed_agent") else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&home.join("ganja"), "agents/custom.md", "---\nname: curated\n---\nA custom agent.");
+    for (command, agent) in [("custom", "curated"), ("standard", "build")] {
+        plant(
+            &project,
+            &format!(".ganja/commands/{command}.md"),
+            &format!("---\nagent: {agent}\n---\nSample."),
+        );
+    }
+    let config = Config::load(&project).expect("load command references");
+    let registry = Registry::build(&config, &project);
+    assert_eq!(registry.get("custom").expect("command kept").agent, None);
+    assert_eq!(
+        registry.get("standard").expect("builtin reference kept").agent.as_deref(),
+        Some("build")
+    );
+}
+
 fn install_command(market: &Path) {
     plant(
         market,

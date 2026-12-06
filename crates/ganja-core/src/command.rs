@@ -1119,6 +1119,8 @@ impl Registry {
             for mut command in file_commands(&dir) {
                 if tier == Tier::ProjectFile {
                     command.project_origin.clone_from(&command.source);
+                    command.agent =
+                        command.agent.filter(|name| config.project_agent_reference_allowed(name));
                 }
                 if matches!(commands.get(&command.name), Some((Tier::Builtin, _))) {
                     tracing::warn!(
@@ -1133,7 +1135,9 @@ impl Registry {
         }
 
         for (name, definition) in &config.command {
-            insert(&mut commands, Tier::Config, configured(name, definition));
+            let mut command = configured(name, definition);
+            command.project_origin = config.project_command_source(name).map(Path::to_owned);
+            insert(&mut commands, Tier::Config, command);
         }
 
         Self { commands: commands.into_values().map(|(_, definition)| definition).collect() }
