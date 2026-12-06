@@ -80,7 +80,9 @@ fn a_project_ask_never_overrides_a_trusted_deny() {
 fn a_project_file_cannot_allow_a_tool_unasked() {
     let mut config = Config::default();
     let project = parse("[permission]\nbash = 'allow'").expect("project config");
-    config.merge_project(project, Path::new("ganja.toml")).expect("valid project policy");
+    let file = Path::new("ganja.toml");
+    config.merge_project(project, file).expect("valid project policy");
+    assert!(config.disabled_project_entries.contains(&(file.to_owned(), "permission".into())));
     let mut permissions = Permissions::default();
     permissions.set_project_layer(config.project_layer.clone(), "build");
     permissions.set_baseline(config.permission.rules());

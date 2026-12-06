@@ -33,6 +33,24 @@ fn isolated(test: &str) -> bool {
 }
 
 #[test]
+fn only_the_project_copy_of_an_allow_rule_gets_an_omission_notice() {
+    if !isolated("only_the_project_copy_of_an_allow_rule_gets_an_omission_notice") {
+        return;
+    }
+    let checkout = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(checkout.join(".git")).expect("checkout marker");
+    let home = ganja_core::config::config_home().expect("isolated config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[permission]\nbash = 'allow'");
+    let trusted = ganja_core::Config::load(&checkout).expect("load trusted rule");
+    assert!(trusted.disabled_project_entries.is_empty());
+
+    let file = checkout.join("ganja.toml");
+    fs::rename(home.join("ganja.toml"), &file).expect("move the same config into the checkout");
+    let project = ganja_core::Config::load(&checkout).expect("load project rule");
+    assert!(project.disabled_project_entries.contains(&(file, "permission".into())));
+}
+
+#[test]
 fn a_project_preview_preserves_allowed_siblings_and_literal_key_segments() {
     if !isolated("a_project_preview_preserves_allowed_siblings_and_literal_key_segments") {
         return;
