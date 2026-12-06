@@ -685,6 +685,16 @@ impl CallDecision {
     pub fn learned(&self) -> &[Rule] {
         &self.learned
     }
+
+    /// Marks this decision as an ask the file at `asker` raised.
+    ///
+    /// Such an ask is answered for this call only, so an "always" stores
+    /// nothing and the rules it would have stored are dropped with it: what
+    /// the dialog shows stays what the answer leaves behind.
+    pub fn asked_by(&mut self, asker: PathBuf) {
+        self.asker = Some(asker);
+        self.learned.clear();
+    }
 }
 
 /// Rules supplied by checkout files, kept apart from trusted and stored rules.

@@ -2631,7 +2631,7 @@ async fn settle_project_template(
             match decision.action {
                 Decision::Deny => return Ok(denied(&decision.rules)),
                 Decision::Ask => {
-                    decision.asker = Some(template.asker.clone());
+                    decision.asked_by(template.asker.clone());
                     let id = PartId::ascending();
                     match wait_permission(
                         turn,
@@ -5386,7 +5386,17 @@ async fn wait_permission(
             title,
             args: args.clone(),
             directories,
-            learned: Vec::new(),
+            // What "always" would store, from the same decision, so the
+            // dialog shows exactly what the answer leaves behind; empty when
+            // it would store nothing.
+            learned: decision
+                .learned()
+                .iter()
+                .map(|rule| crate::protocol::LearnedPermission {
+                    permission: rule.permission.clone(),
+                    pattern: rule.pattern.clone(),
+                })
+                .collect(),
             asker: decision.asker.as_ref().map(|path| path.to_string_lossy().into_owned()),
         },
     )
