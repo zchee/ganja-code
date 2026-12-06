@@ -8537,6 +8537,9 @@ fn said(
 ) -> String {
     match outcome {
         Ok(sent) => format!("{}: {}", sent.to, sent.note),
+        Err(refusal @ ganja_tool::team::Undelivered::ConsentFrame { .. }) => {
+            undelivered_reason(refusal)
+        }
         Err(undelivered) => format!("{to}: {}", undelivered_reason(undelivered)),
     }
 }
