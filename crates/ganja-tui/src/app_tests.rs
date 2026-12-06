@@ -13348,3 +13348,66 @@ async fn a_pane_applies_a_tightening_request_on_receipt() {
             .any(|event| matches!(event, CoreEvent::PermissionModeChanged { mode: Ask, .. }))
     );
 }
+
+fn forwarded_call(app: &mut App) -> tokio::sync::oneshot::Receiver<PermissionReply> {
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    let mut request = permission_event("perm_forwarded");
+    if let CoreEvent::PermissionRequested { tool, args, title, .. } = &mut request {
+        *tool = "bash".to_owned();
+        *args = serde_json::json!({ "command": "printf hello" });
+        *title = "display label".to_owned();
+    }
+    app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+        teammate: "worker".to_owned(),
+        request,
+        reply,
+    });
+    answered
+}
+
+#[tokio::test]
+async fn an_auto_lead_refuses_a_teammate_ask_its_deny_rule_covers() {
+    use ganja_permission::permission::{ProjectLayer, Rule};
+    for project in [false, true] {
+        for auto in [false, true] {
+            let mut app = app().with_yolo(auto);
+            let permissions = app.engine.permissions();
+            let rule = Rule {
+                permission: "bash".to_owned(),
+                pattern: "printf hello".to_owned(),
+                action: ganja_permission::Action::Deny,
+            };
+            if project {
+                let mut layer = ProjectLayer::default();
+                assert!(layer.insert(Some("reviewer"), Path::new("ganja.toml"), rule));
+                permissions.lock().expect("rules").set_project_layer(Arc::new(layer), "reviewer");
+            } else {
+                permissions.lock().expect("rules").set_baseline(vec![rule]);
+            }
+            let mut answered = forwarded_call(&mut app);
+            assert_eq!(
+                answered.try_recv(),
+                Ok(PermissionReply::Reject),
+                "project={project}, auto={auto}"
+            );
+            assert!(app.permission.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_attended_lead_allow_rule_does_not_answer_a_teammate_ask() {
+    let mut app = app();
+    app.engine.permissions().lock().expect("rules").set_baseline(vec![
+        ganja_permission::permission::Rule {
+            permission: "bash".to_owned(),
+            pattern: "printf hello".to_owned(),
+            action: ganja_permission::Action::Allow,
+        },
+    ]);
+    let mut answered = forwarded_call(&mut app);
+    assert_eq!(answered.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    assert!(app.permission.is_some());
+    app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE)).await.expect("the lead rejects");
+    assert_eq!(answered.await, Ok(PermissionReply::Reject));
+}

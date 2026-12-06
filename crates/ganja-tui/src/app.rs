@@ -3625,14 +3625,20 @@ impl App {
 
             return;
         };
-        // A yolo session stands in for the person here exactly as it does for
-        // its own dialogs (**D479**), and for the same reason: only an *Ask*
-        // ever reaches this channel, since a teammate's denial refuses the
-        // call inside the teammate's own engine. The answer is `Once` — never
-        // `Always`, which would write a rule into the project's store on the
-        // strength of a flag, and a teammate's rules are not the lead's to
-        // write. Answered here rather than through `auto_permissions`, whose
-        // whole path is a command to *this* engine.
+        // The lead can refuse a delegated call, not grant it on the strength
+        // of an allow stored for its own session. Keep the project layer in
+        // the derived view and judge the tool arguments, not the dialog title.
+        let restrictions = {
+            let agent = self.engine.agent().unwrap_or_default();
+            let permissions = self.engine.permissions();
+            let lead = permissions.lock().expect("the permission rules are never poisoned");
+            lead.derive_subagent(&agent, lead.inherited_by_subagent())
+        };
+        if restrictions.gate(&tool, &args).action == ganja_permission::Decision::Deny {
+            let _ = forwarded.reply.send(PermissionReply::Reject);
+            return;
+        }
+        // A flag answers once; it never stores a rule for another engine.
         if self.yolo {
             let _ = forwarded.reply.send(PermissionReply::Once);
 
