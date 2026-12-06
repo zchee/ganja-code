@@ -13168,6 +13168,34 @@ async fn a_teammate_dialog_without_its_rules_claims_nothing_about_them() {
     app.draw(&mut terminal).expect("a frame draws");
     let screen = screen(&terminal);
 
-    assert!(screen.contains("[a] always allow"), "got:\n{screen}");
+    assert!(
+        screen.contains("[y] allow once   [a] always allow   [n]/[Esc] reject"),
+        "got:\n{screen}"
+    );
+    assert!(!screen.contains("\"always\" stores"), "got:\n{screen}");
+    assert!(!screen.contains("nothing will be remembered"), "got:\n{screen}");
+}
+
+/// A teammate's dialog that carries its rules lists them and offers
+/// "always", with the same keys as the engine's own.
+#[tokio::test]
+async fn a_teammate_dialog_with_its_rules_lists_them() {
+    let mut app = app();
+    let (reply, _answered) = tokio::sync::oneshot::channel();
+    app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+        teammate: "w1".to_owned(),
+        request: permission_event_storing("perm_1", "cargo test", &["cargo test *"], None),
+        reply,
+    });
+    let mut terminal = terminal(80, 24);
+    app.draw(&mut terminal).expect("a frame draws");
+    let screen = screen(&terminal);
+
+    assert!(screen.contains("\"always\" stores:"), "got:\n{screen}");
+    assert!(screen.contains("shell cargo test *"), "got:\n{screen}");
+    assert!(
+        screen.contains("[y] allow once   [a] always allow   [n]/[Esc] reject"),
+        "got:\n{screen}"
+    );
     assert!(!screen.contains("nothing will be remembered"), "got:\n{screen}");
 }
