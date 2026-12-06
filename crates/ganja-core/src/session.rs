@@ -49,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog;
 use crate::config::CompactThreshold;
 use crate::engine::{Fanout, PendingSwitch, RecordSwitch};
-use crate::permission::{Decision, Permissions};
+use crate::permission::{CallDecision, Decision, Permissions};
 use crate::protocol::{
     Event, FinishReason, Message, Part, PartBody, PartId, PermissionId, PermissionReply,
     QuestionAnswer, QuestionId, QuestionInfo, QuestionOption, QuestionSource, Role, ToolState,
@@ -4910,9 +4910,7 @@ async fn prepare(
         // by the user's own code, for this call alone.
         Decision::Ask if hook.allowed => {}
         Decision::Ask => {
-            match wait_permission(turn, call, tool.describe(&args), &args, &decision.directories)
-                .await?
-            {
+            match wait_permission(turn, call, tool.describe(&args), &args, &decision).await? {
                 PermissionReply::Once => {}
                 PermissionReply::Always => turn
                     .permissions
@@ -5262,7 +5260,7 @@ async fn wait_permission(
     call: &BufferedCall,
     title: String,
     args: &serde_json::Value,
-    outside: &[PathBuf],
+    decision: &CallDecision,
 ) -> ControlFlow<Option<Outcome>, PermissionReply> {
     // Fire-and-forget, unlike every other seam in this file: a `Notification`
     // hook exists to tell somebody their attention is wanted — a desktop
@@ -5284,8 +5282,11 @@ async fn wait_permission(
     // They arrive from the decision that judged the call rather than being
     // read off the rules again here: what the person is shown has to be what
     // the judgement was made on, and what an "always" would then remember.
-    let directories =
-        outside.iter().map(|directory| directory.to_string_lossy().into_owned()).collect();
+    let directories = decision
+        .directories
+        .iter()
+        .map(|directory| directory.to_string_lossy().into_owned())
+        .collect();
 
     if let ControlFlow::Break(stop) = deliver(
         turn,
@@ -5298,7 +5299,7 @@ async fn wait_permission(
             args: args.clone(),
             directories,
             learned: Vec::new(),
-            asker: None,
+            asker: decision.asker.as_ref().map(|path| path.to_string_lossy().into_owned()),
         },
     )
     .await
