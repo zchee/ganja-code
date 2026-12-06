@@ -2286,3 +2286,31 @@ fn unmatchable_answers_are_written_as_one_line_each_once_per_store() {
     stored(&directory).write_unmatchable(&mut second).expect("the lines write");
     assert!(second.is_empty(), "{}", String::from_utf8_lossy(&second));
 }
+
+/// A destination given to a file command as the word after its option is a
+/// path like any other: outside the project it is asked about, in either
+/// spelling of the option, and inside it nothing is.
+#[test]
+fn a_separated_option_destination_is_gated() {
+    let (_store, project, elsewhere, mut permissions) = beside_a_project();
+    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "cp *".to_owned(),
+        action: Action::Allow,
+    });
+    let outside = posix(elsewhere.path());
+
+    for command in
+        [format!("cp -t {outside} notes"), format!("cp --target-directory {outside} notes")]
+    {
+        let decision = permissions.gate("shell", &shell(&command));
+
+        assert_eq!(decision.action, Decision::Ask, "{command}");
+        assert_eq!(decision.directories, [resolve(elsewhere.path())], "{command}");
+    }
+
+    let inside = permissions.gate("shell", &shell("cp -t sub notes"));
+    assert_eq!(inside.action, Decision::Allow);
+    assert!(inside.directories.is_empty(), "{:?}", inside.directories);
+}
