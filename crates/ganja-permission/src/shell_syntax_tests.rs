@@ -91,6 +91,27 @@ fn a_deny_rule_reaches_through_a_wrapper() {
 }
 
 #[test]
+fn a_state_change_prevents_a_literal_sequence_from_being_inert() {
+    assert!(ShellView::parse("true; printf ok").inspectable);
+    let view = ShellView::parse("set -f; printf ok");
+    assert!(!view.inspectable);
+    assert!(view.commands.iter().any(|command| command.words == ["printf", "ok"]));
+}
+
+#[test]
+fn assigning_formatted_output_is_not_inert() {
+    for name in ["printf", "print"] {
+        assert!(ShellView::parse(&format!("{name} ok")).inspectable, "{name}");
+        assert!(!ShellView::parse(&format!("{name} -v result ok")).inspectable, "{name}");
+    }
+}
+
+#[test]
+fn a_trap_is_not_inert() {
+    assert!(!ShellView::parse("trap '' INT").inspectable);
+}
+
+#[test]
 fn a_zsh_modifier_is_not_inert() {
     let view = ShellView::parse("noglob true");
     assert!(!view.inspectable);
