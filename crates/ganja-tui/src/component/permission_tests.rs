@@ -3,7 +3,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::{Permission, wrap};
+use super::{Always, Permission, wrap};
 use crate::theme::Theme;
 
 fn permission() -> Permission {
@@ -371,4 +371,73 @@ fn a_forwarded_evaluate_dialog_still_carries_the_whole_disclosure() {
     assert!(joined.contains("127.0.0.1"), "the host survives the wrap");
     assert!(joined.contains("1483 B"), "and so does the byte count");
     assert!(joined.contains("reviewer"), "and the dialog still says whose call it is");
+}
+
+fn learned(permission: &str, pattern: &str) -> ganja_protocol::LearnedPermission {
+    ganja_protocol::LearnedPermission {
+        permission: permission.to_owned(),
+        pattern: pattern.to_owned(),
+    }
+}
+
+/// An "always" that stores rules says which, under the call.
+#[test]
+fn a_dialog_lists_what_always_stores() {
+    let dialog =
+        permission().with_always(Always::from_learned(vec![learned("shell", "cargo test *")]));
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(screen.contains("\"always\" stores:"), "got:\n{screen}");
+    assert!(screen.contains("shell cargo test *"), "got:\n{screen}");
+    assert!(screen.contains(super::REPLY_KEYS), "got:\n{screen}");
+    assert!(dialog.offers_always());
+}
+
+/// An "always" that would store nothing is not offered, and the dialog says
+/// nothing will be remembered.
+#[test]
+fn a_dialog_with_nothing_to_store_offers_no_always() {
+    let dialog = permission().with_always(Always::from_learned(Vec::new()));
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(screen.contains("nothing will be remembered"), "got:\n{screen}");
+    assert!(screen.contains("[y] allow once   [n]/[Esc] reject"), "got:\n{screen}");
+    assert!(!screen.contains("always allow"), "got:\n{screen}");
+    assert!(!dialog.offers_always());
+}
+
+/// A dialog whose rules did not travel with it claims nothing about them.
+#[test]
+fn a_dialog_that_does_not_know_what_is_stored_claims_nothing() {
+    let dialog = permission().with_always(Always::Unlisted);
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(!screen.contains("nothing will be remembered"), "got:\n{screen}");
+    assert!(!screen.contains("\"always\" stores"), "got:\n{screen}");
+    assert!(screen.contains(super::REPLY_KEYS), "got:\n{screen}");
+    assert!(dialog.offers_always());
+}
+
+/// A file that raised the ask is named on the dialog.
+#[test]
+fn a_dialog_names_the_file_that_asked() {
+    let dialog = permission().with_asker(Some("ganja.toml".to_owned()));
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(screen.contains("asked by ganja.toml"), "got:\n{screen}");
+}
+
+/// When the dialog runs short, the list of what "always" stores gives way
+/// before the call being asked about: the rules it leaves out are counted,
+/// and the call's preview stays whole.
+#[test]
+fn a_long_list_of_stored_rules_gives_way_before_the_call() {
+    let rules = (0..12).map(|index| learned("shell", &format!("command{index} *"))).collect();
+    let dialog = permission().with_always(Always::from_learned(rules));
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(screen.contains("\"command\": \"cargo test\""), "got:\n{screen}");
+    assert!(screen.contains("rules not shown"), "got:\n{screen}");
+    assert!(!screen.contains("lines not shown"), "got:\n{screen}");
+    assert!(screen.contains(super::REPLY_KEYS), "got:\n{screen}");
 }

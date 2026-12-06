@@ -1,0 +1,53 @@
+---
+source: crates/ganja-tui/src/app_tests.rs
+expression: "format!(\"{inert}\\n\\n{not_inert}\")"
+---
+                                                                                
+  ┌ permission ──────────────────────────────────────────────────────────────┐  
+  │tool: shell                                                               │  
+  │cargo test                                                                │  
+  │                                                                          │  
+  │"always" stores:                                                          │  
+  │  shell cargo test *                                                      │  
+  │                                                                          │  
+  │{                                                                         │  
+  │  "command": "cargo test"                                                 │  
+  │}                                                                         │  
+  │                                                                          │  
+  │[y] allow once   [a] always allow   [n]/[Esc] reject                      │  
+  │                                                                          │  
+  │                                                                          │  
+  │                                                                          │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+┌ message ─────────────────────────────────────────────────────────────────────┐
+│ Ask ganja something...                                                       │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+waiting on permission                                                           
+
+                                                                                
+  ┌ permission ──────────────────────────────────────────────────────────────┐  
+  │tool: shell                                                               │  
+  │cargo test $FLAGS                                                         │  
+  │                                                                          │  
+  │nothing will be remembered, so "always" is not offered                    │  
+  │                                                                          │  
+  │{                                                                         │  
+  │  "command": "cargo test $FLAGS"                                          │  
+  │}                                                                         │  
+  │                                                                          │  
+  │[y] allow once   [n]/[Esc] reject                                         │  
+  │                                                                          │  
+  │                                                                          │  
+  │                                                                          │  
+  │                                                                          │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+┌ message ─────────────────────────────────────────────────────────────────────┐
+│ Ask ganja something...                                                       │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+waiting on permission

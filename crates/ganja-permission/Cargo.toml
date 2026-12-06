@@ -12,6 +12,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
 # Resolves the data directory a stored answer lands under on every platform,
 # macOS included, which is where upstream keeps its own there.
 etcetera.workspace = true

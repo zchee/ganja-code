@@ -96,6 +96,10 @@ ganja-tui = { path = "crates/ganja-tui" }
 # links nothing of the sealed leaf.
 
 anyhow = "1.0.105"
+# Pin the parser and grammar together: permission checks depend on the byte
+# ranges and node kinds each command receives. Both compile C at build time.
+tree-sitter = "=0.27.2"
+tree-sitter-bash = "=0.25.1"
 # Clipboard read and write through each platform's native surface.
 # `image-data` decodes a clipboard image to raw RGBA pixels: the protocol has
 # carried binary attachments since P8, so a paste that finds no text can now

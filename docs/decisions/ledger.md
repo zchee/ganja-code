@@ -1332,3 +1332,64 @@ A pending permission keeps the `asker` and `learned` fields of **D595** in the
 list `GET /permission` returns and across journal replay. An absent `asker` and
 empty `learned` leave the response bytes unchanged. The typed client reads
 these as `None` and an empty list when an older server omits them.
+
+## D597 — shell commands are judged one parsed command at a time by text and by dequoted words, ask unless provably inert, and the dialog shows what "always" stores (2026-12-07)
+
+Crates: ganja-permission, ganja-core, ganja-tui, ganja-cli
+Amends: D595 and the rules naming a stored shell answer and keeping two gates in `ganja-permission.md` and `root.md`
+
+A shell call is parsed with tree-sitter-bash. Every judged command contributes
+its source text, and every text must be allowed: every simple command the
+parse reaches, however nested, except a literal directory move, so a call made
+only of directory moves is left to the location gate. Deny and ask rules are
+also matched against each command's words after quote removal, against zsh's
+reading of a locale-quoted word beside bash's, and against each suffix after a
+listed wrapper (`env`, `sudo`, `doas`, `nohup`, `nice`, `ionice`, `time`,
+`timeout`, `stdbuf`, `xargs`, `command`, `builtin`, `exec`, `noglob`,
+`nocorrect`, `-`) that starts at a word that is neither an option nor an
+assignment. Those readings can only refuse or ask, and they are consulted at
+each rule's own place in the order, so a later rule allowing a command's text
+still wins. A descriptor redirect such as `2>&1` no longer splits a command.
+
+A call that is not provably inert asks whatever rule would allow it, and
+"always" stores nothing for it. Expansions, unquoted globs, word-initial `=`,
+word-initial `~` not followed by `/`, leading assignments, wrappers, inline
+programs, every builtin and reserved word of either shell classed as not
+inert, a parse error, and a redirect on a subshell or group all make a call
+not inert. Commands recovered from a parse with errors are still matched
+against deny rules. A locale-quoted word (`$"…"`) is not inert, and both shell
+readings are matched. Under bypass or `--auto` an ask is answered once, so
+only a deny rule stops a command there.
+
+"Always" stores `<name> *` from an inert command; ganja's `mcp`, `config`,
+`plugin` and `auth` subcommands keep their verb. Options are tokens when a
+rule is named, so an option before a ganja subcommand names the rule in place
+of the subcommand. When only the location gate asked, "always" stores
+directory rules only. The location gate places redirection targets of every
+command, path arguments and `--option=value` values of commands that name
+files, and absolute, `~`-led or `..` arguments and option values of any
+command. A top-level `cd`, `chdir` or `pushd` with one operand adds a base,
+since a move can fail: a later relative path is placed from the old and the
+new directory. `popd` is a directory move like `cd`, and any other move,
+`popd` included, makes a later relative path ask.
+
+The first load of a store holding a shell answer for a command that is not
+inert logs one warning per rule, naming the store and the pattern, and `ganja
+run`, `ganja serve` and the TUI launch print the same lines on stderr before
+anything takes the terminal. The load that creates
+`permissions.json.view-reported` beside the store is the one that reports, so
+when the marker can be created at most one load reports. A store with nothing
+to report gets no marker.
+
+`PermissionRequested.learned` carries what "always" would store. The engine's
+dialog lists those rules, or says nothing will be remembered and offers no
+"always"; it names the file whose rule asked. A dialog relayed from a teammate
+shows the rules only when the teammate sent them; without them it keeps
+"always" and says nothing about what is stored. A spawn dialog offers no
+"always".
+
+Deny rules do not reach a command whose name an expansion produces (it asks,
+but runs under bypass), programs inside strings handed to `eval`, `-c` or an
+interpreter, programs another program starts, unlisted wrappers, or names
+redefined through shell state. The tests run bash and zsh; a host whose
+default shell is `/bin/sh` is covered by neither.

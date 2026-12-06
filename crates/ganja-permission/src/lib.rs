@@ -18,6 +18,7 @@
 pub mod child_process;
 pub mod permission;
 pub mod project;
+mod shell_syntax;
 
 // The inner module's name is load-bearing for `ganja-core`'s facade —
 // `ganja_core::permission` must keep resolving — so the

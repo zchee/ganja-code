@@ -144,6 +144,10 @@ pub(crate) async fn assemble(
     tools = tools.with(Arc::new(ganja_core::tool::skill::SkillTool::over(skill_roots.clone())));
 
     let mut permissions = ganja_permission::Permissions::load(cwd);
+    // Nothing has taken the terminal yet, so the one-time report of stored
+    // shell answers that no longer apply is printed here as well as logged.
+    // A stderr that cannot be written to loses only this copy of the report.
+    let _ = permissions.write_unmatchable(&mut std::io::stderr());
     permissions.set_project_layer(Arc::clone(&config.project_layer), agents.default_agent());
     let mut engine = Engine::persistent(
         selection.provider,
