@@ -15,6 +15,9 @@ use ganja_testkit::LogCapture;
 use serde_json::json;
 use tempfile::TempDir;
 
+/// The marker a store that reported gets beside it.
+const MARKER: &str = "permissions.json.view-reported";
+
 #[test]
 fn stored_rules_the_new_view_cannot_match_are_reported_once() {
     // SAFETY: nothing else runs yet — this is the only test in this binary, and
@@ -52,6 +55,23 @@ fn stored_rules_the_new_view_cannot_match_are_reported_once() {
         "the warning names the store:\n{first}"
     );
 
+    assert!(store.with_file_name(MARKER).exists(), "a store that reported is marked");
     drop(Permissions::load(workspace.path()));
     assert_eq!(capture.logged(), first, "the second load reports nothing");
+
+    // A store holding nothing to report gets no warning and no marker, and an
+    // answer stored from here on is one the view can apply, so it is never
+    // reported either.
+    let other = TempDir::new().expect("a temporary directory is creatable");
+    fs::create_dir(other.path().join(".git")).expect("the fixture repository is creatable");
+    let mut permissions = Permissions::load(other.path());
+    let decision = permissions.gate("bash", &json!({ "command": "printf a" }));
+    permissions.remember(&decision);
+    drop(permissions);
+    drop(Permissions::load(other.path()));
+    let other_store =
+        Project::resolve(other.path()).data_dir().expect("the data directory resolves").join(FILE);
+    assert!(other_store.exists(), "the answer was stored");
+    assert!(!other_store.with_file_name(MARKER).exists(), "nothing reported, nothing marked");
+    assert_eq!(capture.logged(), first, "a store with nothing to report says nothing");
 }
