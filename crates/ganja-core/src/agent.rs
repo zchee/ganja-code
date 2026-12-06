@@ -864,6 +864,14 @@ fn definition_dirs(root: &Path) -> Vec<PathBuf> {
     crate::config::home_dirs(root, AGENTS_SUBDIR)
 }
 
+/// Names supplied by valid agent files in the user's config home.
+pub(crate) fn config_home_agent_names() -> impl Iterator<Item = String> {
+    crate::config::config_home()
+        .into_iter()
+        .flat_map(|home| definitions_in(&home.join(AGENTS_SUBDIR)))
+        .map(|definition| definition.name)
+}
+
 /// The definitions one directory holds, in file-name order, with the
 /// unreadable and the malformed skipped by name.
 ///
