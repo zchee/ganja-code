@@ -222,8 +222,7 @@ fn naming_a_project_file_explicitly_does_not_trust_its_commands() {
     let cwd = std::env::current_dir().expect("isolated directory");
     let root = cwd.join("checkout");
     fs::create_dir_all(root.join(".git")).expect("checkout marker");
-    // The policy source exposes the loader's tier choice without running any command.
-    let contents = "cross_session_inbound = 'refuse'\n";
+    let contents = "cross_session_inbound = 'refuse'\n[[hooks.UserPromptSubmit]]\nhooks = [{ type = 'command', command = 'unused-test-hook' }]\n";
     let discovered = root.join("ganja.toml");
     fs::write(&discovered, contents).expect("discovered config");
     fs::write(root.join("extra.toml"), contents).expect("explicit config under checkout");
@@ -241,12 +240,28 @@ fn naming_a_project_file_explicitly_does_not_trust_its_commands() {
         let options =
             ganja_core::Overrides { config_file: Some(file.clone()), ..Default::default() };
         let config = ganja_core::Config::load_with(&root, &options).expect("config loads");
+        assert!(config.hooks.is_empty(), "project hooks installed for {file:?}");
+        assert!(
+            config.disabled_project_entries.iter().any(|(path, key)| {
+                key == "hooks"
+                    && same_file::is_same_file(path, &file).expect("compare hook sources")
+            }),
+            "missing hook notice for {file:?}"
+        );
         if config.cross_session_inbound_source != Some(ganja_core::protocol::PolicySource::Project)
         {
             wrong_sources.push((file, config.cross_session_inbound_source));
         }
     }
     assert!(wrong_sources.is_empty(), "expected the project tier: {wrong_sources:?}");
+
+    let trusted = cwd.join("trusted.toml");
+    fs::write(&trusted, contents).expect("independent config outside checkout");
+    let options =
+        ganja_core::Overrides { config_file: Some(trusted.clone()), ..Default::default() };
+    let config = ganja_core::Config::load_with(&root, &options).expect("trusted control loads");
+    assert_eq!(config.hooks["UserPromptSubmit"].len(), 1);
+    assert!(!config.disabled_project_entries.contains(&(trusted, "hooks".into())));
 }
 
 #[test]
