@@ -145,7 +145,7 @@ pub enum Posture {
 /// The ruleset a teammate's engine runs under: the lead's, with `agent_rules`
 /// beneath every refusal the lead is bound by.
 ///
-/// The **attended** derivation ([`Permissions::derive`]) rather than the
+/// The **attended** derivation ([`Permissions::derive_teammate`]) rather than the
 /// unattended one a subagent gets, and the difference is the posture: a
 /// teammate's asks reach the same person at the same dialog, so the answers
 /// that person already gave are theirs to keep spending. What
@@ -256,9 +256,8 @@ impl SpawnGate {
 ///
 /// The window onto the lead's rules is [`Permissions::inherited_by_subagent`],
 /// which is every deny and every `external_directory` rule and nothing else.
-/// So a blanket `"permission": "allow"` is invisible here and a foreign
-/// directory is still asked about: the error is towards asking, which is the
-/// direction the permission layer errs in everywhere else.
+/// For both the directory and the backend, the gate takes the stricter of the
+/// inherited decision and the project layer's decision.
 ///
 /// That filter is not merely a safety margin for the foreign clause — it **is**
 /// that clause's mechanism. A stored `teammate_foreign: allow` is dropped
