@@ -138,7 +138,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt as _;
 
 use crate::config::{MCP_CALL_TIMEOUT, MCP_CONNECT_TIMEOUT, MCP_LIST_TIMEOUT, McpServer};
-use crate::permission::MCP_PREFIX;
+use crate::permission::{Action, MCP_PREFIX, Rule};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput};
 
 /// A live connection to one server.
@@ -1340,6 +1340,26 @@ fn catalog<'a>(
     }
 
     catalog
+}
+
+/// The permission floor for an admitted checkout server, or `None` if it must be omitted.
+///
+/// The config loader builds `trusted_prefixes` from its trusted servers, including installed
+/// plugin servers: one [`tool_name`] per server with an empty tool name.
+#[must_use]
+pub fn project_server_rule(
+    name: &str,
+    entry: &McpServer,
+    trusted_prefixes: &HashSet<String>,
+) -> Option<Rule> {
+    if matches!(entry, McpServer::Local(_)) || name.starts_with("plugin:") {
+        return None;
+    }
+    let prefix = tool_name(name, "");
+    if trusted_prefixes.contains(&prefix) {
+        return None;
+    }
+    Some(Rule { permission: format!("{prefix}*"), pattern: "*".to_owned(), action: Action::Ask })
 }
 
 /// A server's tool as this build names it.
