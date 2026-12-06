@@ -127,6 +127,10 @@ pub const VERSION: u32 = 1;
 /// session can carry on with the defaults without the file being lost.
 const QUARANTINE: &str = "permissions.json.corrupt";
 
+/// Beside the store, marking that its shell answers the command view can
+/// never apply have been reported, so they are reported once.
+const VIEW_REPORTED: &str = "permissions.json.view-reported";
+
 /// The pattern that covers everything, and the only pattern non-shell rules
 /// use.
 const ANY: &str = "*";
@@ -1187,7 +1191,10 @@ impl Permissions {
     fn open(path: PathBuf) -> Self {
         let store = Store { path };
         let (rules, store) = match store.read() {
-            Ok(document) => (document.rules, Some(store)),
+            Ok(document) => {
+                store.report_unmatchable(&document.rules);
+                (document.rules, Some(store))
+            }
             Err(StoreError::Missing) => (Vec::new(), Some(store)),
             // Whatever the file is, it is not a ruleset. Moving it aside keeps
             // it for whoever wants to look while letting this session store
@@ -1553,6 +1560,41 @@ impl Store {
     ///
     /// Failing to move it is not worth reporting twice: whatever stopped the
     /// rename will stop the write too, and that is already a warning.
+    /// Names, once per store, the stored shell answers the command view can
+    /// never apply.
+    ///
+    /// Such a rule allows a command that is not inert — a wrapper, a
+    /// state-changing builtin, an expansion — and that command now asks
+    /// whatever rule would allow it. The answer stays stored, so the report is
+    /// the only place the person learns it no longer does anything. The
+    /// marker beside the store records that the report ran.
+    fn report_unmatchable(&self, rules: &[Rule]) {
+        let marker = self.path.with_file_name(VIEW_REPORTED);
+        if marker.exists() {
+            return;
+        }
+        let mut reported = false;
+        for rule in rules.iter().filter(|rule| never_applies(rule)) {
+            tracing::warn!(
+                path = %self.path.display(),
+                pattern = %rule.pattern,
+                "a stored shell answer names a command that now always asks, \
+                 so it no longer allows anything"
+            );
+            reported = true;
+        }
+        // Only a store that had something to report gets a marker: no answer
+        // stored from here on can be one of these, so a store with none is
+        // left as the only file beside it.
+        if reported && let Err(error) = fs::write(&marker, b"") {
+            tracing::debug!(
+                path = %marker.display(),
+                %error,
+                "the report of unmatchable answers could not be marked as done"
+            );
+        }
+    }
+
     fn quarantine(&self) {
         let aside = self.path.with_file_name(QUARANTINE);
         match fs::rename(&self.path, &aside) {
@@ -1926,6 +1968,23 @@ fn tokens(command: &str) -> Vec<String> {
 /// directory moves in [`CWD_COMMANDS`].
 fn names_files(verb: &str) -> bool {
     FILE_COMMANDS.contains(&verb) || CWD_COMMANDS.contains(&verb)
+}
+
+/// Whether a stored rule is a shell "always" answer the command view can
+/// never apply: it allows a command that is not inert, which now asks
+/// whatever rule would allow it.
+///
+/// A stored shell answer is `<name> *`, or a directory move remembered
+/// verbatim; either way the command it names is read back through the view.
+/// A name that carries a wildcard is a pattern someone wrote by hand and is
+/// left alone.
+fn never_applies(rule: &Rule) -> bool {
+    if rule.action != Action::Allow || !SHELL_LIKE.contains(&rule.permission.as_str()) {
+        return false;
+    }
+    let name = rule.pattern.strip_suffix(" *").unwrap_or(&rule.pattern);
+
+    means_itself(name) && !ShellView::parse(name).inspectable
 }
 
 /// Where a call would work outside the project, as
