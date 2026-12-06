@@ -666,10 +666,17 @@ pub struct CallDecision {
     /// What an "always" answer would leave behind — a subset of `directories`
     /// (see [`means_itself`]) plus the tool's own rules.
     ///
-    /// Not public, and not for anyone but [`Permissions::remember`]: it is the
-    /// one part of a decision that is an instruction rather than a fact, and a
-    /// forged one would store rules nobody was shown.
+    /// Kept private so a consumer can disclose the rules but cannot change
+    /// what [`Permissions::remember`] will store after the person answers.
     learned: Vec<Rule>,
+}
+
+impl CallDecision {
+    /// The rules an “always” answer would remember for this decision.
+    #[must_use]
+    pub fn learned(&self) -> &[Rule] {
+        &self.learned
+    }
 }
 
 /// Rules supplied by checkout files, kept apart from trusted and stored rules.
@@ -1065,10 +1072,11 @@ impl Permissions {
     /// second derivation free to disagree with the one the dialog disclosed —
     /// storing something other than what the person was shown agreeing to.
     pub fn remember(&mut self, decision: &CallDecision) {
-        if decision.learned.is_empty() {
+        let learned = decision.learned();
+        if learned.is_empty() {
             return;
         }
-        for rule in &decision.learned {
+        for rule in learned {
             if !self.rules.contains(rule) {
                 self.rules.push(rule.clone());
             }
@@ -1077,7 +1085,7 @@ impl Permissions {
         let Some(store) = &self.store else {
             return;
         };
-        if let Err(error) = store.remember(&decision.learned) {
+        if let Err(error) = store.remember(learned) {
             tracing::warn!(
                 path = %store.path.display(),
                 %error,

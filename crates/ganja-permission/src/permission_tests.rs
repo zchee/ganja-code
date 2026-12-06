@@ -25,7 +25,7 @@ fn a_project_layer_ask_stores_nothing_on_always() {
     let request = set.gate("read", &args);
     assert_eq!(request.action, Decision::Ask);
     assert_eq!(request.asker.as_deref(), Some(source));
-    assert!(request.learned.is_empty());
+    assert!(request.learned().is_empty());
     set.remember(&request);
     assert!(set.rules.is_empty());
     assert_eq!(set.gate("read", &args).action, Decision::Ask);
