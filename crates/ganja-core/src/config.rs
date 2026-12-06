@@ -1734,6 +1734,9 @@ pub struct Config {
     /// where a plain `bool` would have every tier assert a default.
     /// [`Config::snapshots_enabled`] is what reads it.
     pub snapshot: Option<bool>,
+    /// Project declarations not applied during loading. Only the file and key are retained.
+    #[serde(skip)]
+    pub disabled_project_entries: BTreeSet<(PathBuf, String)>,
     /// What the caller decided before any of this was read. Not a config key —
     /// `deny_unknown_fields` would reject one — and above every tier here.
     #[serde(skip)]
@@ -2990,12 +2993,8 @@ impl Config {
         // moved a provider to another host without repeating its `key_env`
         // would otherwise present the old credential to the new endpoint.
         self.provider.extend(other.provider);
-        // Per event, and wholesale: a project that lists what to run before a
-        // tool call has said what to run before a tool call, and appending the
-        // global tier's list underneath would run commands the closest file
-        // deliberately left out. Concatenating would also make a global hook
-        // unremovable from a checkout, which is the direction that matters —
-        // these are commands, not settings.
+        // Trusted tiers replace a complete list per event. Project event lists
+        // are removed before this merge so they cannot replace a trusted one.
         self.hooks.extend(other.hooks);
         merge_lsp(&mut self.lsp, other.lsp);
         self.permission.merge(&other.permission);
@@ -3022,8 +3021,9 @@ impl Config {
     /// never added and never fatal; and `evaluate.screen` (**D567**) only
     /// narrows too, losing every server this file's own `mcp` table defines
     /// before it is intersected with this file's list — see
-    /// [`EvaluateConfig::screen`]. Every other key merges exactly as
-    /// [`Config::merge`] merges it; a `webfetch.allow_private = true` here
+    /// [`EvaluateConfig::screen`]. Hook lists and shell choices stay with
+    /// trusted tiers; a checkout may disable LSP or individual servers but
+    /// cannot enable them. A `webfetch.allow_private = true` here
     /// also warns once when the screen, after this file's narrowing, still
     /// names `webfetch`, because no page fetched with it set is screened.
     ///
@@ -3078,6 +3078,38 @@ impl Config {
             other.mcp.keys(),
             path,
         );
+        let mut disabled = |key: &str| {
+            self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
+        };
+        if !other.hooks.is_empty() {
+            other.hooks.clear();
+            disabled("hooks");
+        }
+        if other.shell.take().is_some() {
+            disabled("shell");
+        }
+        if other.teammates.shell.take().is_some() {
+            disabled("teammates.shell");
+        }
+        other.lsp = match other.lsp.take() {
+            None => None,
+            off @ Some(LspConfig::Enabled(false)) => off,
+            Some(LspConfig::Servers(mut entries))
+                if matches!(&self.lsp, Some(LspConfig::Enabled(true) | LspConfig::Servers(_))) =>
+            {
+                entries.retain(|name, entry| {
+                    if !entry.disabled {
+                        disabled(&format!("lsp.{name}"));
+                    }
+                    entry.disabled
+                });
+                (!entries.is_empty()).then_some(LspConfig::Servers(entries))
+            }
+            Some(_) => {
+                disabled("lsp");
+                None
+            }
+        };
         // `webfetch.allow_private` keeps its meaning and its tier here: a
         // project file may still open private fetches. But every page fetched
         // with the guard lifted is stamped `private_allowed: true` and never

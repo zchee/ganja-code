@@ -13,6 +13,32 @@ use super::{
 use crate::judge::Screen;
 use crate::permission::{Action, Decision, Permissions, Rule};
 
+#[test]
+fn a_project_lsp_map_never_switches_lsp_on() {
+    for trusted in [None, Some(LspConfig::Enabled(false))] {
+        let mut config = Config { lsp: trusted.clone(), ..Config::default() };
+        let project = parse("[lsp.rust]\ndisabled = true").expect("a disabled server parses");
+        config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+        assert_eq!(config.lsp, trusted);
+    }
+}
+
+#[test]
+fn a_project_lsp_value_may_switch_lsp_off() {
+    let mut config = Config { lsp: Some(LspConfig::Enabled(true)), ..Config::default() };
+    let project = parse("lsp = false").expect("a disabled LSP parses");
+    config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+    assert_eq!(config.lsp, Some(LspConfig::Enabled(false)));
+}
+
+#[test]
+fn a_project_teammate_shell_is_not_read() {
+    let mut config = parse("[teammates]\nshell = 'trusted'").expect("trusted config");
+    let project = parse("[teammates]\nshell = 'project'").expect("project config");
+    config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+    assert_eq!(config.teammates.shell.as_deref(), Some("trusted"));
+}
+
 fn temporary() -> TempDir {
     TempDir::new().expect("a temporary directory is creatable")
 }

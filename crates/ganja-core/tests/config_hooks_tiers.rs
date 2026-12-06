@@ -1,19 +1,4 @@
-//! Both tiers write hooks: the project's list replaces the global one **for
-//! that event**, and leaves the events it said nothing about alone.
-//!
-//! The third of the three tier binaries; see `config_hooks_global.rs` for why
-//! they are three.
-//!
-//! The rule is the `mcp` arm's, applied for a reason of its own: these are
-//! commands. Concatenating would make a hook written in somebody's home
-//! directory unremovable from a checkout — a project that lists what to run
-//! before a tool call would still be running the global one underneath it, with
-//! nothing it could write to stop that.
-//!
-//! Both tiers are one file name in one format, which is what makes this a
-//! test about tiers rather than about spellings: the global home and the
-//! checkout each hold a `ganja.toml`, and which one decides is the only thing
-//! under test.
+//! Hook lists from the config home are independent of the project's event lists.
 
 use std::{env, fs};
 
@@ -31,7 +16,7 @@ fn only_command(groups: &[ganja_core::config::HookMatcher]) -> &str {
 }
 
 #[test]
-fn a_project_hook_replaces_the_global_one_for_its_own_event_only() {
+fn a_project_file_cannot_empty_a_trusted_hook_list() {
     let home = tempfile::tempdir().expect("a temporary directory");
     let global = home.path().join("global");
     let project = home.path().join("project");
@@ -54,14 +39,8 @@ fn a_project_hook_replaces_the_global_one_for_its_own_event_only() {
         "#,
     )
     .expect("the fixture file is writable");
-    fs::write(
-        project.join("ganja.toml"),
-        r#"
-          [[hooks.PreToolUse]]
-          hooks = [{ type = "command", command = "project-pre" }]
-        "#,
-    )
-    .expect("the fixture file is writable");
+    fs::write(project.join("ganja.toml"), "[hooks]\nPreToolUse = []\n")
+        .expect("the fixture file is writable");
 
     // SAFETY: this binary holds one test, so nothing else in the process is
     // reading the environment while it is being written.
@@ -75,8 +54,8 @@ fn a_project_hook_replaces_the_global_one_for_its_own_event_only() {
 
     assert_eq!(
         only_command(&config.hooks[HookEvent::PreToolUse.name()]),
-        "project-pre",
-        "the closest tier's list is the list, not an addition to the one above it"
+        "global-pre",
+        "the trusted list remains installed even when the project lists no handlers"
     );
     assert_eq!(
         only_command(&config.hooks[HookEvent::SessionEnd.name()]),
