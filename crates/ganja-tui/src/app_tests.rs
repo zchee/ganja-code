@@ -13273,9 +13273,15 @@ async fn a_loosening_frame_asks_the_pane_person() {
             from: "team-lead".to_owned(),
         }),
     );
-    app.handle(AppEvent::Tick).await.expect("receive the mode request");
-    assert_eq!(app.queued_permissions.len(), 1);
     app = app.with_yolo(true);
+    app.handle(AppEvent::Tick).await.expect("receive the mode request under auto");
+    assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
+    assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
     app.handle(AppEvent::Tick).await.expect("auto cannot answer the local confirmation");
     app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE)).await.expect("reject the first ask");
     assert_eq!(answered.await, Ok(PermissionReply::Reject));
@@ -13416,10 +13422,19 @@ async fn an_attended_lead_allow_rule_does_not_answer_a_teammate_ask() {
 async fn the_person_door_refuses_a_consent_frame_with_a_person_sentence() {
     let directory = temporary();
     let (mut app, registry, _events) = leading(&directory).await;
+    registry_holds_w1(&mut app, &registry).await;
     let member = ganja_core::team::MemberName::parse("w1").expect("valid member");
     let inbox = registry.root().inbox_path(registry.team(), &member);
-    crate::member::write(&inbox, "team-lead", "previous message");
-    let before = fs::read(&inbox).expect("fixture inbox exists");
+    // The member removes its own spawn prompt. Compare only after that independent write.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::member::held(&inbox).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member consumed its seed");
+    assert!(registry.view().members.iter().any(|entry| entry.name == "w1" && !entry.is_lead));
+    let before = fs::read(&inbox).expect("the member's inbox exists");
     let text = serde_json::to_string(&ganja_protocol::team::Frame::ModeSetRequest(
         ganja_protocol::team::ModeSetRequest { mode: "default".into(), from: "team-lead".into() },
     ))
