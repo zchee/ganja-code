@@ -2225,3 +2225,16 @@ fn readings_keep_the_order_the_rules_were_written_in() {
     let deny_list = shell_rules(&[("*", Action::Allow), ("printf *", Action::Deny)]);
     assert_eq!(deny_list.gate("shell", &shell("'printf' a")).action, Decision::Deny);
 }
+
+/// Options are tokens like any other when a command is named, so an option
+/// written before a `ganja` subcommand names the remembered rule in place of
+/// the subcommand, as it does for every entry of the arity table.
+#[test]
+fn an_option_before_a_ganja_subcommand_names_the_rule() {
+    let decision = memory().gate("shell", &shell("ganja --config other.toml mcp add stub"));
+
+    assert_eq!(
+        decision.learned().iter().map(|rule| rule.pattern.as_str()).collect::<Vec<_>>(),
+        ["ganja --config *"]
+    );
+}
