@@ -142,15 +142,45 @@ fn plant(path: &Path, text: &str) {
 
 #[test]
 fn a_project_local_mcp_server_is_not_started() {
+    const OBSERVER: &str = "GANJA_TEST_MCP_START_OBSERVER";
+    const OBSERVER_MODE: &str = "--skip=mcp-observer-mode";
+    if std::env::args_os().any(|arg| arg == OBSERVER_MODE) {
+        let marker = std::env::var_os(OBSERVER).expect("observer started by fixture");
+        fs::File::create_new(marker).expect("record the fixture process start");
+        return;
+    }
     let home = Home::new();
-    plant(&home.project_config(), "[mcp.x]\ntype = 'local'\ncommand = ['./absent-program']\n");
-    let output = home.ganja().args(["mcp", "list"]).assert().success().get_output().stdout.clone();
+    let marker = home.directory.path().join("mcp-start-observation");
+    let observer = std::env::current_exe().expect("test observer executable");
+    let entry = format!(
+        "[mcp.x]\ntype = 'local'\ncommand = {}\n",
+        json!([observer, "--exact", "a_project_local_mcp_server_is_not_started", OBSERVER_MODE])
+    );
+    plant(&home.project_config(), &entry);
+    let output = home
+        .ganja()
+        .env(OBSERVER, &marker)
+        .args(["mcp", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     let listing = String::from_utf8(output).expect("UTF-8 listing");
     assert!(
         listing.lines().any(|line| line.split_whitespace().take(2).eq(["x", "disabled"])),
         "{listing}"
     );
-    assert!(!listing.contains("absent-program"), "a disabled row shows no entry values");
+    assert!(
+        !listing.contains(observer.to_str().expect("fixture path")),
+        "a disabled row shows no entry values"
+    );
+    assert!(!marker.try_exists().expect("inspect project start record"));
+
+    fs::remove_file(home.project_config()).expect("remove project entry");
+    plant(&home.global_config(), &entry);
+    home.ganja().env(OBSERVER, &marker).args(["mcp", "list"]).assert().success();
+    assert!(marker.is_file(), "the same local entry starts from the trusted config home");
 }
 
 #[test]
