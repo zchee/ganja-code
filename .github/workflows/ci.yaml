@@ -76,6 +76,11 @@ jobs:
         with:
           tool: nextest
 
+      # The shell differential test compares bash and zsh; macOS already ships both.
+      - name: install zsh
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
+
       # The pane suites (ganja-teammate-local's teammate_pane_* and shim_tui, ganja-cli's
       # teammate_* and pane_lead consumers) and the tmux crate's own
       # hard-fail live suite drive a real tmux server, so CI has to provide
