@@ -88,6 +88,7 @@ reqwest.workspace = true
 # a second hand-rolled JSON-RPC client: the workspace declaration carries the
 # stdio and streamable-HTTP transports this module connects over.
 rmcp.workspace = true
+same-file.workspace = true
 # The one secret this crate's own code reads rather than only tests: an MCP
 # server's stored OAuth access token, exposed once to build the `Authorization:
 # Bearer` header `mcp.rs`'s dial sends. Every other credential stays inside

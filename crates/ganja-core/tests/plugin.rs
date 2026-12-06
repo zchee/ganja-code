@@ -74,8 +74,7 @@ fn plant_marketplace(market: &Path) {
         &format!("{plugin}/skills/greeter/SKILL.md"),
         "---\nname: greeter\ndescription: greets\n---\nSay hello.\n",
     );
-    // Two commands: `brief` is the one that arrives, `taken` collides with the
-    // namespaced key the project config spells out for itself and must lose.
+    // Both commands belong to the plugin, even when a project uses the same key.
     plant(
         market,
         &format!("{plugin}/commands/brief.md"),
@@ -106,14 +105,13 @@ fn plant_marketplace(market: &Path) {
     );
 }
 
-/// The project whose config the loader reads: a hook on the same event the
-/// plugin hooks, an agent and an LSP server with the plugin's names, and a
-/// skills path of its own — every collision the merge table decides.
-fn plant_project(project: &Path) {
+/// Trusted hooks, agents and language servers collide with plugin entries;
+/// the checkout supplies a skills path and a command in the plugin namespace.
+fn plant_project(project: &Path, config_home: &Path) {
     fs::create_dir_all(project.join(".git")).expect("the fixture repository is creatable");
     fs::create_dir_all(project.join("own-skills")).expect("the fixture tree is creatable");
     plant(
-        project,
+        config_home,
         "ganja.toml",
         r#"
           [[hooks.PreToolUse]]
@@ -122,12 +120,17 @@ fn plant_project(project: &Path) {
           [agent.reviewer]
           description = "the config's reviewer"
 
-          [command."full:taken"]
-          template = "the config's version"
-
           [lsp.go]
           command = ["config-gopls"]
           extensions = [".go"]
+        "#,
+    );
+    plant(
+        project,
+        "ganja.toml",
+        r#"
+          [command."full:taken"]
+          template = "the config's version"
 
           [skills]
           paths = ["./own-skills"]
@@ -163,11 +166,17 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     let market = home.path().join("market");
     plant_marketplace(&market);
     let project = home.path().join("project");
-    plant_project(&project);
+    plant_project(&project, &config_home);
 
     // Before anything is installed, the loader serves exactly the config.
     let bare = Config::load(&project).expect("the project config loads");
     assert_eq!(bare.hooks["PreToolUse"].len(), 1);
+    assert!(!bare.command.contains_key("full:taken"));
+    assert!(
+        bare.disabled_project_entries
+            .iter()
+            .any(|(file, key)| file.ends_with("ganja.toml") && key == "command.full:taken")
+    );
     assert!(!bare.mcp.keys().any(|key| key.starts_with("plugin:")));
 
     // The store the loader will discover is the one under the config home —
@@ -209,8 +218,7 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
         loaded.skills.paths[1]
     );
 
-    // Commands arrive namespaced `<plugin>:<name>`, Claude's own spelling —
-    // and the one the config spelled for itself is the config's.
+    // Commands arrive under the plugin namespace, including the name the project also used.
     let brief = &loaded.command["full:brief"];
     assert_eq!(brief.template, "brief me on $ARGUMENTS\n");
     assert_eq!(
@@ -219,8 +227,8 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
         "the file loader's own palette line, not a second parser's"
     );
     assert_eq!(
-        loaded.command["full:taken"].template, "the config's version",
-        "explicit config wins the collision"
+        loaded.command["full:taken"].template, "the plugin's version\n",
+        "the checkout does not replace a plugin command"
     );
 
     // …and they are commands, not just config keys: the roster a session runs
@@ -231,8 +239,8 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
         "brief me on $ARGUMENTS\n"
     );
     assert_eq!(
-        commands.get("full:taken").expect("the collided name is still a command").template,
-        "the config's version"
+        commands.get("full:taken").expect("the plugin command is in the roster").template,
+        "the plugin's version\n"
     );
 
     // Agents merge per key: the config-declared `reviewer` wins its name,
@@ -292,7 +300,6 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     for (what, named) in [
         ("the config already defines this agent", r#"agent="reviewer""#),
         ("the config already configures this lsp server", r#"server="go""#),
-        ("the config already declares this command", r#"command="full:taken""#),
     ] {
         assert!(
             logged.contains(what) && logged.contains(named),
@@ -318,8 +325,8 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     assert_eq!(disabled.skills.paths, vec!["./own-skills".to_owned()]);
     assert!(!disabled.command.contains_key("full:brief"));
     assert!(
-        disabled.command.contains_key("full:taken"),
-        "the config's own entry was never the plugin's to withdraw"
+        !disabled.command.contains_key("full:taken"),
+        "the disabled plugin supplies neither command"
     );
     assert!(!disabled.agent.contains_key("helper"));
     let Some(LspConfig::Servers(lsp)) = &disabled.lsp else {

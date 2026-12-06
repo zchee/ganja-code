@@ -11,10 +11,173 @@ use ganja_core::tool::Registry;
 use ganja_testkit::{RecorderTool, ScriptedProvider, drain_answering, prompt, says, tool_call};
 use serde_json::json;
 
+/// Run each config reader with private homes without mutating a shared process environment.
+fn isolated(test: &str) -> bool {
+    const CHILD: &str = "GANJA_TEST_PROJECT_TIER_CASE";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+    let home = tempfile::tempdir().expect("temporary home");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", test, "--nocapture"])
+        .current_dir(home.path())
+        .env(CHILD, test)
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env(ganja_core::config::CONFIG_HOME_ENV, home.path().join("config"))
+        .env_remove(ganja_core::config::CONFIG_ENV)
+        .status()
+        .expect("start isolated test");
+    assert!(status.success(), "{test} failed in its isolated process: {status}");
+    false
+}
+
+#[test]
+fn naming_a_project_file_explicitly_does_not_trust_its_commands() {
+    if !isolated("naming_a_project_file_explicitly_does_not_trust_its_commands") {
+        return;
+    }
+    let cwd = std::env::current_dir().expect("isolated directory");
+    let root = cwd.join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("checkout marker");
+    // The policy source exposes the loader's tier choice without running any command.
+    let contents = "cross_session_inbound = 'refuse'\n";
+    let discovered = root.join("ganja.toml");
+    fs::write(&discovered, contents).expect("discovered config");
+    fs::write(root.join("extra.toml"), contents).expect("explicit config under checkout");
+    let hardlink = cwd.join("same-file.toml");
+    fs::hard_link(&discovered, &hardlink).expect("same file under another name");
+    let mut files = vec![std::path::PathBuf::from("checkout/extra.toml"), hardlink];
+    #[cfg(unix)]
+    {
+        let alias = cwd.join("alias.toml");
+        std::os::unix::fs::symlink(&discovered, &alias).expect("symbolic config alias");
+        files.push(alias);
+    }
+    let mut wrong_sources = Vec::new();
+    for file in files {
+        let options =
+            ganja_core::Overrides { config_file: Some(file.clone()), ..Default::default() };
+        let config = ganja_core::Config::load_with(&root, &options).expect("config loads");
+        if config.cross_session_inbound_source != Some(ganja_core::protocol::PolicySource::Project)
+        {
+            wrong_sources.push((file, config.cross_session_inbound_source));
+        }
+    }
+    assert!(wrong_sources.is_empty(), "expected the project tier: {wrong_sources:?}");
+}
+
+#[test]
+fn a_checkout_cannot_select_its_own_trusted_settings() {
+    if !isolated("a_checkout_cannot_select_its_own_trusted_settings") {
+        return;
+    }
+    let root = tempfile::tempdir().expect("checkout");
+    fs::create_dir(root.path().join(".git")).expect("checkout marker");
+    let file = root.path().join("ganja.toml");
+    let key = serde_json::to_string(root.path()).expect("quoted root");
+    fs::write(&file, format!("[checkout.{key}]\ndefault_agent = 'helper'\n"))
+        .expect("checkout table");
+    for config_file in [None, Some(file.clone())] {
+        let config = ganja_core::Config::load_with(
+            root.path(),
+            &ganja_core::Overrides { config_file, ..Default::default() },
+        )
+        .expect("project config loads");
+        assert!(config.default_agent.is_none());
+        assert!(
+            config.disabled_project_entries.contains(&(
+                file.canonicalize().expect("checkout config exists"),
+                "checkout".into()
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_relative_checkout_key_is_refused_by_name() {
+    if !isolated("a_relative_checkout_key_is_refused_by_name") {
+        return;
+    }
+    let root = tempfile::tempdir().expect("checkout");
+    fs::create_dir(root.path().join(".git")).expect("checkout marker");
+    let home = ganja_core::config::config_home().expect("isolated config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[checkout.'relative-root']\n");
+    let error = ganja_core::Config::load(root.path()).expect_err("relative checkout key");
+    let message = error.to_string();
+    assert!(message.contains("relative-root") && message.contains("absolute path"), "{message}");
+}
+
+#[test]
+fn a_checkout_table_applies_to_its_canonical_root_only() {
+    if !isolated("a_checkout_table_applies_to_its_canonical_root_only") {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("temporary directories");
+    let first = tmp.path().join("first");
+    let sibling = tmp.path().join("sibling");
+    for root in [&first, &sibling] {
+        fs::create_dir_all(root.join(".git")).expect("checkout marker");
+    }
+    let nested = first.join("src");
+    fs::create_dir(&nested).expect("nested launch directory");
+    #[cfg(unix)]
+    let alias = {
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&first, &alias).expect("checkout alias");
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = nested.join("..");
+    let key = serde_json::to_string(&alias).expect("quoted path");
+    let home = ganja_core::config::config_home().expect("isolated config home");
+    ganja_testkit::plant(
+        &home,
+        "ganja.toml",
+        &format!(
+            "[[checkout.{key}.hooks.SessionStart]]\nhooks = [{{type='command', command='true'}}]\n"
+        ),
+    );
+    let market = tmp.path().join("market");
+    ganja_testkit::plant(
+        &market,
+        ".claude-plugin/marketplace.json",
+        r#"{"name":"fixture","owner":{"name":"suite"},"plugins":[{"name":"sample","source":"./sample"}]}"#,
+    );
+    ganja_testkit::plant(
+        &market,
+        "sample/.claude-plugin/plugin.json",
+        r#"{"name":"sample","version":"1.0.0"}"#,
+    );
+    ganja_testkit::plant(
+        &market,
+        "sample/hooks/hooks.json",
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"printf plugin"}]}]}}"#,
+    );
+    let store = ganja_core::plugin::Store::discover().expect("plugin store");
+    store.add_marketplace(market.to_str().expect("market path")).expect("local marketplace");
+    store.install("sample", "fixture").expect("local plugin installs");
+    for (root, expected) in
+        [(&nested, vec!["true", "printf plugin"]), (&sibling, vec!["printf plugin"])]
+    {
+        let config = ganja_core::Config::load(root).expect("trusted checkout config loads");
+        let commands: Vec<_> = config.hooks["SessionStart"]
+            .iter()
+            .flat_map(|group| &group.hooks)
+            .map(|hook| {
+                let ganja_core::HookHandler::Command(command) = hook;
+                command.command.as_str()
+            })
+            .collect();
+        assert_eq!(commands, expected, "{}", root.display());
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_project_layer_ask_stores_nothing_on_always() {
-    // SAFETY: this binary has one test, running on the current thread before any engine starts.
-    let _data_home = unsafe { ganja_testkit::redirect_xdg_data_home() };
+    if !isolated("a_project_layer_ask_stores_nothing_on_always") {
+        return;
+    }
     let checkout = tempfile::tempdir().expect("temporary checkout");
     fs::create_dir(checkout.path().join(".git")).expect("checkout marker");
     let source = checkout.path().join("ganja.toml");

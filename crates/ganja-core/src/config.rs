@@ -1734,6 +1734,9 @@ pub struct Config {
     /// where a plain `bool` would have every tier assert a default.
     /// [`Config::snapshots_enabled`] is what reads it.
     pub snapshot: Option<bool>,
+    /// Settings a trusted config applies only to the checkout named by the key.
+    #[serde(default)]
+    pub checkout: BTreeMap<String, CheckoutConfig>,
     /// Checkout-wide and per-agent restrictions, independent of the trusted rules.
     #[serde(skip)]
     pub project_layer: std::sync::Arc<crate::permission::ProjectLayer>,
@@ -1756,6 +1759,44 @@ pub struct Config {
     /// which the accessor reads as the global tier, the least specific claim.
     #[serde(skip)]
     pub cross_session_inbound_source: Option<ganja_protocol::PolicySource>,
+}
+
+/// Per-worktree settings contributed by a trusted configuration file.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckoutConfig {
+    hooks: BTreeMap<String, Vec<HookMatcher>>,
+    mcp: BTreeMap<String, McpServer>,
+    lsp: Option<LspConfig>,
+    permission: PermissionConfig,
+    agent: BTreeMap<String, AgentConfig>,
+    command: BTreeMap<String, CommandConfig>,
+    default_agent: Option<String>,
+    teammates: CheckoutTeammates,
+    shell: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct CheckoutTeammates {
+    shell: Option<String>,
+}
+
+impl From<CheckoutConfig> for Config {
+    fn from(table: CheckoutConfig) -> Self {
+        Self {
+            hooks: table.hooks,
+            mcp: table.mcp,
+            lsp: table.lsp,
+            permission: table.permission,
+            agent: table.agent,
+            command: table.command,
+            default_agent: table.default_agent,
+            teammates: TeammateConfig { shell: table.teammates.shell, ..TeammateConfig::default() },
+            shell: table.shell,
+            ..Self::default()
+        }
+    }
 }
 
 /// How this session runs the agents it has, rather than what those agents are.
@@ -2858,11 +2899,45 @@ impl Config {
         // tier that establishes `cross_session_inbound` is knowable while it
         // still is a tier (**D523**): the fold is the same sequential merge
         // either way, split exactly at the global/explicit boundary.
-        let mut config = merge_files(&global_files()?)?;
+        let mut project_paths = project_files(cwd)?;
+        let explicit = match explicit {
+            Some(path) => {
+                let resolved = fs::canonicalize(&path)
+                    .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
+                let mut discovered = false;
+                for candidate in &project_paths {
+                    if same_file::is_same_file(&resolved, candidate)
+                        .map_err(|source| ConfigError::Read { path: candidate.clone(), source })?
+                    {
+                        discovered = true;
+                        break;
+                    }
+                }
+                if discovered {
+                    None
+                } else if resolved.starts_with(Project::resolve(cwd).root()) {
+                    project_paths.insert(0, path);
+                    None
+                } else {
+                    Some(path)
+                }
+            }
+            None => None,
+        };
+        let root = Project::resolve(cwd);
+        let mut checkout = Self::default();
+        let mut config = Self::default();
+        for path in global_files()? {
+            if let Some(mut tier) = read(&path)? {
+                tier.collect_checkout(&path, root.root(), &mut checkout)?;
+                config.merge(tier);
+            }
+        }
         let mut source = config.cross_session_inbound.map(|_| ganja_protocol::PolicySource::Global);
         if let Some(path) = explicit
-            && let Some(tier) = read(&path)?
+            && let Some(mut tier) = read(&path)?
         {
+            tier.collect_checkout(&path, root.root(), &mut checkout)?;
             if tier.cross_session_inbound.is_some() {
                 source = Some(ganja_protocol::PolicySource::ExplicitFile);
             }
@@ -2874,7 +2949,7 @@ impl Config {
         // rules per discovered file, because the ancestor walk can find
         // several. The source moves only when the value did: a project file
         // that agrees with the standing policy did not establish it.
-        for path in project_files(cwd)? {
+        for path in project_paths {
             if let Some(tier) = read(&path)? {
                 let standing = config.cross_session_inbound;
                 config.merge_project(tier, &path)?;
@@ -2883,6 +2958,7 @@ impl Config {
                 }
             }
         }
+        config.merge(checkout);
         config.cross_session_inbound_source = source;
         // Installed plugins contribute here — below every explicit tier,
         // above the builtin defaults each surface resolves later — and per
@@ -2899,6 +2975,39 @@ impl Config {
         config.overrides = overrides.clone();
 
         Ok(config)
+    }
+
+    /// Collects trusted settings for this worktree without applying them before project settings.
+    fn collect_checkout(
+        &mut self,
+        file: &Path,
+        root: &Path,
+        selected: &mut Self,
+    ) -> Result<(), ConfigError> {
+        for (key, settings) in std::mem::take(&mut self.checkout) {
+            let path = match key.strip_prefix("~/") {
+                Some(rest) => Xdg::new().ok().map(|home| home.home_dir().join(rest)),
+                None => Some(PathBuf::from(&key)),
+            };
+            let Some(path) = path.filter(|path| path.is_absolute()) else {
+                return Err(ConfigError::Parse {
+                    path: file.to_owned(),
+                    message: format!("checkout.{key}: the key must be an absolute path"),
+                });
+            };
+            match fs::canonicalize(&path) {
+                Ok(canonical) if canonical.is_dir() => {
+                    let tier = checked(file, settings.into())?;
+                    if canonical == root {
+                        selected.merge(tier);
+                    }
+                }
+                _ => {
+                    tracing::warn!(file = %file.display(), key = %key, "checkout key does not name a directory")
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Overlays `other` onto this config.
@@ -3084,6 +3193,10 @@ impl Config {
         let mut disabled = |key: &str| {
             self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
         };
+        if !other.checkout.is_empty() {
+            other.checkout.clear();
+            disabled("checkout");
+        }
         other.command.retain(|name, _| {
             if name.contains(':') {
                 disabled(&format!("command.{name}"));
@@ -3178,6 +3291,7 @@ impl Config {
 ///
 /// Returns the first [`ConfigError`] any of them produced. A path that is not
 /// there contributes nothing.
+#[cfg(test)]
 fn merge_files(paths: &[PathBuf]) -> Result<Config, ConfigError> {
     let mut config = Config::default();
     for path in paths {
