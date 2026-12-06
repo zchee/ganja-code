@@ -743,14 +743,8 @@ impl Teammates {
                     "agent_type": request.agent_type,
                     "cwd": caller.cwd.to_string_lossy(),
                 });
-                // What the grant actually bounds, for the spawns where this
-                // dialog is the last thing anybody is asked (**D508(c)**).
-                //
-                // Inserted rather than written into the literal above, because
-                // the key is **absent** for P25's three surfaces rather than
-                // `null`: their bounds are the lead's own rules and they go on
-                // asking afterwards, so a null here would invite a reader to
-                // look for a posture that is not a thing those spawns have.
+                // The dialog always names the backend. A Claude spawn asks even
+                // though it has no additional posture text to show.
                 if let Some(posture) = posture_line(backend) {
                     args["posture"] = serde_json::Value::from(posture);
                 }
