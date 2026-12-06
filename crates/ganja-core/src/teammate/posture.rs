@@ -257,7 +257,8 @@ impl SpawnGate {
 /// The window onto the lead's rules is [`Permissions::inherited_by_subagent`],
 /// which is every deny and every `external_directory` rule and nothing else.
 /// For both the directory and the backend, the gate takes the stricter of the
-/// inherited decision and the project layer's decision.
+/// inherited decision and the project layer's decision. A blanket allow alone
+/// leaves a spawn outside the project at Ask: it is not an `external_directory` rule.
 ///
 /// That filter is not merely a safety margin for the foreign clause — it **is**
 /// that clause's mechanism. A stored `teammate_foreign: allow` is dropped
