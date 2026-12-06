@@ -74,7 +74,7 @@ fn a_registry_requires_loaded_permissions_for_a_restrictive_project_agent_file()
     assert!(ganja_core::AgentRegistry::build(&config, &root).is_ok());
     ganja_testkit::plant(&root, ".ganja/agents/reader.md", "---\ntools: read\n---\nReader.");
     let result = ganja_core::AgentRegistry::build(&config, &root);
-    let error = result.err().expect("no registry is returned without the project rules");
+    let error = result.expect_err("no registry is returned without the project rules");
     assert_eq!(
         error.to_string(),
         format!(
