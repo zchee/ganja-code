@@ -121,6 +121,7 @@ async fn a_teammate_cannot_do_what_the_leads_rules_deny() {
             move |_| {
                 posture::permissions_for(
                     &lead.lock().expect("the permission rules are never poisoned"),
+                    "general",
                     Vec::new(),
                 )
             }

@@ -48,14 +48,16 @@ async fn agent_definition_files_are_discovered_read_and_obeyed() {
         std::env::set_var("XDG_DATA_HOME", home.path().join("xdg-data"));
     }
 
-    both_homes_are_scanned_and_the_project_one_wins_the_name(&config_home, &project);
+    both_homes_load_distinct_agents_and_keep_the_trusted_definition(&config_home, &project);
     a_file_agents_prompt_is_what_the_model_is_sent(&project).await;
     a_tool_its_roster_leaves_out_is_refused_at_the_gate(&project).await;
 }
 
-/// Where a file has to be for a session to find it: ganja's own two homes, and
-/// the checkout's is the one that wins a name they both claim.
-fn both_homes_are_scanned_and_the_project_one_wins_the_name(config_home: &Path, project: &Path) {
+/// Distinct definitions load from both homes, while a shared name stays with the trusted one.
+fn both_homes_load_distinct_agents_and_keep_the_trusted_definition(
+    config_home: &Path,
+    project: &Path,
+) {
     plant(
         &config_home.join("agents"),
         "librarian.md",
@@ -72,8 +74,21 @@ fn both_homes_are_scanned_and_the_project_one_wins_the_name(config_home: &Path, 
         "---\ndescription: the project one\n---\nProject.\n",
     );
 
-    let registry = AgentRegistry::build(&Config::default(), project)
-        .expect("the builtins resolve whatever the files say");
+    plant(&project.join(".ganja/agents"), "local.md", "Local prompt.");
+    let config = Config::load(project).expect("both config tiers load");
+    let registry = AgentRegistry::build(&config, project).expect("the agent files resolve");
+    assert_eq!(
+        registry.get("local").expect("distinct project agent").prompt.as_deref(),
+        Some("Local prompt.")
+    );
+    assert!(
+        config.disabled_project_entries.contains(&(
+            fs::canonicalize(project.join(".ganja/agents/librarian.md")).expect("agent file path"),
+            "agent.librarian".into()
+        )),
+        "recorded entries: {:?}",
+        config.disabled_project_entries
+    );
 
     assert_eq!(
         registry.get("researcher").expect("the config home is scanned").description.as_deref(),
@@ -81,8 +96,8 @@ fn both_homes_are_scanned_and_the_project_one_wins_the_name(config_home: &Path, 
     );
     assert_eq!(
         registry.get("librarian").expect("both homes define it").description.as_deref(),
-        Some("the project one"),
-        "the checkout wins a name the two homes both claim"
+        Some("the global one"),
+        "the trusted definition retains its name"
     );
     assert!(registry.get("build").is_some(), "and the builtins are still underneath all of it");
 }
@@ -98,14 +113,11 @@ async fn a_file_agents_prompt_is_what_the_model_is_sent(project: &Path) {
     );
 
     let (provider, requests) = ScriptedProvider::new(vec![says("here is what I found")]);
-    let engine = Engine::new(
-        provider,
-        "claude-fixture",
-        Arc::new(Registry::new(Vec::new())),
-        ganja_core::permission::Permissions::default(),
-    )
-    .with_base_for_model()
-    .with_agents(agents(project, "reader"));
+    let (agents, permissions) = agents(project, "reader");
+    let engine =
+        Engine::new(provider, "claude-fixture", Arc::new(Registry::new(Vec::new())), permissions)
+            .with_base_for_model()
+            .with_agents(agents);
     let mut events = engine.subscribe().await.expect("the first subscriber wins");
 
     engine
@@ -144,13 +156,14 @@ async fn a_tool_its_roster_leaves_out_is_refused_at_the_gate(project: &Path) {
     ]);
     let (edit, edits) = RecorderTool::new("edit", "edit", "edited");
     let (read, reads) = RecorderTool::new("read", "read", "the file");
+    let (agents, permissions) = agents(project, "reader");
     let engine = Engine::new(
         provider,
         "claude-fixture",
         Arc::new(Registry::new(vec![edit, read])),
-        ganja_core::permission::Permissions::default(),
+        permissions,
     )
-    .with_agents(agents(project, "reader"));
+    .with_agents(agents);
     let mut events = engine.subscribe().await.expect("the first subscriber wins");
 
     engine
@@ -184,10 +197,17 @@ async fn a_tool_its_roster_leaves_out_is_refused_at_the_gate(project: &Path) {
 }
 
 /// The registry `project`'s files resolve, started on `default_agent`.
-fn agents(project: &Path, default_agent: &str) -> Arc<AgentRegistry> {
-    let config = Config { default_agent: Some(default_agent.to_owned()), ..Config::default() };
-
-    Arc::new(AgentRegistry::build(&config, project).expect("the definition file resolves an agent"))
+fn agents(
+    project: &Path,
+    default_agent: &str,
+) -> (Arc<AgentRegistry>, ganja_core::permission::Permissions) {
+    let mut config = Config::load(project).expect("project settings load");
+    config.default_agent = Some(default_agent.to_owned());
+    let registry =
+        AgentRegistry::build(&config, project).expect("the definition file resolves an agent");
+    let mut permissions = ganja_core::permission::Permissions::default();
+    permissions.set_project_layer(config.project_layer, default_agent);
+    (Arc::new(registry), permissions)
 }
 
 /// Writes `contents` to `directory/name`, creating the directory.

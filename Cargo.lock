@@ -1534,6 +1534,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rusqlite",
+ "same-file",
  "schemars",
  "secrecy",
  "serde",

@@ -275,6 +275,18 @@ fn the_schema_matches_what_the_real_loader_accepts() {
         &home.path().join("evaluate"),
         &schema,
     );
+    let checkout = home.path().join("checkout-fields");
+    let message = bogus_key_error(&checkout, "[checkout.'/example']\nzzz_schema_probe = 1\n");
+    assert_eq!(expected_fields(&message), schema_keys(&schema, Some("CheckoutConfig")));
+    let message =
+        bogus_key_error(&checkout, "[checkout.'/example'.teammates]\nzzz_schema_probe = 1\n");
+    let fields = schema["$defs"]["CheckoutConfig"]["properties"]["teammates"]["properties"]
+        .as_object()
+        .expect("checkout teammate fields")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(expected_fields(&message), fields);
     the_cloud_table_is_strict_and_trusted(&home.path().join("cloud"), &schema);
     the_kitchen_sink_document_loads_through_the_real_loader(&home.path().join("kitchen-sink"));
     the_loader_refuses_a_non_loopback_mcp_url_that_the_schema_alone_would_accept(
@@ -313,7 +325,8 @@ fn the_loader_and_schema_agree_on_provider_variable_names(project: &Path) {
     // because a declared endpoint no longer loads from a discovered project
     // file at all, and what these probes measure is the variable-name rule,
     // not the tier.
-    let explicit = project.join("explicit.toml");
+    let trusted = tempfile::tempdir().expect("a config directory outside the checkout");
+    let explicit = trusted.path().join("explicit.toml");
     for (name, expected) in cases {
         let instance = json!({"provider": {"fixture": {
             "dialect": "openai-chat-completions", "base_url": "https://provider.invalid",
@@ -363,7 +376,8 @@ branch_prefix = "workers"
     let message = bogus_key_error(project, document);
     assert!(message.contains("cloud") && message.contains("trusted tiers"), "{message}");
 
-    let explicit = project.join("trusted.toml");
+    let trusted = tempfile::tempdir().expect("a config directory outside the checkout");
+    let explicit = trusted.path().join("trusted.toml");
     fs::write(&explicit, document).expect("write trusted config");
     fs::remove_file(project.join("ganja.toml")).expect("remove project config");
     let loaded = Config::load_with(
@@ -586,7 +600,8 @@ fn the_loader_and_the_schema_both_refuse_a_key_neither_id_reads(project: &Path) 
 /// write one. The tier refusal has its own probe below.
 fn the_kitchen_sink_document_loads_through_the_real_loader(project: &Path) {
     fs::create_dir_all(project.join(".git")).expect("the fixture repository is creatable");
-    let explicit = project.join("explicit.toml");
+    let trusted = tempfile::tempdir().expect("a config directory outside the checkout");
+    let explicit = trusted.path().join("explicit.toml");
     fs::write(&explicit, KITCHEN_SINK).expect("the fixture file is writable");
 
     Config::load_with(project, &Overrides { config_file: Some(explicit), ..Overrides::default() })

@@ -224,6 +224,21 @@ const DROPPED_AGENT_FIELDS: [&str; 7] = [
 /// Command fields ganja has no use for.
 const DROPPED_COMMAND_FIELDS: [&str; 2] = ["variant", "subtask"];
 
+/// Applies one removal from the loader without interpreting dots in key names.
+fn remove_project_entry(document: &mut DocumentMut, path: &[String]) -> Result<()> {
+    let (key, parents) =
+        path.split_last().context("the configuration preview returned an empty key path")?;
+    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+    for parent in parents {
+        table = table
+            .get_mut(parent)
+            .and_then(Item::as_table_like_mut)
+            .context("the configuration preview named a table absent from the import")?;
+    }
+    table.remove(key).context("the configuration preview named a key absent from the import")?;
+    Ok(())
+}
+
 /// Reads an opencode config and writes the ganja config it maps to.
 ///
 /// `file` imports exactly that file and skips discovery. `global` reads only
@@ -262,19 +277,55 @@ pub fn import_opencode(file: Option<PathBuf>, global: bool, dry_run: bool) -> Re
         return Ok(());
     }
 
-    let (built, report) = map_config(&sources.config, global);
-    print_table(&report, HEADER, "GANJA");
-    print_warnings(&report);
-
+    let (built, mut report) = map_config(&sources.config, global);
     if built.is_empty() {
+        print_table(&report, HEADER, "GANJA");
+        print_warnings(&report);
         println!("nothing to import: nothing in it maps to a key ganja has");
 
         return Ok(());
     }
 
-    let rendered = built.document().to_string();
-    validate(&rendered)?;
+    let mut document = built.document();
+    let mut rendered = document.to_string();
+    let candidate = validate(&rendered)?;
+    if !global {
+        let project = Project::resolve(&cwd);
+        let path = project.root().join(DESTINATION);
+        let preview = crate::migrate::preview_import(&cwd, &project, &path, candidate)?;
+        if !preview.removals.is_empty() {
+            let mut omitted = std::collections::HashSet::new();
+            for segments in &preview.removals {
+                remove_project_entry(&mut document, segments)?;
+                omitted.insert(
+                    segments
+                        .iter()
+                        .map(|key| toml_edit::Key::new(key).to_string())
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+            report.mapped.retain(|(source, target)| {
+                let removed = omitted.contains(target)
+                    || target
+                        .match_indices(['.', '['])
+                        .any(|(i, _)| omitted.contains(&target[..i]));
+                if removed {
+                    report.skipped.push((source.clone(), reason::REFUSED.to_owned()));
+                }
+                !removed
+            });
+            rendered = document.to_string();
+            validate(&rendered)?;
+        }
+    }
 
+    print_table(&report, HEADER, "GANJA");
+    print_warnings(&report);
+    if document.is_empty() {
+        println!("nothing to import: no project settings remain");
+        return Ok(());
+    }
     let Some(destination) = destination else {
         println!("dry run — nothing written");
 
@@ -568,7 +619,10 @@ impl At {
     }
 
     fn child(&self, key: &str) -> Self {
-        Self { from: join(&self.from, key), to: join(&self.to, key) }
+        Self {
+            from: join(&self.from, key),
+            to: join(&self.to, &toml_edit::Key::new(key).to_string()),
+        }
     }
 
     fn index(&self, index: usize) -> Self {
@@ -2052,7 +2106,7 @@ fn options(
 /// The bytes are decoded rather than the document this crate still holds, so
 /// what is proved is the file — a value that survived construction and does
 /// not survive being written and read back is exactly the bug worth catching.
-fn validate(document: &str) -> Result<()> {
+fn validate(document: &str) -> Result<Config> {
     // The message and the position, never the document body: an `mcp` entry's
     // headers map is where a bearer token lives, and this build withholds
     // header *values* even from `ganja mcp get`. `toml_edit`'s `Display`
@@ -2072,7 +2126,7 @@ fn validate(document: &str) -> Result<()> {
         })?;
     }
 
-    Ok(())
+    Ok(config)
 }
 
 /// The opencode config to import, and where it was read from.

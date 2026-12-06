@@ -371,6 +371,8 @@ fn asked(id: &str) -> Event {
         title: "rm -rf build".to_owned(),
         args: serde_json::json!({"command": "rm -rf build"}),
         directories: vec!["/tmp/elsewhere".to_owned()],
+        learned: Vec::new(),
+        asker: None,
     }
 }
 

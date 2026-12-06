@@ -542,6 +542,8 @@ pub fn dialog_of(session_id: SessionId, request: PermissionRequest) -> Event {
         title: request.description,
         args: request.input,
         directories: suggested_directories(&request.permission_suggestions),
+        learned: Vec::new(),
+        asker: None,
     }
 }
 

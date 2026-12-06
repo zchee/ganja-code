@@ -145,6 +145,34 @@ pub fn import_claude_hooks(file: Option<PathBuf>, global: bool, dry_run: bool) -
         collect(path, &mut collected, &mut report)?;
     }
 
+    let existing = existing(&target)?;
+    if !collected.is_empty() {
+        toml_edit::de::from_str::<Config>(&existing).map_err(|error| {
+            anyhow!(
+                "{} is not a config ganja can load, and this refuses to edit one that is not: {}",
+                target.display(),
+                located(error.message(), error.span(), &existing)
+            )
+        })?;
+        if !global {
+            // Preview only the additions: an omitted group must not change existing hooks.
+            let additions = merge(&target, "", &collected)?.to_string();
+            let candidate = toml_edit::de::from_str(&additions).map_err(|error| {
+                anyhow!(
+                    "could not decode imported hooks: {}",
+                    located(error.message(), error.span(), &additions)
+                )
+            })?;
+            let project = Project::resolve(&cwd);
+            let preview = crate::migrate::preview_import(&cwd, &project, &target, candidate)?;
+            if preview.removals.contains(&vec![TABLE.to_owned()]) {
+                collected.clear();
+                for (key, _) in std::mem::take(&mut report.mapped) {
+                    report.skip(&key, reason::REFUSED);
+                }
+            }
+        }
+    }
     print_table(&report, HEADER, "GANJA");
     print_warnings(&report);
 
@@ -165,18 +193,6 @@ pub fn import_claude_hooks(file: Option<PathBuf>, global: bool, dry_run: bool) -
     // preview that announced a write and then said nothing was written would be
     // contradicting itself in the one mode somebody runs to be told the truth.
     println!("{} {}", if dry_run { "would write" } else { "writing" }, target.display());
-
-    let existing = existing(&target)?;
-    // Decoded before the merge as well as after, so a target that was already
-    // unreadable is named as such rather than blamed on this import. Rendered
-    // through `position::located` for the reason the write-side one below is.
-    toml_edit::de::from_str::<Config>(&existing).map_err(|error| {
-        anyhow!(
-            "{} is not a config ganja can load, and this refuses to edit one that is not: {}",
-            target.display(),
-            located(error.message(), error.span(), &existing)
-        )
-    })?;
 
     let document = merge(&target, &existing, &collected)?;
     let rendered = document.to_string();

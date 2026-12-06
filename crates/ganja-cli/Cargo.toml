@@ -114,6 +114,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 # same library for ordered, correctly escaped rendering. See the workspace
 # declaration for the rest of the reason.
 toml_edit.workspace = true
+# Headless startup records a warning for each disabled project setting.
+tracing.workspace = true
 # Rolling files, so a long-lived session cannot grow one without bound, and a
 # worker thread, so a trace never blocks the render loop on a disk write.
 tracing-appender.workspace = true
@@ -128,8 +130,6 @@ base64.workspace = true
 # testing the retained logical content. Dev-only: the shipped SQLite boundary
 # remains ganja-storage's; the raw connection is only the test oracle.
 rusqlite.workspace = true
-# The logger canary emits events under third-party client target names.
-tracing.workspace = true
 # The worker's git peer is a real TLS server, with a generated test-only trust root.
 axum.workspace = true
 axum-server.workspace = true

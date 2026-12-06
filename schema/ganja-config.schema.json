@@ -69,6 +69,11 @@
       "description": "How this session runs the agents it has, as opposed to what they are (`agent`). Its own settings object beside the `agent` map rather than a key inside it, so a `concurrency` setting cannot collide with an agent actually named that.",
       "default": {}
     },
+    "checkout": {
+      "type": "object",
+      "description": "Per-worktree settings in a trusted configuration file. Each key names a worktree directory by absolute path or ~/ path. The loader compares canonical paths and applies only the matching entry. A project file cannot set this table.",
+      "additionalProperties": {"$ref": "#/$defs/CheckoutConfig"}
+    },
     "cloud": {
       "$ref": "#/$defs/CloudConfig",
       "description": "Cloud worker settings. Only trusted tiers — the global config and the file GANJA_CONFIG or --config names — may set this table; a project file is refused. The table replaces whole between trusted tiers."
@@ -304,6 +309,27 @@
     }
   },
   "$defs": {
+    "CheckoutConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hooks": {"$ref": "#/properties/hooks"},
+        "mcp": {"$ref": "#/properties/mcp"},
+        "lsp": {"$ref": "#/properties/lsp"},
+        "permission": {"$ref": "#/properties/permission"},
+        "agent": {"$ref": "#/properties/agent"},
+        "command": {"$ref": "#/properties/command"},
+        "default_agent": {"$ref": "#/properties/default_agent"},
+        "teammates": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shell": {"$ref": "#/$defs/TeammateConfig/properties/shell"}
+          }
+        },
+        "shell": {"$ref": "#/properties/shell"}
+      }
+    },
     "CloudConfig": {
       "type": "object",
       "additionalProperties": false,

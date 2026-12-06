@@ -49,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog;
 use crate::config::CompactThreshold;
 use crate::engine::{Fanout, PendingSwitch, RecordSwitch};
-use crate::permission::{Decision, Permissions};
+use crate::permission::{CallDecision, Decision, Permissions};
 use crate::protocol::{
     Event, FinishReason, Message, Part, PartBody, PartId, PermissionId, PermissionReply,
     QuestionAnswer, QuestionId, QuestionInfo, QuestionOption, QuestionSource, Role, ToolState,
@@ -918,6 +918,8 @@ pub(crate) struct Turn {
     /// Synthetic user text this turn's requests carry, appended to the last
     /// user message; see [`stream_step`].
     pub(crate) reminders: Vec<String>,
+    /// Checkout command substitutions wait until the turn can receive consent or cancellation.
+    pub(crate) pending_template: Option<crate::command::PendingTemplate>,
     /// What this turn is for; see [`TurnKind`].
     pub(crate) kind: TurnKind,
     /// Tools the model is offered, and this loop executes.
@@ -1208,6 +1210,7 @@ impl Turn {
             // switched to; a subagent runs the prompt it was built with.
             reminders: Vec::new(),
             kind: parts.kind,
+            pending_template: None,
             tools: Arc::clone(&host.tools),
             // No roots: a child's prompt is built by a `task` call, and `$`
             // invocation belongs to what a *person* typed. Its `skill` tool
@@ -2060,11 +2063,21 @@ async fn continue_for_the_team(turn: &Turn) -> bool {
 }
 
 /// Runs one turn to its finish event.
-pub(crate) async fn run_turn(turn: Turn) {
-    let (mut assistant, outcome) = match &turn.kind {
-        TurnKind::Prompt { .. } => drive(&turn).await,
-        TurnKind::Shell { command } => drive_shell(&turn, command.clone()).await,
-        TurnKind::Compact => drive_compact(&turn).await,
+pub(crate) async fn run_turn(mut turn: Turn) {
+    let preparation = match turn.pending_template.take() {
+        Some(template) => settle_project_template(&turn, &template).await.map(|expanded| {
+            turn.prompt = expanded.prompt;
+            if let TurnKind::Prompt { mentions, .. } = &mut turn.kind {
+                *mentions = expanded.mentions;
+            }
+        }),
+        None => Ok(()),
+    };
+    let (mut assistant, outcome) = match (preparation, &turn.kind) {
+        (Err(stop), _) => (Message::assistant(turn.model.clone()), stop),
+        (Ok(()), TurnKind::Prompt { .. }) => drive(&turn).await,
+        (Ok(()), TurnKind::Shell { command }) => drive_shell(&turn, command.clone()).await,
+        (Ok(()), TurnKind::Compact) => drive_compact(&turn).await,
     };
     // Before the message is complete, stored or pushed onto history: a
     // placeholder row is this turn's to close, whichever way it ended.
@@ -2580,6 +2593,73 @@ fn store_title(state: &SessionState, session: &SessionId, title: String) {
             tracing::warn!(session = session.as_str(), %error, "could not reload the session to title it");
         }
     }
+}
+
+/// Settle a checkout command before compaction, persistence, or provider calls.
+async fn settle_project_template(
+    turn: &Turn,
+    template: &crate::command::PendingTemplate,
+) -> Result<crate::command::Expanded, Option<Outcome>> {
+    let shell = shell::ShellTool::new();
+    let fills = crate::command::Fills { session: turn.session_id.as_str(), members: None };
+    let ctx = ToolCtx {
+        cwd: turn.root.clone(),
+        cancel: turn.cancel.child_token(),
+        files: Arc::clone(&turn.files),
+        credentials: turn.credentials.clone(),
+        call_id: String::new(),
+        spawn: None,
+        postbox: None,
+        tasks: None,
+        ask: None,
+        switch: None,
+        jobs: None,
+    };
+    let mut outputs = Vec::with_capacity(template.spans.len());
+    for span in &template.spans {
+        let command = &span.command;
+        let output = async {
+            if turn.cancel.is_cancelled() {
+                return Err(Some(Outcome::cancelled()));
+            }
+            let args = serde_json::json!({ "command": command });
+            let mut decision = turn
+                .permissions
+                .lock()
+                .expect("the permission rules are never poisoned")
+                .gate_with_default(shell::ShellTool::ID, &args, None);
+            match decision.action {
+                Decision::Deny => return Ok(denied(&decision.rules)),
+                Decision::Ask => {
+                    decision.asker = Some(template.asker.clone());
+                    let id = PartId::ascending();
+                    match wait_permission(
+                        turn,
+                        (shell::ShellTool::ID, id.as_str()),
+                        shell.describe(&args),
+                        &args,
+                        &decision,
+                    )
+                    .await
+                    {
+                        ControlFlow::Break(stop) => return Err(stop),
+                        ControlFlow::Continue(PermissionReply::Reject) => {
+                            return Ok(REJECTED.to_owned());
+                        }
+                        ControlFlow::Continue(PermissionReply::Once | PermissionReply::Always) => {}
+                    }
+                }
+                Decision::Allow => {}
+            }
+            Ok(crate::command::run_substitution(&shell, command, &ctx).await)
+        }
+        .await?;
+        outputs.push(output);
+    }
+    if turn.cancel.is_cancelled() {
+        return Err(Some(Outcome::cancelled()));
+    }
+    Ok(crate::command::settle(&template.text, &template.spans, outputs, fills, &ctx.cwd))
 }
 
 /// Runs the step loop and hands back the assistant message it accumulated,
@@ -4910,8 +4990,14 @@ async fn prepare(
         // by the user's own code, for this call alone.
         Decision::Ask if hook.allowed => {}
         Decision::Ask => {
-            match wait_permission(turn, call, tool.describe(&args), &args, &decision.directories)
-                .await?
+            match wait_permission(
+                turn,
+                (&call.name, &call.id),
+                tool.describe(&args),
+                &args,
+                &decision,
+            )
+            .await?
             {
                 PermissionReply::Once => {}
                 PermissionReply::Always => turn
@@ -5259,10 +5345,10 @@ async fn finish(
 /// so a frontend can retire its dialog unconditionally.
 async fn wait_permission(
     turn: &Turn,
-    call: &BufferedCall,
+    (tool, call_id): (&str, &str),
     title: String,
     args: &serde_json::Value,
-    outside: &[PathBuf],
+    decision: &CallDecision,
 ) -> ControlFlow<Option<Outcome>, PermissionReply> {
     // Fire-and-forget, unlike every other seam in this file: a `Notification`
     // hook exists to tell somebody their attention is wanted — a desktop
@@ -5270,7 +5356,7 @@ async fn wait_permission(
     // itself wait for a program whose whole job is to run beside it. Each hook
     // still has its own budget, and the detached task holds nothing the turn
     // needs.
-    notify_hook(turn, format!("ganja needs your permission to use {}", call.name));
+    notify_hook(turn, format!("ganja needs your permission to use {tool}"));
 
     let (sender, receiver) = oneshot::channel();
     let id = PermissionId::ascending();
@@ -5284,19 +5370,24 @@ async fn wait_permission(
     // They arrive from the decision that judged the call rather than being
     // read off the rules again here: what the person is shown has to be what
     // the judgement was made on, and what an "always" would then remember.
-    let directories =
-        outside.iter().map(|directory| directory.to_string_lossy().into_owned()).collect();
+    let directories = decision
+        .directories
+        .iter()
+        .map(|directory| directory.to_string_lossy().into_owned())
+        .collect();
 
     if let ControlFlow::Break(stop) = deliver(
         turn,
         Event::PermissionRequested {
             session_id: turn.session_id.clone(),
             id: id.clone(),
-            call_id: call.id.clone(),
-            tool: call.name.clone(),
+            call_id: call_id.to_owned(),
+            tool: tool.to_owned(),
             title,
             args: args.clone(),
             directories,
+            learned: Vec::new(),
+            asker: decision.asker.as_ref().map(|path| path.to_string_lossy().into_owned()),
         },
     )
     .await

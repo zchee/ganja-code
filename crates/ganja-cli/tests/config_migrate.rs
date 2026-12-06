@@ -159,6 +159,34 @@ fn the_source_comes_out_byte_for_byte() {
     assert_eq!(fs::read_to_string(&source).expect("the source is still there"), FIXTURE);
 }
 
+#[test]
+fn project_migration_reports_a_disabled_setting_but_preserves_its_value() {
+    let home = temporary();
+    let project = temporary();
+    checkout(project.path());
+    let target = resolved(project.path()).join("ganja.toml");
+    let source = project.path().join("ganja.json");
+    let fixture = r#"{"shell":"migration-value-canary"}"#;
+    plant(&source, fixture);
+    for dry_run in [true, false] {
+        let mut cmd = migrate(&home, project.path());
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let result = cmd.assert().success();
+        let output = result.get_output();
+        let stderr = std::str::from_utf8(&output.stderr).expect("migration diagnostics");
+        let expected = format!("{}: shell is not read from a project file", target.display());
+        assert_eq!(stderr.lines().filter(|line| line.contains(&expected)).count(), 1);
+        assert!(!stderr.contains("migration-value-canary"));
+        assert_eq!(fs::read_to_string(&source).expect("retained source"), fixture);
+        assert_eq!(target.exists(), !dry_run);
+    }
+    let migrated = fs::read_to_string(target).expect("migrated project config");
+    let doc = migrated.parse::<toml_edit::DocumentMut>().expect("valid TOML");
+    assert_eq!(doc["shell"].as_str(), Some("migration-value-canary"));
+}
+
 /// A destination that already exists is refused rather than overwritten, and
 /// the run that refuses writes nothing at all.
 #[test]
@@ -234,6 +262,33 @@ fn the_closing_line_names_the_other_legacy_files_the_walk_can_still_see() {
             global.display()
         ))
         .and(predicate::str::contains("ganja config migrate --file")),
+    );
+}
+
+#[test]
+fn an_unmigrated_trusted_file_defers_only_the_project_settings_report() {
+    let home = temporary();
+    let project = temporary();
+    checkout(project.path());
+    let global = config_home(&home).join("ganja.json");
+    plant(&global, r#"{"theme":"gruvbox"}"#);
+    plant(&project.path().join("ganja.jsonc"), r#"{"shell":"migration-value-canary"}"#);
+    let result = migrate(&home, project.path()).assert().success();
+    let stderr = std::str::from_utf8(&result.get_output().stderr).expect("text warnings");
+    let notices: Vec<_> =
+        stderr.lines().filter(|line| line.contains("cannot list project settings")).collect();
+    assert_eq!(notices.len(), 1, "{stderr}");
+    assert!(notices[0].contains(global.to_str().expect("text path")));
+    assert!(notices[0].contains("ganja config migrate --file"));
+    assert!(
+        !stderr.contains("is not read from a project file")
+            && !stderr.contains("migration-value-canary")
+    );
+    let migrated =
+        fs::read_to_string(project.path().join("ganja.toml")).expect("migration proceeds");
+    assert_eq!(
+        migrated.parse::<toml_edit::DocumentMut>().expect("valid TOML")["shell"].as_str(),
+        Some("migration-value-canary")
     );
 }
 

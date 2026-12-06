@@ -243,6 +243,7 @@ fn a_subagent_is_given_no_door_to_write_the_memory_it_was_shown(root: &Path) {
     let registry =
         AgentRegistry::from_config(&config).expect("the fixture config resolves an agent");
     let child = parent.derive_subagent(
+        "general",
         registry.get("general").expect("the general subagent is builtin").rules.clone(),
     );
 

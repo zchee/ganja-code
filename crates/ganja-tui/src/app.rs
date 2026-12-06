@@ -7039,6 +7039,7 @@ impl App {
             Err(error) => return format!("reload failed: {error}"),
         };
 
+        self.status.set_notice(crate::project_config_notice(&config, &self.root));
         self.engine.replace_hooks(ganja_core::hook::Hooks::new(&config.hooks, &self.root));
 
         // The startup path's own composition, re-run: `crate::run` builds
@@ -7700,6 +7701,8 @@ impl App {
                 title,
                 args,
                 directories,
+                learned,
+                asker,
             } => {
                 // A yolo session stands in for the person before any of the
                 // rest happens (**D479**): nobody is about to be asked, so
@@ -7731,6 +7734,8 @@ impl App {
                         title,
                         args,
                         directories,
+                        learned,
+                        asker,
                     });
 
                     return;
