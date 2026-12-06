@@ -40,6 +40,33 @@ fn only_shell_blanks_may_separate_leaf_tokens() {
 }
 
 #[test]
+fn only_supported_statement_and_redirect_shapes_are_inspectable() {
+    for source in [
+        "> output",
+        "first > out extra",
+        "(first) > out",
+        "{ first; } > out",
+        "first <<EOF | second\nliteral\nEOF\n",
+        "first | second &&",
+        "! first",
+        "[[ -n x ]]",
+        "if true; then first; fi",
+        "while false; do first; done",
+        "for x in x; do first; done",
+        "first >& path",
+        "first <& path",
+        "first <<< literal",
+        "first (second)",
+    ] {
+        assert!(!super::ShellView::parse(source).inspectable, "{source:?}");
+    }
+    for source in ["first < input", "first > output", "first >> output", "first 2>&1", "first <&0"]
+    {
+        assert!(super::ShellView::parse(source).inspectable, "{source:?}");
+    }
+}
+
+#[test]
 fn each_simple_command_retains_its_complete_source_span() {
     let view = super::ShellView::parse("first 'α' | second 2>&1; > output");
     let actual: Vec<_> = view.commands.iter().map(|c| (c.text, c.name)).collect();

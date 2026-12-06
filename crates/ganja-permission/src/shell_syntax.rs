@@ -29,6 +29,7 @@ impl<'a> ShellView<'a> {
         let mut cursor = root.walk();
         loop {
             let node = cursor.node();
+            view.inspectable &= supported_shape(node);
             if matches!(node.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect")
                 && node.parent().is_some_and(|p| {
                     p.kind() == "redirected_statement" && p.child_by_field_name("body").is_some()
@@ -80,6 +81,39 @@ impl<'a> ShellView<'a> {
                 }
             }
         }
+    }
+}
+
+fn supported_shape(node: Node<'_>) -> bool {
+    match node.kind() {
+        "file_redirect" => {
+            let mut cursor = node.walk();
+            let mut destinations = node.children_by_field_name("destination", &mut cursor);
+            let Some(target) = destinations.next() else { return false };
+            if destinations.next().is_some() {
+                return false;
+            }
+            let mut cursor = node.walk();
+            node.children(&mut cursor).any(|child| match child.kind() {
+                "<" | ">" | ">>" => true,
+                "<&" | ">&" => target.kind() == "number",
+                _ => false,
+            })
+        }
+        "redirected_statement" => node.child_by_field_name("body").is_some(),
+        "command" => !node.named_children(&mut node.walk()).any(|c| c.kind() == "subshell"),
+        "test_command" => node.child(0).is_some_and(|c| c.kind() == "["),
+        "negated_command"
+        | "heredoc_redirect"
+        | "herestring_redirect"
+        | "compound_statement"
+        | "case_statement"
+        | "if_statement"
+        | "while_statement"
+        | "for_statement"
+        | "c_style_for_statement"
+        | "function_definition" => false,
+        _ => true,
     }
 }
 
