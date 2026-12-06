@@ -2,14 +2,13 @@
 //! signal ends it.
 //!
 //! Spec: upstream `packages/opencode/src/cli/cmd/serve.ts` and
-//! `cli/network.ts`. What is ported: the two flags a headless server needs
-//! (`--port`, `--hostname`), the unsecured-server warning when no password is
-//! configured (`serve.ts:15-17`), and the address line (`serve.ts:20`) — on
-//! stdout, because it is the one thing a script consumes, where the warning
-//! and every other diagnostic go to stderr the way every subcommand here
-//! writes (deviation: serve-warning-is-stderr). Upstream's mDNS and CORS
-//! options name features this build does not have and are not carried
-//! (deviation: serve-carries-the-flags-ganja-can-honor).
+//! `cli/network.ts`. The CLI supports `--port` and `--hostname`, but not
+//! upstream's mDNS and CORS options.
+//!
+//! The bound URL goes to stdout for scripts. Without `GANJA_SERVER_PASSWORD`,
+//! a Unix loopback server creates a private credential for this launch and
+//! prints its file path to stderr. Other binds require a configured password.
+//! A non-loopback bind warns on stderr that the listener uses plaintext HTTP.
 //!
 //! The engine is assembled exactly the way `run` assembles one — same
 //! config, provider, tools, permissions, agents, instructions, storage — with

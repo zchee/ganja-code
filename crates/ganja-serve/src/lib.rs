@@ -8,12 +8,10 @@
 //! terminal must never pull an HTTP server, and CI asserts it the same
 //! inverted way (`! cargo tree -p ganja-core -e normal | grep -q axum`).
 //!
-//! Four postures are load-bearing here and pinned by `tests/`:
+//! The following rules are pinned by `tests/`:
 //!
-//! * **A non-loopback bind with no password is refused at startup.** Upstream
-//!   warns and serves anyway (`cli/cmd/serve.ts:15-17`); this build treats an
-//!   open engine on a network interface as a mistake nobody meant to make
-//!   (deviation: non-loopback-requires-a-password).
+//! * **Every TCP listener requires credentials.** Callers supply them in
+//!   [`Listen::Tcp`], including when supplying an already-bound listener.
 //! * **The launch directory is the only directory served.** Upstream loads an
 //!   app instance per `x-opencode-directory` header
 //!   (`server/routes/instance/httpapi/middleware/workspace-routing.ts:87`);
@@ -101,8 +99,7 @@ pub use routes::{DIRECTORY_HEADER, EPOCH_HEADER};
 pub use socket::DirectoryRefusal;
 use tokio::net::TcpListener;
 
-/// The hostname a server binds when nobody chose one: loopback, so an
-/// unsecured default cannot face a network.
+/// The default bind address limits connections to the local host.
 pub const DEFAULT_HOSTNAME: &str = "127.0.0.1";
 
 /// The port tried first when none was asked for, upstream's legacy listener
@@ -298,17 +295,6 @@ pub enum ServeError {
     /// The operating system could not report the prebound listener's address.
     #[error("failed to read the already-bound TCP listener's local address")]
     ListenerAddress(#[source] io::Error),
-    /// A bind that faces the network was asked for with nothing guarding it.
-    /// Upstream warns and serves anyway; refusing is deliberate — see the
-    /// crate docs (deviation: non-loopback-requires-a-password).
-    #[error(
-        "refusing to bind {hostname} without a password: every route would be \
-         open to the network; set {PASSWORD_ENV}, or bind loopback"
-    )]
-    UnsecuredNonLoopback {
-        /// The hostname that was asked for.
-        hostname: String,
-    },
     /// The hostname is neither an IP address nor `localhost`. Resolving names
     /// is a resolver's job, and guessing what a name binds to is not.
     #[error("cannot bind {hostname}: use an IP address, or \"localhost\"")]
@@ -423,9 +409,9 @@ impl Handle {
 ///
 /// # Errors
 ///
-/// [`ServeError::UnsecuredNonLoopback`] before anything is bound, then the
-/// hostname and bind refusals above; for a Unix socket, the directory and
-/// live-socket refusals.
+/// Returns an error if the TCP hostname is invalid, the socket cannot be
+/// bound, or the journal cannot attach to the engine. Unix sockets also
+/// report directory and live-socket refusals.
 pub async fn serve(engine: Arc<Engine>, config: ServeConfig) -> Result<Handle, ServeError> {
     let bound = match &config.listen {
         Listen::Tcp { hostname, port, .. } => {
@@ -446,15 +432,14 @@ pub async fn serve(engine: Arc<Engine>, config: ServeConfig) -> Result<Handle, S
 }
 
 /// Serves `engine` on an already-bound TCP `listener`, without binding again.
-/// The listener's actual address determines whether credentials are required;
-/// `config.listen` must select TCP so its routes and credential guard agree.
+/// The supplied listener determines the address; `config.listen` must select
+/// TCP and supplies the credentials and Host check.
 ///
 /// # Errors
 ///
 /// [`ServeError::ExpectedTcp`] for a socket-classified config,
 /// [`ServeError::ListenerAddress`] when the local address is unavailable,
-/// [`ServeError::UnsecuredNonLoopback`] for a network-facing listener without
-/// credentials, or the journal's engine-subscription refusal.
+/// or an error if the journal cannot attach to the engine.
 /// Every refusal drops the supplied listener.
 pub async fn serve_on_tcp(
     engine: Arc<Engine>,
