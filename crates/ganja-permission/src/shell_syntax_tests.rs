@@ -62,6 +62,44 @@ fn each_simple_command_retains_its_complete_source_span() {
 }
 
 #[test]
+fn a_deny_rule_matches_a_quoted_or_escaped_name() {
+    for source in [
+        r#"'fi'rst 'two words'"#,
+        r#"fi\rst 'two words'"#,
+        r#"$'f\x69rst' 'two words'"#,
+        r#"$"first" 'two words'"#,
+    ] {
+        let view = ShellView::parse(source);
+        assert_eq!(view.commands[0].words, ["first", "two words"], "{source}");
+    }
+}
+
+#[test]
+fn a_quoted_argument_with_punctuation_is_inert() {
+    for source in ["first '[x] || $y'", "first \"x ? y\"", "first a\\ b", "first 2>&1"] {
+        assert!(ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
+fn a_name_produced_by_an_expansion_asks() {
+    for source in [
+        "$name value",
+        "first *",
+        "first =value",
+        "first ~name",
+        "first x=~name",
+        "first $(second)",
+        "A=b first",
+        "A=b; first",
+        "sh -c 'true'",
+        "first > $target",
+    ] {
+        assert!(!ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
 fn simple_commands_keep_their_own_source_and_name() {
     type Case<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
     let cases: &[Case<'_>] = &[

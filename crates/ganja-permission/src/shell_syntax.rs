@@ -14,6 +14,7 @@ pub(crate) struct ShellView<'a> {
 pub(crate) struct ShellCommand<'a> {
     pub(crate) text: &'a str,
     pub(crate) name: Option<&'a str>,
+    pub(crate) words: Vec<String>,
 }
 
 impl<'a> ShellView<'a> {
@@ -30,6 +31,11 @@ impl<'a> ShellView<'a> {
         loop {
             let node = cursor.node();
             view.inspectable &= supported_shape(node);
+            if node.kind() == "file_redirect"
+                && let Some(target) = node.child_by_field_name("destination")
+            {
+                view.inspectable &= dequote(&source[target.byte_range()]).1;
+            }
             if matches!(node.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect")
                 && node.parent().is_some_and(|p| {
                     p.kind() == "redirected_statement" && p.child_by_field_name("body").is_some()
@@ -67,9 +73,13 @@ impl<'a> ShellView<'a> {
             };
             if let Some(name) = name {
                 endings.insert(node.end_byte(), (view.commands.len(), node.start_byte()));
+                let (words, literal) =
+                    if name.is_some() { command_words(node, source) } else { (Vec::new(), false) };
+                view.inspectable &= literal;
                 view.commands.push(ShellCommand {
                     text: &source[node.byte_range()],
                     name: name.map(|n| &source[n.byte_range()]),
+                    words,
                 });
             }
             if cursor.goto_first_child() {
@@ -121,6 +131,172 @@ fn shell_name(name: &str) -> Option<ShellName> {
         | "zmodload" | "zparseopts" | "zregexparse" | "zstyle" => ShellName::ChangesState,
         _ => return None,
     })
+}
+
+fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, bool) {
+    let mut words = Vec::new();
+    let mut literal = true;
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if matches!(cursor.field_name(), Some("name" | "argument"))
+                || matches!(node.kind(), "declaration_command" | "unset_command" | "test_command")
+            {
+                let (word, plain) = dequote(&source[child.byte_range()]);
+                literal &= plain;
+                words.push(word);
+            } else if child.kind() == "variable_assignment" {
+                literal = false;
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    if words.is_empty() {
+        return (words, false);
+    }
+    let name = words[0].rsplit('/').next().unwrap_or_default();
+    let args = &words[1..];
+    literal &= match shell_name(name) {
+        Some(ShellName::Wrapper | ShellName::ChangesState | ShellName::Reserved) => false,
+        Some(ShellName::Output) => !args.iter().any(|a| a.starts_with('-') || a.contains("%n")),
+        _ => {
+            !matches!(
+                name,
+                "bash"
+                    | "sh"
+                    | "dash"
+                    | "zsh"
+                    | "ksh"
+                    | "fish"
+                    | "python"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
+                    | "node"
+                    | "lua"
+                    | "php"
+            ) || !args.iter().any(|a| a.starts_with('-'))
+        }
+    };
+    (words, literal)
+}
+
+// Shell-quoting libraries generate escaped text or split POSIX command lines;
+// here the grammar has already identified one word and no expansion may run.
+fn dequote(raw: &str) -> (String, bool) {
+    let mut chars = raw.chars().peekable();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut quote = None;
+    let mut ansi = false;
+    let mut literal = true;
+    while let Some(c) = chars.next() {
+        if quote == Some(c) {
+            quote = None;
+            ansi = false;
+            continue;
+        }
+        if quote.is_none() && c == '$' && matches!(chars.peek(), Some('\'' | '"')) {
+            literal = false;
+            quote = chars.next();
+            ansi = quote == Some('\'');
+            continue;
+        }
+        if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            continue;
+        }
+        if ansi && c == '\\' {
+            decode_escape(&mut chars, &mut bytes);
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            if quote == Some('"') {
+                literal = false;
+            }
+            if let Some(&next) = chars.peek()
+                && (quote.is_none() || matches!(next, '$' | '`' | '"' | '\\' | '\n'))
+            {
+                chars.next();
+                if next != '\n' {
+                    bytes.extend_from_slice(next.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                continue;
+            }
+        }
+        literal &= match quote {
+            Some('\'') => true,
+            Some('"') => !matches!(c, '$' | '`' | '\\'),
+            _ => c.is_alphanumeric() || "_-./~:+,@=%".contains(c),
+        };
+        bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    let word = String::from_utf8_lossy(&bytes).into_owned();
+    literal &= quote.is_none()
+        && !word.starts_with('=')
+        && (!word.starts_with('~') || word.starts_with("~/"));
+    if let Some((key, value)) = word.split_once('=')
+        && !key.is_empty()
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        literal &= !value.starts_with('~') && !value.contains(":~");
+    }
+    (word, literal)
+}
+
+fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut Vec<u8>) {
+    let Some(c) = chars.next() else {
+        out.push(b'\\');
+        return;
+    };
+    let (base, digits, mut value) = match c {
+        'x' => (16, 2, 0),
+        'u' => (16, 4, 0),
+        'U' => (16, 8, 0),
+        '0'..='7' => (8, 2, u32::from(c) - u32::from('0')),
+        _ => {
+            match c {
+                'a' => out.push(7),
+                'b' => out.push(8),
+                'e' | 'E' => out.push(27),
+                'f' => out.push(12),
+                'n' => out.push(10),
+                'r' => out.push(13),
+                't' => out.push(9),
+                'v' => out.push(11),
+                '\\' | '\'' | '"' | '?' => out.push(c as u8),
+                'c' if chars.peek().is_some_and(|c| c.is_ascii()) => {
+                    if let Some(n) = chars.next() {
+                        out.push(if n == '?' { 127 } else { n as u8 & 31 });
+                    }
+                }
+                '\n' => (),
+                _ => {
+                    out.push(b'\\');
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            return;
+        }
+    };
+    let mut consumed = false;
+    for _ in 0..digits {
+        let Some(d) = chars.peek().and_then(|v| v.to_digit(base)) else { break };
+        chars.next();
+        consumed = true;
+        value = value * base + d;
+    }
+    if !consumed && base == 16 {
+        out.extend_from_slice(&[b'\\', c as u8]);
+    } else if matches!(c, 'u' | 'U') {
+        if let Some(v) = char::from_u32(value) {
+            out.extend_from_slice(v.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    } else {
+        out.push(value as u8);
+    }
 }
 
 fn supported_shape(node: Node<'_>) -> bool {
