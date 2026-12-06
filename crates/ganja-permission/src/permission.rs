@@ -1592,48 +1592,54 @@ impl Store {
         })
     }
 
-    /// Moves a file that is not a ruleset aside, so the next write starts from
-    /// something this build wrote.
-    ///
-    /// Failing to move it is not worth reporting twice: whatever stopped the
-    /// rename will stop the write too, and that is already a warning.
     /// Names, once per store, the stored shell answers the command view can
     /// never apply.
     ///
     /// Such a rule allows a command that is not inert — a wrapper, a
     /// state-changing builtin, an expansion — and that command now asks
     /// whatever rule would allow it. The answer stays stored, so the report is
-    /// the only place the person learns it no longer does anything. The
-    /// marker beside the store records that the report ran.
+    /// the only place the person learns it no longer does anything.
+    ///
+    /// The marker beside the store elects the one load that reports: it is
+    /// created only if absent, and only the load that created it speaks, so
+    /// loads starting together report once between them. A marker that cannot
+    /// be created for another reason does not silence the report. Only a store
+    /// with something to report gets a marker: no answer stored from here on
+    /// can be one of these, so a store with none is left as the only file
+    /// beside it.
     ///
     /// Returns the reported patterns, so a caller that loads the store before
     /// anything takes the terminal can print them too.
     fn report_unmatchable(&self, rules: &[Rule]) -> Vec<String> {
-        let marker = self.path.with_file_name(VIEW_REPORTED);
-        if marker.exists() {
+        let unmatchable: Vec<&Rule> = rules.iter().filter(|rule| never_applies(rule)).collect();
+        if unmatchable.is_empty() {
             return Vec::new();
         }
-        let mut reported = Vec::new();
-        for rule in rules.iter().filter(|rule| never_applies(rule)) {
-            tracing::warn!(path = %self.path.display(), pattern = %rule.pattern, "{UNMATCHABLE}");
-            reported.push(rule.pattern.clone());
-        }
-        // Only a store that had something to report gets a marker: no answer
-        // stored from here on can be one of these, so a store with none is
-        // left as the only file beside it.
-        if !reported.is_empty()
-            && let Err(error) = fs::write(&marker, b"")
-        {
-            tracing::debug!(
+        let marker = self.path.with_file_name(VIEW_REPORTED);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Vec::new(),
+            Err(error) => tracing::debug!(
                 path = %marker.display(),
                 %error,
                 "the report of unmatchable answers could not be marked as done"
-            );
+            ),
         }
 
-        reported
+        unmatchable
+            .into_iter()
+            .map(|rule| {
+                tracing::warn!(path = %self.path.display(), pattern = %rule.pattern, "{UNMATCHABLE}");
+                rule.pattern.clone()
+            })
+            .collect()
     }
 
+    /// Moves a file that is not a ruleset aside, so the next write starts from
+    /// something this build wrote.
+    ///
+    /// Failing to move it is not worth reporting twice: whatever stopped the
+    /// rename will stop the write too, and that is already a warning.
     fn quarantine(&self) {
         let aside = self.path.with_file_name(QUARANTINE);
         match fs::rename(&self.path, &aside) {

@@ -2356,3 +2356,37 @@ fn a_project_ask_on_the_command_behind_a_wrapper_names_its_file() {
     assert_eq!(other.action, Decision::Ask, "a wrapper asks by default");
     assert_eq!(other.asker, None);
 }
+
+/// Loads of one store that start together report its unmatchable answers
+/// once between them: one load is elected by creating the marker, and the
+/// others stay quiet.
+#[test]
+fn loads_started_together_report_unmatchable_answers_once() {
+    const LOADS: usize = 16;
+    for _ in 0..8 {
+        let directory = temporary();
+        write_store(
+            &directory,
+            &json!({
+                "version": VERSION,
+                "rules": [{ "permission": "bash", "pattern": "nohup *", "action": "allow" }],
+            }),
+        );
+        let start = Arc::new(std::sync::Barrier::new(LOADS));
+        let path = directory.path().join(FILE);
+        let loads: Vec<_> = (0..LOADS)
+            .map(|_| {
+                let (start, path) = (Arc::clone(&start), path.clone());
+                thread::spawn(move || {
+                    start.wait();
+                    let mut lines = Vec::new();
+                    Permissions::open(path).write_unmatchable(&mut lines).expect("the lines write");
+                    String::from_utf8(lines).expect("the lines are text").lines().count()
+                })
+            })
+            .collect();
+        let reported: usize = loads.into_iter().map(|load| load.join().expect("a load")).sum();
+
+        assert_eq!(reported, 1, "one load reports, the rest stay quiet");
+    }
+}
