@@ -130,11 +130,13 @@ pub(crate) async fn assemble(
     let skill_roots = instruction::skill_roots(&config, cwd);
     tools = tools.with(Arc::new(ganja_core::tool::skill::SkillTool::over(skill_roots.clone())));
 
+    let mut permissions = ganja_permission::Permissions::load(cwd);
+    permissions.set_project_layer(Arc::clone(&config.project_layer), agents.default_agent());
     let mut engine = Engine::persistent(
         selection.provider,
         selection.model,
         Arc::new(tools),
-        ganja_permission::Permissions::load(cwd),
+        permissions,
         storage.clone(),
     )
     .with_agents(agents)

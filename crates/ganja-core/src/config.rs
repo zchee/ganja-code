@@ -1734,6 +1734,9 @@ pub struct Config {
     /// where a plain `bool` would have every tier assert a default.
     /// [`Config::snapshots_enabled`] is what reads it.
     pub snapshot: Option<bool>,
+    /// Checkout-wide and per-agent restrictions, independent of the trusted rules.
+    #[serde(skip)]
+    pub project_layer: std::sync::Arc<crate::permission::ProjectLayer>,
     /// Project declarations not applied during loading. Only the file and key are retained.
     #[serde(skip)]
     pub disabled_project_entries: BTreeSet<(PathBuf, String)>,
@@ -3081,6 +3084,11 @@ impl Config {
         let mut disabled = |key: &str| {
             self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
         };
+        for rule in std::mem::take(&mut other.permission).rules() {
+            if !std::sync::Arc::make_mut(&mut self.project_layer).insert(None, path, rule) {
+                disabled("permission");
+            }
+        }
         if !other.hooks.is_empty() {
             other.hooks.clear();
             disabled("hooks");

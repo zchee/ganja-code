@@ -14,6 +14,40 @@ use crate::judge::Screen;
 use crate::permission::{Action, Decision, Permissions, Rule};
 
 #[test]
+fn a_project_ask_never_overrides_a_trusted_deny() {
+    for text in
+        ["permission = 'ask'", "[permission]\nbash = 'ask'", "[permission.bash]\n'*' = 'ask'"]
+    {
+        let mut config = parse("[permission]\nbash = 'deny'").expect("trusted config");
+        config
+            .merge_project(parse(text).expect("project config"), Path::new("ganja.toml"))
+            .expect("valid project policy");
+        let mut permissions = Permissions::default();
+        permissions.set_project_layer(config.project_layer.clone(), "build");
+        permissions.set_baseline(config.permission.rules());
+        assert_eq!(
+            permissions.gate("bash", &serde_json::json!({"command": "true"})).action,
+            Decision::Deny,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_project_file_cannot_allow_a_tool_unasked() {
+    let mut config = Config::default();
+    let project = parse("[permission]\nbash = 'allow'").expect("project config");
+    config.merge_project(project, Path::new("ganja.toml")).expect("valid project policy");
+    let mut permissions = Permissions::default();
+    permissions.set_project_layer(config.project_layer.clone(), "build");
+    permissions.set_baseline(config.permission.rules());
+    assert_eq!(
+        permissions.gate("bash", &serde_json::json!({"command": "true"})).action,
+        Decision::Ask
+    );
+}
+
+#[test]
 fn a_project_lsp_map_never_switches_lsp_on() {
     for trusted in [None, Some(LspConfig::Enabled(false))] {
         let mut config = Config { lsp: trusted.clone(), ..Config::default() };

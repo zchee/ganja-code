@@ -262,11 +262,13 @@ pub async fn run(
     // this function closes whatever the wire holds (**D556**), and by then the
     // engine has moved into the app.
     let provider = Arc::clone(&selection.provider);
+    let mut permissions = ganja_permission::Permissions::load(&cwd);
+    permissions.set_project_layer(Arc::clone(&config.project_layer), agents.default_agent());
     let mut engine = Engine::persistent(
         selection.provider,
         model,
         Arc::new(tools),
-        ganja_permission::Permissions::load(&cwd),
+        permissions,
         // Cloned, not moved: the socket a lead serves answers its session
         // routes from the same store, handed over in the lead arm below.
         storage.clone(),
