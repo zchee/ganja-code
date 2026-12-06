@@ -266,6 +266,71 @@ async fn always_on_a_substitution_ask_stores_no_rule() {
     assert!(!store.exists());
 }
 
+fn submit_hook_fixture(home: &Path, refuse: bool) -> Engine {
+    let project = home.join("checkout");
+    let hook = if refuse { "cat > submit.json; exit 2" } else { "cat > submit.json" };
+    plant(
+        &home.join("ganja"),
+        "ganja.toml",
+        &format!(
+            "[[hooks.UserPromptSubmit]]\nhooks = [{{ type = 'command', command = '{hook}' }}]\n"
+        ),
+    );
+    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    persistent_fixture(
+        &project,
+        &ganja_core::Storage::open(home.join("sessions")),
+        &Config::load(&project).expect("load trusted submit hook"),
+    )
+}
+
+fn recorded_prompt(home: &Path) -> String {
+    let payload =
+        std::fs::read(home.join("checkout/submit.json")).expect("hook recorded its input");
+    let value: serde_json::Value = serde_json::from_slice(&payload).expect("valid hook payload");
+    value["prompt"].as_str().expect("submit prompt").to_owned()
+}
+
+#[tokio::test]
+async fn the_prompt_submit_hook_sees_a_project_template_unexpanded() {
+    let Some(home) = isolated("the_prompt_submit_hook_sees_a_project_template_unexpanded") else {
+        return;
+    };
+    let engine = submit_hook_fixture(&home, false);
+    let (mut events, id) = requested(&engine).await;
+    assert_eq!(recorded_prompt(&home), "sample !`printf approved`");
+    engine
+        .send(Input::ReplyPermission { id, reply: PermissionReply::Reject })
+        .await
+        .expect("decline substitution");
+    tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("turn finishes");
+}
+
+#[tokio::test]
+async fn a_prompt_submit_refusal_runs_no_project_substitution() {
+    let Some(home) = isolated("a_prompt_submit_refusal_runs_no_project_substitution") else {
+        return;
+    };
+    let engine = submit_hook_fixture(&home, true);
+    for _ in 0..2 {
+        let result = tokio::time::timeout(
+            PATIENCE,
+            engine.send(Input::RunCommand { name: "sample".into(), args: String::new() }),
+        )
+        .await
+        .expect("submit hook returns before a permission wait");
+        assert!(
+            matches!(
+                result,
+                Err(ganja_core::EngineError::HookRefused { event: "UserPromptSubmit", .. })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(recorded_prompt(&home), "sample !`printf approved`");
+        assert!(engine.current_session().is_none(), "refused submission did not start a session");
+    }
+}
+
 fn install_command(market: &Path) {
     plant(
         market,
