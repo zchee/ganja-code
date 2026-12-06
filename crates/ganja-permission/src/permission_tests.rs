@@ -1081,9 +1081,9 @@ fn a_remembered_verb_cannot_be_pointed_at_a_file_outside_the_project() {
 /// well be remembered. What has to stop the pair is the directory the move
 /// names, because every later command in the same shell runs there.
 ///
-/// This is why the scan walks [`chunks`] rather than [`commands`]: the latter
-/// drops exactly these, and upstream's `FILES` set includes the moves for
-/// exactly this reason.
+/// This is why the scan walks every parsed command rather than [`commands`]:
+/// the latter drops exactly these, and upstream's `FILES` set includes the
+/// moves for exactly this reason.
 #[test]
 fn a_move_that_takes_the_next_command_out_of_the_project_is_scanned_too() {
     let store = temporary();
@@ -1874,4 +1874,307 @@ fn write_store(directory: &TempDir, document: &serde_json::Value) {
         serde_json::to_vec_pretty(document).expect("the fixture serializes"),
     )
     .expect("the fixture writes");
+}
+
+/// A shell permission set holding `rules` and nothing stored.
+fn shell_rules(rules: &[(&str, Action)]) -> Permissions {
+    let mut permissions = memory();
+    permissions.rules = rules
+        .iter()
+        .map(|(pattern, action)| Rule {
+            permission: "shell".to_owned(),
+            pattern: (*pattern).to_owned(),
+            action: action.clone(),
+        })
+        .collect();
+
+    permissions
+}
+
+/// The parse changes how a call is cut into commands, not what a plain
+/// command is called: every text and every remembered name below is the
+/// one the operator splitter produced before the parse replaced it.
+#[test]
+fn inert_commands_keep_the_texts_and_names_they_had() {
+    for (command, texts, names) in [
+        ("git status", &["git status"][..], &["git status"][..]),
+        ("cargo test -p ganja-permission", &["cargo test -p ganja-permission"], &["cargo test"]),
+        (r#"git commit -m "a && b""#, &[r#"git commit -m "a && b""#], &["git commit"]),
+        ("ls -la | wc -l", &["ls -la", "wc -l"], &["ls", "wc"]),
+        ("cd build && cargo build", &["cargo build"], &["cargo build"]),
+        ("printf 'a|b'; true", &["printf 'a|b'", "true"], &["printf", "true"]),
+        ("npm run dev || echo failed", &["npm run dev", "echo failed"], &["npm run dev", "echo"]),
+    ] {
+        let view = crate::shell_syntax::ShellView::parse(command);
+        assert!(view.inspectable, "{command} is inert");
+        let judged = super::commands(&view);
+        assert_eq!(judged, texts, "the texts judged for {command}");
+        let named: Vec<String> = judged.iter().map(|text| name_of(text)).collect();
+        assert_eq!(named, names, "the names remembered for {command}");
+    }
+}
+
+/// Quote removal and the escape-decoding quote forms happen before a deny
+/// rule is consulted, so no spelling of a refused name runs.
+#[test]
+fn a_deny_rule_matches_a_quoted_or_escaped_name() {
+    let permissions = shell_rules(&[("printf *", Action::Deny)]);
+    for command in [
+        "'printf' a",
+        r#""printf" a"#,
+        r"pr\intf a",
+        "$'printf' a",
+        r"$'\x70rintf' a",
+        r#"$"printf" a"#,
+    ] {
+        assert_eq!(permissions.gate("shell", &shell(command)).action, Decision::Deny, "{command}");
+    }
+}
+
+/// A name an expansion produces is not known before the shell runs, so the
+/// call is put to the person instead of being judged by its spelling.
+#[test]
+fn a_name_produced_by_an_expansion_asks() {
+    let permissions = shell_rules(&[("printf *", Action::Deny)]);
+    let decision = permissions.gate("shell", &shell("$program a"));
+
+    assert_eq!(decision.action, Decision::Ask);
+    assert!(decision.learned().is_empty(), "{:?}", decision.learned());
+}
+
+/// Quoted text is literal, so a pattern argument with punctuation keeps a
+/// remembered command allowed and offers "always" when asked.
+#[test]
+fn a_quoted_argument_with_punctuation_is_inert() {
+    let command = "grep 'a|b(c)*' notes";
+    let asked = memory().gate("shell", &shell(command));
+    assert_eq!(asked.action, Decision::Ask);
+    assert_eq!(
+        asked.learned().iter().map(|rule| rule.pattern.as_str()).collect::<Vec<_>>(),
+        ["grep *"]
+    );
+
+    let permissions = shell_rules(&[("grep *", Action::Allow)]);
+    assert_eq!(permissions.gate("shell", &shell(command)).action, Decision::Allow);
+}
+
+/// Duplicating a descriptor starts nothing, so it neither splits the command
+/// nor stops a remembered answer from covering it.
+#[test]
+fn a_descriptor_redirect_is_inert() {
+    let command = "printf a 2>&1";
+    let asked = memory().gate("shell", &shell(command));
+    assert_eq!(asked.action, Decision::Ask);
+    assert_eq!(
+        asked.learned().iter().map(|rule| rule.pattern.as_str()).collect::<Vec<_>>(),
+        ["printf *"]
+    );
+
+    let permissions = shell_rules(&[("printf *", Action::Allow)]);
+    assert_eq!(permissions.gate("shell", &shell(command)).action, Decision::Allow);
+}
+
+/// A wrapper runs the command it is handed, so a deny on that command is
+/// consulted for the words after the wrapper too.
+#[test]
+fn a_deny_rule_reaches_through_a_wrapper() {
+    let permissions = shell_rules(&[("printf *", Action::Deny)]);
+
+    assert_eq!(permissions.gate("shell", &shell("nohup printf a")).action, Decision::Deny);
+}
+
+/// A deny on a command nested in a substitution refuses the whole call.
+#[test]
+fn a_deny_rule_refuses_a_command_nested_in_a_substitution() {
+    let permissions = shell_rules(&[("printf *", Action::Deny), ("true *", Action::Allow)]);
+
+    assert_eq!(permissions.gate("shell", &shell(r#"true "$(printf a)""#)).action, Decision::Deny);
+}
+
+/// A command whose meaning the parse cannot pin down asks even where an
+/// "always" answer covers its name, and answering "always" stores nothing.
+/// One case per kind of command that is not inert.
+#[test]
+fn a_command_that_is_not_inert_asks_under_a_matching_allow_and_remembers_nothing() {
+    for (class, command, allowed) in [
+        ("expansion", "printf $HOME", &["printf *"][..]),
+        ("glob", "printf *.txt", &["printf *"]),
+        ("word-initial equals", "printf =x", &["printf *"]),
+        ("named home", "printf ~operator", &["printf *"]),
+        ("wrapper", "nohup printf a", &["nohup *", "printf *"]),
+        ("zsh modifier", "noglob printf a", &["noglob *", "printf *"]),
+        ("reserved word", "if true; then printf a; fi", &["true *", "printf *"]),
+        ("state builtin then a literal command", "export A=b; printf a", &["export *", "printf *"]),
+        ("variable-assigning builtin", "printf -v out a", &["printf *"]),
+        ("trap", "trap 'printf a' EXIT", &["trap *", "printf *"]),
+        ("leading assignment", "A=b printf a", &["A=b *", "printf *"]),
+        ("inline program", "bash -c 'printf a'", &["bash *", "printf *"]),
+        ("parse error", "printf a |", &["printf *"]),
+    ] {
+        let rules: Vec<(&str, Action)> =
+            allowed.iter().map(|pattern| (*pattern, Action::Allow)).collect();
+        let decision = shell_rules(&rules).gate("shell", &shell(command));
+
+        assert_eq!(decision.action, Decision::Ask, "{class}: {command}");
+        assert!(decision.learned().is_empty(), "{class}: {command}: {:?}", decision.learned());
+    }
+}
+
+/// `ganja` subcommands write different things, so one answer names the
+/// subcommand it was given and leaves the others asking.
+#[test]
+fn one_answer_to_a_ganja_subcommand_does_not_cover_another() {
+    let mut permissions = memory();
+    let decision = permissions.gate("shell", &shell("ganja mcp list"));
+    assert_eq!(
+        decision.learned().iter().map(|rule| rule.pattern.as_str()).collect::<Vec<_>>(),
+        ["ganja mcp list *"]
+    );
+    permissions.remember(&decision);
+
+    assert_eq!(permissions.gate("shell", &shell("ganja mcp list")).action, Decision::Allow);
+    for other in ["ganja mcp add stub", "ganja config migrate", "ganja auth logout"] {
+        assert_eq!(permissions.gate("shell", &shell(other)).action, Decision::Ask, "{other}");
+    }
+}
+
+/// When the tool itself was already allowed and only the place it works
+/// asked, "always" remembers that place and nothing about the tool.
+#[test]
+fn an_always_answer_about_a_directory_does_not_allow_the_whole_tool() {
+    let store = temporary();
+    let project = temporary();
+    let elsewhere = temporary();
+    let file = elsewhere.path().join("notes");
+    fs::write(&file, "").expect("the outside file writes");
+
+    let mut permissions = scoped(&store, &project);
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "cat *".to_owned(),
+        action: Action::Allow,
+    });
+    for (tool, args) in [
+        ("shell", shell(&format!("cat {}", posix(&file)))),
+        ("read", json!({ "filePath": file.to_string_lossy() })),
+    ] {
+        let decision = permissions.gate(tool, &args);
+
+        assert_eq!(decision.action, Decision::Ask, "{tool}");
+        assert!(!decision.learned().is_empty(), "{tool}: the directory is offered");
+        assert!(
+            decision.learned().iter().all(|rule| rule.permission == EXTERNAL_DIRECTORY),
+            "{tool}: {:?}",
+            decision.learned()
+        );
+    }
+}
+
+/// A project, a directory beside it, and a permission set that knows where
+/// the project is. The store lives in a third directory.
+fn beside_a_project() -> (TempDir, TempDir, TempDir, Permissions) {
+    let store = temporary();
+    let project = temporary();
+    let elsewhere = temporary();
+    let permissions = scoped(&store, &project);
+
+    (store, project, elsewhere, permissions)
+}
+
+/// A redirect writes or reads its target whatever command it is attached
+/// to, so the target is placed like any path argument.
+#[test]
+fn a_redirect_outside_the_project_is_gated_whatever_the_verb() {
+    let (_store, _project, elsewhere, permissions) = beside_a_project();
+    let outside = posix(elsewhere.path());
+
+    for command in [format!("printf a > {outside}/out"), format!("wc -l < {outside}/notes")] {
+        let decision = permissions.gate("shell", &shell(&command));
+
+        assert_eq!(decision.action, Decision::Ask, "{command}");
+        assert_eq!(decision.directories, [resolve(elsewhere.path())], "{command}");
+    }
+}
+
+/// A `cd` at the top of the call moves where the paths after it resolve.
+#[test]
+fn a_cd_moves_the_base_for_the_commands_after_it() {
+    let (_store, project, _elsewhere, permissions) = beside_a_project();
+    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
+    let parent = resolve(project.path()).parent().expect("a project has a parent").to_owned();
+
+    let decision = permissions.gate("shell", &shell("cd sub && rm ../../notes"));
+
+    assert_eq!(decision.action, Decision::Ask);
+    assert!(decision.directories.contains(&parent), "{:?}", decision.directories);
+}
+
+/// A `cd` inside a loop runs any number of times, so where later paths
+/// resolve is unknown; its own destination is still placed.
+#[test]
+fn a_cd_inside_a_loop_makes_later_paths_ask() {
+    let (_store, _project, elsewhere, mut permissions) = beside_a_project();
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "*".to_owned(),
+        action: Action::Allow,
+    });
+    let outside = posix(elsewhere.path());
+
+    let decision = permissions
+        .gate("shell", &shell(&format!("for d in one; do cd {outside}; done; rm notes")));
+
+    assert_eq!(decision.action, Decision::Ask);
+    assert!(
+        decision.directories.contains(&resolve(elsewhere.path())),
+        "{:?}",
+        decision.directories
+    );
+    assert!(decision.learned().is_empty(), "{:?}", decision.learned());
+}
+
+/// zsh reads `cd old new` as a substitution in the current directory, so
+/// the base after it is unknown and a later relative path asks.
+#[test]
+fn a_two_operand_cd_makes_later_paths_ask() {
+    let (_store, _project, _elsewhere, mut permissions) = beside_a_project();
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "cat *".to_owned(),
+        action: Action::Allow,
+    });
+    assert_eq!(permissions.gate("shell", &shell("cd sub; cat notes")).action, Decision::Allow);
+
+    let decision = permissions.gate("shell", &shell("cd sub other; cat notes"));
+
+    assert_eq!(decision.action, Decision::Ask);
+    assert!(decision.learned().is_empty(), "{:?}", decision.learned());
+}
+
+/// A destination written as an option's value is a path like any other.
+#[test]
+fn an_option_attached_destination_is_gated() {
+    let (_store, _project, elsewhere, permissions) = beside_a_project();
+    let outside = posix(elsewhere.path());
+
+    let decision =
+        permissions.gate("shell", &shell(&format!("cp --target-directory={outside} notes")));
+
+    assert_eq!(decision.action, Decision::Ask);
+    assert_eq!(decision.directories, [resolve(elsewhere.path())]);
+}
+
+/// Any command handed an absolute, home-led or climbing path is placed by
+/// it, not only the commands known to name files.
+#[test]
+fn an_absolute_or_climbing_argument_of_any_verb_is_gated() {
+    let (_store, project, elsewhere, permissions) = beside_a_project();
+    let outside = posix(elsewhere.path());
+    let parent = resolve(project.path()).parent().expect("a project has a parent").to_owned();
+
+    let absolute = permissions.gate("shell", &shell(&format!("grep x {outside}/notes")));
+    assert_eq!(absolute.directories, [resolve(elsewhere.path())]);
+
+    let climbing = permissions.gate("shell", &shell("grep x ../notes"));
+    assert_eq!(climbing.directories, [parent]);
 }

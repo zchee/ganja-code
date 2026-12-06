@@ -113,6 +113,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::project::Project;
+use crate::shell_syntax::{ShellCommand, ShellView};
 
 /// File the rules are stored in, under the project's data directory.
 pub const FILE: &str = "permissions.json";
@@ -241,17 +242,6 @@ const CWD_COMMANDS: &[&str] = &["cd", "chdir", "popd", "pushd", "push-location",
 /// shell along with it.
 const FILE_COMMANDS: &[&str] = &["cat", "chmod", "chown", "cp", "mkdir", "mv", "rm", "touch"];
 
-/// Characters that end one command and begin the next.
-///
-/// This is not a shell parser. Upstream runs the command through a real
-/// grammar and takes one pattern per command node; here the text is split at
-/// the operators that separate commands, ignoring any inside quotes. The
-/// difference shows up on constructs a split cannot see through — a command
-/// substitution's text lands in the surrounding pattern as well as its own —
-/// and always in the direction of producing more patterns, each of which has
-/// to be allowed, so the error is towards asking.
-const SEPARATORS: &[char] = &[';', '\n', '&', '|', '(', ')', '`'];
-
 /// Distinguishes the temporary files of writes that overlap, so that two of
 /// them cannot end up sharing one and renaming each other's half-written
 /// bytes into place.
@@ -303,6 +293,14 @@ const ARITY: &[(&str, usize)] = &[
     ("export", 1),
     ("firebase", 2),
     ("flyctl", 2),
+    // Not upstream's: ganja's own subcommands write different things, and
+    // the ones that change configuration or credentials are named by their
+    // verb so one answer does not cover another.
+    ("ganja", 2),
+    ("ganja auth", 3),
+    ("ganja config", 3),
+    ("ganja mcp", 3),
+    ("ganja plugin", 3),
     ("gcloud", 3),
     ("gh", 3),
     ("git", 2),
@@ -995,7 +993,16 @@ impl Permissions {
         args: &serde_json::Value,
         unmatched: Option<Decision>,
     ) -> CallDecision {
-        let directories = self.outside_dirs(tool, args);
+        // One parse per call: the patterns judged, the readings only a
+        // refusing rule is consulted on, where the call works and what an
+        // "always" would store all come from this view, so they cannot
+        // describe different commands.
+        let view = SHELL_LIKE
+            .contains(&tool)
+            .then(|| args.get(COMMAND).and_then(serde_json::Value::as_str))
+            .flatten()
+            .map(ShellView::parse);
+        let Located { directories, unplaced } = self.outside_dirs(tool, args, view.as_ref());
 
         // Upstream raises this one first and on its own (`tool/shell.ts`,
         // `ask`), and it is asked about even when the call produces no
@@ -1015,7 +1022,16 @@ impl Permissions {
             .max()
             .unwrap_or(Decision::Allow);
 
-        let patterns = self.patterns(tool, args);
+        // A call the parse cannot prove inert asks whatever rule would allow
+        // it, and an "always" answer to it stores nothing. So does one with a
+        // relative path the scan above could not place, because a move before
+        // it left the directory it resolves from unknown.
+        let opaque = unplaced || view.as_ref().is_some_and(|view| !view.inspectable);
+        let patterns = match &view {
+            Some(view) => commands(view).into_iter().map(str::to_owned).collect(),
+            None => self.patterns(tool, args),
+        };
+        let readings = view.as_ref().map(restrictive_readings).unwrap_or_default();
 
         // Nothing to judge means the call is nothing but directory moves,
         // which [`moves_only`] has already proven cannot run anything else.
@@ -1026,11 +1042,19 @@ impl Permissions {
         // Upstream asks unless every pattern the call produces is allowed, so
         // one unfamiliar command in a chain is enough to stop the whole chain
         // — and one denied command refuses it, whatever the rest said.
+        //
+        // The readings after quote removal and behind a wrapper are consulted
+        // for refusals only: over-matching there can only stop a call, and
+        // sending them through the defaults would ask about every call.
         let asked = patterns
             .iter()
             .map(|pattern| self.decide(tool, pattern, unmatched))
+            .chain(readings.iter().filter_map(|reading| self.refuses(tool, reading)))
             .max()
             .unwrap_or(Decision::Allow);
+        // After the empty-patterns default, so a call whose parse found no
+        // command at all cannot land on Allow by having nothing to judge.
+        let asked = if opaque { asked.max(Decision::Ask) } else { asked };
 
         // Upstream answers the location dialog with the globs it asked with
         // (`tool/shell.ts`, `ask`: `always: globs`), so an "always" given to
@@ -1065,11 +1089,24 @@ impl Permissions {
                 });
             }
         }
-        learned.extend(always_rules(tool, args));
+        // When the tool itself was already allowed and only the location gate
+        // asked, the answer is about where the call works, so nothing about
+        // the tool is stored with it.
+        if asked > Decision::Allow {
+            learned.extend(always_rules(tool, view.as_ref()));
+        }
+        if opaque {
+            learned.clear();
+        }
 
         let project = patterns
             .iter()
             .filter_map(|pattern| self.project.judge(tool, pattern))
+            .chain(readings.iter().filter_map(|reading| {
+                self.project
+                    .judge(tool, reading)
+                    .filter(|entry| entry.rule.action.decision() > Decision::Allow)
+            }))
             .chain(directories.iter().filter_map(|directory| {
                 self.project.judge(EXTERNAL_DIRECTORY, &covering(directory))
             }))
@@ -1206,12 +1243,18 @@ impl Permissions {
     /// no caller derives it: a permission dialog has to name these, and one
     /// naming a set the judgement never saw would be asking about a different
     /// call than the one being decided.
-    fn outside_dirs(&self, tool: &str, args: &serde_json::Value) -> Vec<PathBuf> {
+    fn outside_dirs(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        view: Option<&ShellView<'_>>,
+    ) -> Located {
         let (Some(root), Some(cwd)) = (&self.root, &self.cwd) else {
-            return Vec::new();
+            return Located::default();
         };
         let text = |name| args.get(name).and_then(serde_json::Value::as_str);
         let mut found: Vec<PathBuf> = Vec::new();
+        let mut unplaced = false;
 
         if SHELL_LIKE.contains(&tool) {
             // Where the command runs — and so also where its own relative
@@ -1223,19 +1266,53 @@ impl Permissions {
                 found.push(base.clone());
             }
 
-            for chunk in text(COMMAND).map(chunks).unwrap_or_default() {
-                let tokens = tokens(&chunk);
-                if !tokens.first().is_some_and(|verb| names_files(verb)) {
+            // Every directory a relative path may resolve from at this point
+            // of the call, or [`None`] once that cannot be known. A `cd` that
+            // fails leaves the shell where it was, so a move adds a base
+            // rather than replacing one.
+            let mut bases = Some(vec![base.clone()]);
+            let mut place = |argument: &str, bases: &Option<Vec<PathBuf>>, found: &mut Vec<_>| {
+                let anchored = Path::new(argument).is_absolute() || argument.starts_with('~');
+                let candidates = match bases {
+                    _ if anchored => std::slice::from_ref(&base),
+                    Some(bases) => bases.as_slice(),
+                    None => {
+                        unplaced = true;
+                        return;
+                    }
+                };
+                for path in candidates.iter().filter_map(|from| arg_path(argument, from)) {
+                    if !path.starts_with(root) {
+                        found.push(holding(path));
+                    }
+                }
+            };
+
+            let commands = view.map_or(&[][..], |view| view.commands.as_slice());
+            let targets = view.map_or(&[][..], |view| view.redirect_targets.as_slice());
+            let (mut commands, mut targets) =
+                (commands.iter().peekable(), targets.iter().peekable());
+            loop {
+                // In the order the shell meets them, so a target is placed
+                // from the base the moves before it left behind.
+                let target_first = match (commands.peek(), targets.peek()) {
+                    (None, None) => break,
+                    (Some(command), Some((at, _))) => *at < command.start,
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                };
+                if target_first {
+                    let (_, target) = targets.next().expect("a target was peeked");
+                    place(target, &bases, &mut found);
                     continue;
                 }
-                for argument in path_args(&tokens) {
-                    let Some(path) = arg_path(argument, &base) else {
-                        continue;
-                    };
-                    if path.starts_with(root) {
-                        continue;
-                    }
-                    found.push(holding(path));
+                let command = commands.next().expect("a command was peeked");
+                let Some(verb) = command.words.first() else { continue };
+                for argument in located_args(&command.words) {
+                    place(argument, &bases, &mut found);
+                }
+                if CWD_COMMANDS.contains(&verb.as_str()) {
+                    bases = moved(bases, command);
                 }
             }
         } else if FILE_LIKE.contains(&tool)
@@ -1250,23 +1327,19 @@ impl Permissions {
         found.sort();
         found.dedup();
 
-        found
+        Located { directories: found, unplaced }
     }
 
     /// The patterns a call has to have allowed before it can run.
     ///
-    /// A shell command produces one per command it runs, and one that only
-    /// moves the shell around produces none. Every other tool produces the one
-    /// thing upstream checks it against: a fetch its URL, a write or an edit
-    /// its file, anything else the pattern its whole-tool rules are written
-    /// with.
+    /// A shell command's patterns come from its parse ([`commands`]); one
+    /// without a command is judged as the whole tool. Every other tool
+    /// produces the one thing upstream checks it against: a fetch its URL, a
+    /// write or an edit its file, anything else the pattern its whole-tool
+    /// rules are written with.
     fn patterns(&self, tool: &str, args: &serde_json::Value) -> Vec<String> {
         let argument = |name| args.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
 
-        if SHELL_LIKE.contains(&tool) {
-            return argument(COMMAND)
-                .map_or_else(|| vec![ANY.to_owned()], |command| commands(&command));
-        }
         if URL_LIKE.contains(&tool) {
             return vec![argument(URL).unwrap_or_else(|| ANY.to_owned())];
         }
@@ -1320,6 +1393,19 @@ impl Permissions {
             (None, None) if tool.starts_with(MCP_PREFIX) => Decision::Ask,
             (None, None) => Decision::Allow,
         }
+    }
+
+    /// What a rule that matches `reading` says, when it asks or refuses.
+    ///
+    /// [`None`] where no rule matches or the matching one allows: a reading
+    /// is another spelling of a command already judged by its text, so it
+    /// may only add a refusal, never an answer of its own or a default.
+    fn refuses(&self, tool: &str, reading: &str) -> Option<Decision> {
+        self.ordered()
+            .rev()
+            .find(|rule| matches(tool, &rule.permission) && matches(reading, &rule.pattern))
+            .map(|rule| rule.action.decision())
+            .filter(|decision| *decision > Decision::Allow)
     }
 }
 
@@ -1623,17 +1709,23 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// The rules an "always allow" answer to this call leaves behind.
-fn always_rules(tool: &str, args: &serde_json::Value) -> Vec<Rule> {
+///
+/// `view` is the call's parse when it is a shell call with a command; the
+/// caller stores none of these for a call the parse could not prove inert.
+fn always_rules(tool: &str, view: Option<&ShellView<'_>>) -> Vec<Rule> {
     let allow =
         |pattern: String| Rule { permission: tool.to_owned(), pattern, action: Action::Allow };
 
-    if SHELL_LIKE.contains(&tool)
-        && let Some(command) = args.get(COMMAND).and_then(serde_json::Value::as_str)
-    {
+    if let Some(view) = view {
         // One rule per command, naming the command and wildcarding its
-        // arguments. A command that needed no permission leaves no rule.
-        return commands(command)
+        // arguments. A command that needed no permission leaves no rule, and
+        // neither does one with no name — assignments or redirections alone —
+        // since there is nothing a rule could be named by.
+        return view
+            .commands
             .iter()
+            .filter(|command| command.name.is_some() && !moves_only(command.text))
+            .map(|command| command.text)
             .filter_map(|command| {
                 // A directory move that survived [`commands`] carries what a
                 // move cannot — see [`moves_only`]. Remembering it as `cd *`
@@ -1665,81 +1757,35 @@ fn always_rules(tool: &str, args: &serde_json::Value) -> Vec<Rule> {
     vec![allow(ANY.to_owned())]
 }
 
-/// The commands `command` runs that need a permission of their own, as the text
-/// of each.
+/// The commands a parsed call runs that need a permission of their own, as the
+/// source text of each.
 ///
-/// A chunk that only moves the shell around is left out, which is upstream's
+/// Every simple command the parse reaches counts, however deeply it is nested
+/// (lists, pipelines, groups, substitutions, function bodies). A command that
+/// only moves the shell around is left out, which is upstream's
 /// `!CWD.has(cmd)` guard on pattern collection (`tool/shell.ts`, `collect`).
-/// The path scan does **not** use this view — see [`chunks`].
-fn commands(command: &str) -> Vec<String> {
-    chunks(command).into_iter().filter(|chunk| !moves_only(chunk)).collect()
+/// The path scan reads every command, moves included
+/// ([`Permissions::outside_dirs`]): a move is what decides where the commands
+/// after it work.
+fn commands<'a>(view: &ShellView<'a>) -> Vec<&'a str> {
+    view.commands.iter().map(|command| command.text).filter(|text| !moves_only(text)).collect()
 }
 
-/// Every chunk `command` splits into at the operators that separate one command
-/// from the next.
+/// The other spellings of a parsed call's commands, for refusing rules only.
 ///
-/// Quoted separators belong to the command they sit in, so
-/// `git commit -m "a && b"` is one chunk, not two.
-///
-/// This is the whole list, directory moves included, and it is the view
-/// [`Permissions::outside_dirs`] scans for paths. Upstream keeps the same two
-/// views over one parse (`tool/shell.ts`, `collect`): its `FILES` scan visits
-/// every command node, while only the nodes that are *not* directory moves
-/// contribute a pattern. Scanning [`commands`] instead would never see
-/// `cd /etc && cat passwd`, where the move is what takes the command after it
-/// out of the project.
-fn chunks(command: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut characters = command.chars().peekable();
-
-    while let Some(character) = characters.next() {
-        match character {
-            '\\' if quote != Some('\'') => {
-                current.push(character);
-                if let Some(escaped) = characters.next() {
-                    current.push(escaped);
-                }
-            }
-            '\'' | '"' => {
-                match quote {
-                    Some(open) if open == character => quote = None,
-                    None => quote = Some(character),
-                    Some(_) => {}
-                }
-                current.push(character);
-            }
-            _ if quote.is_some() => current.push(character),
-            _ if SEPARATORS.contains(&character) => {
-                // `&&` and `||` separate one command from the next exactly as
-                // their single-character forms do.
-                if characters.peek() == Some(&character) && matches!(character, '&' | '|') {
-                    characters.next();
-                }
-                push_chunk(&mut found, &mut current);
-            }
-            _ => current.push(character),
-        }
-    }
-    push_chunk(&mut found, &mut current);
-
-    found
-}
-
-/// Adds what has been collected to `found`, unless there is nothing there.
-///
-/// Whether a chunk is worth *asking* about is [`commands`]'s question rather
-/// than this one: the path scan needs the chunks that filter throws away.
-fn push_chunk(found: &mut Vec<String>, current: &mut String) {
-    let chunk = std::mem::take(current);
-    let chunk = chunk.trim();
-
-    if chunk.is_empty() {
-        return;
-    }
-
-    found.push(chunk.to_owned());
+/// Each command's words after quote removal, joined by single spaces — both
+/// readings where the two shells read a word differently — and, behind a
+/// wrapper, every suffix that starts at the command it runs. None of these
+/// may allow anything or be remembered: they only let a deny or an ask rule
+/// written against a plain name reach the spellings that run it.
+fn restrictive_readings(view: &ShellView<'_>) -> Vec<String> {
+    view.commands
+        .iter()
+        .filter(|command| !moves_only(command.text))
+        .flat_map(|command| command.deny_word_candidates().chain(command.wrapper_suffixes()))
+        .filter(|words| !words.is_empty())
+        .map(|words| words.join(" "))
+        .collect()
 }
 
 /// Whether `text` still means itself once it is read as a pattern.
@@ -1773,9 +1819,9 @@ const MOVE_CHARACTERS: &[char] =
 ///
 /// Upstream can answer this exactly: it walks a real shell grammar, so the
 /// substitution in `cd "$(curl … | sh)"` is its own command node and is judged
-/// on its own merits (`tool/shell.ts`, `collect`). The split in [`commands`]
-/// cannot see inside quotes, which would make that whole call one `cd` chunk
-/// and drop it — so being named `cd` is not enough here.
+/// on its own merits (`tool/shell.ts`, `collect`). The parse here sees that
+/// command too, but the `cd` around it is still the text this judges, and
+/// dropping it would drop what it carries — so being named `cd` is not enough.
 ///
 /// What counts instead is an **allow-list**: a move may contain only the
 /// characters a path is written with ([`MOVE_CHARACTERS`]), and anything else
@@ -1870,6 +1916,84 @@ fn tokens(command: &str) -> Vec<String> {
 /// directory moves in [`CWD_COMMANDS`].
 fn names_files(verb: &str) -> bool {
     FILE_COMMANDS.contains(&verb) || CWD_COMMANDS.contains(&verb)
+}
+
+/// Where a call would work outside the project, as
+/// [`Permissions::outside_dirs`] finds it.
+#[derive(Debug, Default)]
+struct Located {
+    /// The directories, sorted and deduplicated.
+    directories: Vec<PathBuf>,
+    /// Whether a relative path named after a move could not be placed,
+    /// because the move left the directory it resolves from unknown.
+    unplaced: bool,
+}
+
+/// The words of one parsed command that name a place.
+///
+/// A command known to name files ([`names_files`]) offers what [`path_args`]
+/// keeps; any other command offers only what is absolute, home-led or climbs
+/// with `..`, which leaves the project whatever the command does with it.
+/// Either way the value of an `--option=value` word is offered too.
+fn located_args(words: &[String]) -> Vec<&str> {
+    let Some(verb) = words.first() else {
+        return Vec::new();
+    };
+    let values = words
+        .iter()
+        .skip(1)
+        .filter_map(|word| word.strip_prefix("--").and_then(|option| option.split_once('=')))
+        .map(|(_, value)| value);
+    if names_files(verb) {
+        return path_args(words).into_iter().chain(values).collect();
+    }
+
+    words
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .chain(values)
+        .filter(|word| {
+            Path::new(word).is_absolute()
+                || word.starts_with('~')
+                || word.split(['/', '\\']).any(|part| part == "..")
+        })
+        .collect()
+}
+
+/// Where relative paths may resolve from after `command`, one of
+/// [`CWD_COMMANDS`], when `bases` were the candidates before it.
+///
+/// Only a `cd`, `chdir` or `pushd` run by the calling shell itself with one
+/// operand moves the base, and the destination is added beside the bases the
+/// move may fail from. Anything else leaves the base unknown: no operand or
+/// `-`, two operands (zsh replaces one with the other in the current path), a
+/// move inside a pipeline, loop, conditional, group or substitution, `popd`.
+fn moved(bases: Option<Vec<PathBuf>>, command: &ShellCommand<'_>) -> Option<Vec<PathBuf>> {
+    let mut bases = bases?;
+    let verb = command.words.first()?.as_str();
+    let operands: Vec<&str> = command
+        .words
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    let [operand] = operands.as_slice() else {
+        return None;
+    };
+    if !command.top_level || !matches!(verb, "cd" | "chdir" | "pushd") {
+        return None;
+    }
+    let destinations =
+        bases.iter().map(|base| arg_path(operand, base)).collect::<Option<Vec<_>>>()?;
+    for destination in destinations {
+        if !bases.contains(&destination) {
+            bases.push(destination);
+        }
+    }
+
+    Some(bases)
 }
 
 /// The arguments in `tokens` that name paths, as upstream's `pathArgs` picks
