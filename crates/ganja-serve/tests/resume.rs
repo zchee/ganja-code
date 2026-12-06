@@ -86,7 +86,7 @@ async fn a_saved_completed_envelope_can_precede_its_finish_at_the_fresh_head() {
     let head = connected.id.rsplit_once('-').expect("cursor").1.parse::<usize>().expect("sequence");
     assert_eq!(head, before_finish, "finish is not in the journal yet");
     let stored: Vec<ganja_protocol::Message> =
-        reqwest::get(format!("{}/session/{}/message", base_url(&handle), session.as_str()))
+        support::get(format!("{}/session/{}/message", base_url(&handle), session.as_str()))
             .await
             .expect("transcript route")
             .json()
@@ -150,7 +150,7 @@ async fn dirty_text_before_a_gap_is_recovered_by_reading_after_the_finish() {
     assert!(partial_text.len() < ganja_core::engine::EVENT_CAPACITY + 32);
     drop(blocked);
     fresh.finish().await;
-    let after: Vec<ganja_protocol::Message> = reqwest::get(format!(
+    let after: Vec<ganja_protocol::Message> = support::get(format!(
         "{}/session/{}/message",
         base_url(&handle),
         engine.session_id().as_str()
@@ -214,7 +214,7 @@ struct Frames {
 
 impl Frames {
     async fn connect(handle: &Handle, cursor: Option<&str>) -> Self {
-        let mut request = reqwest::Client::new().get(format!("{}/event", base_url(handle)));
+        let mut request = support::tcp_client().get(format!("{}/event", base_url(handle)));
         if let Some(cursor) = cursor {
             request = request.header("last-event-id", cursor);
         }
@@ -416,7 +416,7 @@ async fn a_permission_before_the_fresh_head_is_visible_after_registration() {
     .expect("permission request before deadline");
     let mut fresh = Frames::connect(&handle, None).await;
     fresh.next().await;
-    let pending: serde_json::Value = reqwest::get(format!("{}/permission", base_url(&handle)))
+    let pending: serde_json::Value = support::get(format!("{}/permission", base_url(&handle)))
         .await
         .expect("permissions")
         .json()

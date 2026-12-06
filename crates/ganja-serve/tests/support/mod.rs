@@ -115,6 +115,18 @@ pub fn basic() -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("ganja:hunter2"))
 }
 
+/// A client for routes on a TCP fixture using [`credentials`].
+pub fn tcp_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, basic().parse().expect("fixture header"));
+    reqwest::Client::builder().default_headers(headers).build().expect("TCP fixture client")
+}
+
+/// An authenticated GET against a TCP fixture.
+pub async fn get(url: String) -> reqwest::Result<reqwest::Response> {
+    tcp_client().get(url).send().await
+}
+
 /// The base URL a suite drives `handle` at — a TCP one; the socket suite
 /// speaks through a client bound to the path instead.
 pub fn base_url(handle: &Handle) -> String {
