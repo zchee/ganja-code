@@ -272,6 +272,25 @@ async fn a_request_naming_another_directory_is_refused_with_400() {
 }
 
 #[tokio::test]
+async fn a_request_carrying_an_origin_is_refused() {
+    let mut config = loopback_config();
+    config.credentials = Some(credentials());
+    let server = ganja_serve::serve(engine(), config).await.expect("start fixture");
+    let response = reqwest::Client::new()
+        .get(format!("{}/readyz", base_url(&server)))
+        .header("origin", "https://example.invalid")
+        .header("authorization", support::basic())
+        .send()
+        .await
+        .expect("readiness response");
+    let status = response.status();
+    let body = response.bytes().await.expect("read response");
+    server.shutdown().await.expect("stop fixture");
+    assert_eq!(status, 403);
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
 async fn a_configured_password_gates_every_route() {
     let mut config = loopback_config();
     config.credentials = Some(credentials());

@@ -222,6 +222,10 @@ async fn guarded(state: AppState, request: Request, next: Next) -> Response {
         "serving"
     );
 
+    if state.transport == Transport::Tcp && request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     let readiness = state.transport == Transport::Tcp
         && request.method() == axum::http::Method::GET
         && request.uri().path() == "/readyz";
