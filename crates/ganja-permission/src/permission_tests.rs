@@ -2416,3 +2416,14 @@ fn a_path_after_a_pushd_is_placed_from_both_the_old_and_the_new_directory() {
         assert!(decision.directories.contains(&parent), "{command}: {:?}", decision.directories);
     }
 }
+
+/// A call that does not parse cleanly still has the commands the parse
+/// recovered matched against deny rules: a denied command inside it refuses
+/// the call, where the same broken call without it only asks.
+#[test]
+fn a_deny_rule_refuses_a_command_inside_a_call_that_does_not_parse() {
+    let permissions = shell_rules(&[("*", Action::Allow), ("printf *", Action::Deny)]);
+
+    assert_eq!(permissions.gate("shell", &shell("true | printf a &&")).action, Decision::Deny);
+    assert_eq!(permissions.gate("shell", &shell("true | true &&")).action, Decision::Ask);
+}
