@@ -8,11 +8,20 @@ use tree_sitter::{Node, Parser, Tree};
 pub(crate) struct ShellView<'a> {
     pub(crate) commands: Vec<ShellCommand<'a>>,
     pub(crate) inspectable: bool,
+    /// File redirection targets after quote removal, each with the byte
+    /// offset of its redirection, wherever the redirection is attached.
+    pub(crate) redirect_targets: Vec<(usize, String)>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ShellCommand<'a> {
     pub(crate) text: &'a str,
+    /// Byte offset of the command in the parsed source.
+    pub(crate) start: usize,
+    /// Whether the command runs in the calling shell itself, reached only
+    /// through lists and redirections: not in a pipeline, a subshell, a
+    /// group, a loop, a conditional, a function or a substitution.
+    pub(crate) top_level: bool,
     pub(crate) name: Option<&'a str>,
     pub(crate) words: Vec<String>,
     alternate_words: Option<Vec<String>>,
@@ -49,7 +58,8 @@ fn assignment_value(word: &str) -> Option<&str> {
 
 impl<'a> ShellView<'a> {
     pub(crate) fn parse(source: &'a str) -> Self {
-        let mut view = Self { commands: Vec::new(), inspectable: false };
+        let mut view =
+            Self { commands: Vec::new(), inspectable: false, redirect_targets: Vec::new() };
         let Some(tree) = syntax_tree(source) else { return view };
         let root = tree.root_node();
         view.inspectable =
@@ -64,7 +74,14 @@ impl<'a> ShellView<'a> {
             if node.kind() == "file_redirect"
                 && let Some(target) = node.child_by_field_name("destination")
             {
-                view.inspectable &= dequote(&source[target.byte_range()], false).1;
+                let (path, literal) = dequote(&source[target.byte_range()], false);
+                view.inspectable &= literal;
+                // Duplicating a descriptor names no file.
+                let duplicate = target.kind() == "number"
+                    && node.children(&mut node.walk()).any(|c| matches!(c.kind(), "<&" | ">&"));
+                if !duplicate {
+                    view.redirect_targets.push((node.start_byte(), path));
+                }
             }
             if matches!(node.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect")
                 && node.parent().is_some_and(|p| {
@@ -111,6 +128,8 @@ impl<'a> ShellView<'a> {
                 view.inspectable &= literal;
                 view.commands.push(ShellCommand {
                     text: &source[node.byte_range()],
+                    start: node.start_byte(),
+                    top_level: at_top_level(node),
                     name: name.map(|n| &source[n.byte_range()]),
                     words,
                     alternate_words,
@@ -388,6 +407,17 @@ fn supported_shape(node: Node<'_>) -> bool {
         | "function_definition" => false,
         _ => true,
     }
+}
+
+fn at_top_level(node: Node<'_>) -> bool {
+    let mut parent = node.parent();
+    while let Some(outer) = parent {
+        if !matches!(outer.kind(), "program" | "list" | "redirected_statement") {
+            return false;
+        }
+        parent = outer.parent();
+    }
+    true
 }
 
 fn redirect_end(node: Node<'_>) -> usize {
