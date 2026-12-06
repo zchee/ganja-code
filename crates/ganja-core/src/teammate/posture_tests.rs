@@ -449,6 +449,8 @@ pub(crate) fn forwarded(teammate: &str) -> Forwarded {
             title: "a question nobody answered".to_owned(),
             args: serde_json::Value::Null,
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply: oneshot::channel().0,
     }
