@@ -197,14 +197,13 @@ fn launch_credential() -> Result<ganja_serve::Credentials> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow::anyhow!("could not generate the server credential: {error}"))?;
-    let password = bytes
-        .chunks_exact(16)
-        .map(|chunk| {
-            let word = u128::from_be_bytes(chunk.try_into().expect("exactly sixteen bytes"));
-            format!("{word:032x}")
-        })
-        .collect::<String>();
-    Ok(token_credentials(password))
+    Ok(token_credentials(format_token(&bytes)))
+}
+
+#[cfg(unix)]
+fn format_token(bytes: &[u8; 32]) -> String {
+    let (chunks, _) = bytes.as_chunks::<16>();
+    chunks.iter().map(|&chunk| format!("{:032x}", u128::from_be_bytes(chunk))).collect()
 }
 
 #[cfg(not(unix))]
@@ -400,3 +399,7 @@ impl Shutdown {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "serve_tests.rs"]
+mod tests;
