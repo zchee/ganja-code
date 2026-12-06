@@ -281,10 +281,8 @@ pub struct SessionRow {
 
 /// One request the engine is waiting on, as `GET /permission` lists it.
 ///
-/// Declared whole and closed: these are the fields of
-/// `Event::PermissionRequested`, projected by serve
-/// (`ganja-serve/src/state.rs:21-38`), and a server that changed the shape is
-/// a server this build does not understand.
+/// Mirrors serve's pending projection of [`Event::PermissionRequested`].
+/// An unknown field signals a server this build does not understand.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PendingPermission {
@@ -304,6 +302,12 @@ pub struct PendingPermission {
     /// field when there are none.
     #[serde(default)]
     pub directories: Vec<String>,
+    /// Rules an always reply would remember.
+    #[serde(default)]
+    pub learned: Vec<ganja_protocol::LearnedPermission>,
+    /// Project file whose rule requested confirmation.
+    #[serde(default)]
+    pub asker: Option<String>,
 }
 
 /// What a prompt carries, the body both prompt routes take
