@@ -56,6 +56,23 @@ fn outbound_frames_distinguish_decisions_from_messages() {
     }
 }
 
+#[test]
+fn outbound_classification_prefers_a_decision_to_an_ordinary_wire_tag() {
+    for (text, first_kind) in [
+        (
+            r#"{"permissionMode":null,"type":"shutdown_request","type":"plan_approval_response"}"#,
+            "shutdown_request",
+        ),
+        (
+            r#"{"type":"plan_approval_response","type":"shutdown_request","permissionMode":null}"#,
+            "plan_approval_response",
+        ),
+    ] {
+        assert_eq!(Frame::reserved_kind(text), Some(first_kind));
+        assert_eq!(Frame::outbound_kind(text), Some(("plan_approval_response", true)));
+    }
+}
+
 /// The timestamp every pinned frame carries, so a golden differs from its
 /// neighbour only where the schema does.
 const WHEN: &str = "2026-08-17T09:00:00.000Z";
