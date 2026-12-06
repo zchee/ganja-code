@@ -169,15 +169,18 @@ fn a_project_lsp_map_never_switches_lsp_on() {
         let project = parse("[lsp.rust]\ndisabled = true").expect("a disabled server parses");
         config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
         assert_eq!(config.lsp, trusted);
+        assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_none());
     }
 }
 
 #[test]
 fn a_project_lsp_value_may_switch_lsp_off() {
     let mut config = Config { lsp: Some(LspConfig::Enabled(true)), ..Config::default() };
+    assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_some());
     let project = parse("lsp = false").expect("a disabled LSP parses");
     config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
     assert_eq!(config.lsp, Some(LspConfig::Enabled(false)));
+    assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_none());
 }
 
 #[test]
