@@ -2479,3 +2479,25 @@ fn builtins_that_are_not_inert_ask_under_a_blanket_allow() {
     }
     assert_eq!(permissions.gate("shell", &shell("echo a")).action, Decision::Allow);
 }
+
+/// A move inside a subshell does not move the calling shell, but the scan
+/// does not follow nesting, so a later relative path asks: in an otherwise
+/// inert call the unknown base is the only reason it does.
+#[test]
+fn a_path_after_a_move_in_a_subshell_asks() {
+    let (_store, project, _elsewhere, mut permissions) = beside_a_project();
+    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
+    for pattern in ["cat *", "true *"] {
+        permissions.rules.push(Rule {
+            permission: "shell".to_owned(),
+            pattern: pattern.to_owned(),
+            action: Action::Allow,
+        });
+    }
+
+    assert_eq!(permissions.gate("shell", &shell("(true); cat notes")).action, Decision::Allow);
+
+    let decision = permissions.gate("shell", &shell("(cd sub); cat notes"));
+    assert_eq!(decision.action, Decision::Ask);
+    assert!(decision.learned().is_empty(), "{:?}", decision.learned());
+}
