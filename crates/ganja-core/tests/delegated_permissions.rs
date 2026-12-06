@@ -95,6 +95,37 @@ fn assert_bash_refusal(request: &ganja_core::provider::ChatRequest) {
     ), "the child must receive a rule refusal for its bash call");
 }
 
+#[test]
+fn project_permissions_can_tighten_each_teammate_spawn_decision() {
+    let Some((_, control)) = isolated(
+        "project_permissions_can_tighten_each_teammate_spawn_decision",
+        "[permission]\nexternal_directory='allow'",
+        "",
+    ) else {
+        return;
+    };
+    let root = std::env::current_dir().expect("checkout");
+    let other = tempfile::tempdir().expect("outside directory");
+    let cwd = other.path().canonicalize().expect("canonical outside directory");
+    let gate = spawn_gate(&control, &root, &cwd, MemberBackend::Grok);
+    assert_eq!(gate.foreign, Some((MemberBackend::Grok, Decision::Ask)));
+    assert_eq!(gate.directory, Some((cwd.clone(), Decision::Allow)));
+
+    for (value, expected) in [("ask", Decision::Ask), ("deny", Decision::Deny)] {
+        plant(
+            &root,
+            "ganja.toml",
+            &format!(
+                "[permission]\nteammate_foreign={{grok='deny'}}\nexternal_directory='{value}'"
+            ),
+        );
+        let config = Config::load(&root).expect("reload project policy");
+        let gate = spawn_gate(&lead_permissions(&config), &root, &cwd, MemberBackend::Grok);
+        assert_eq!(gate.foreign, Some((MemberBackend::Grok, Decision::Deny)));
+        assert_eq!(gate.directory, Some((cwd.clone(), expected)));
+    }
+}
+
 #[tokio::test]
 async fn a_project_ask_does_not_outrank_a_trusted_deny_for_a_spawn_or_a_subagent() {
     let Some((config, lead)) = isolated(
