@@ -339,6 +339,8 @@ fn events_round_trip_through_json() {
             title: "cargo test".to_owned(),
             args: serde_json::json!({"command": "cargo test"}),
             directories: vec!["/tmp/scratch".to_owned()],
+            learned: Vec::new(),
+            asker: None,
         },
         Event::PermissionReplied {
             session_id: pinned_session(),
@@ -424,6 +426,16 @@ fn effort_changed_carries_the_session_and_the_effort() {
             assert_eq!(effort.as_deref(), Some("max"));
         }
         other => panic!("expected an effort change, got {other:?}"),
+    }
+}
+
+#[test]
+fn permission_requests_round_trip_with_and_without_attribution() {
+    let plain = r#"{"type":"permission_requested","session_id":"ses_1","id":"perm_1","call_id":"call_1","tool":"read","title":"read notes","args":{}}"#;
+    let attributed = r#"{"type":"permission_requested","session_id":"ses_1","id":"perm_1","call_id":"call_1","tool":"read","title":"read notes","args":{},"learned":[{"permission":"read","pattern":"notes"}],"asker":"ganja.toml"}"#;
+    for frame in [plain, attributed] {
+        let request: Event = serde_json::from_str(frame).expect("permission request");
+        assert_eq!(serde_json::to_string(&request).expect("serialize permission request"), frame);
     }
 }
 
@@ -935,6 +947,8 @@ fn the_wire_format_is_stable() {
                 title: "ls".to_owned(),
                 args: serde_json::json!({"command": "ls"}),
                 directories: Vec::new(),
+                learned: Vec::new(),
+                asker: None,
             }),
             r#"{"type":"permission_requested","session_id":"ses_1","id":"perm_1","call_id":"call_1","tool":"shell","title":"ls","args":{"command":"ls"}}"#,
         ),
@@ -947,6 +961,8 @@ fn the_wire_format_is_stable() {
                 title: "ls /etc".to_owned(),
                 args: serde_json::json!({"command": "ls /etc"}),
                 directories: vec!["/etc".to_owned(), "/tmp/scratch".to_owned()],
+                learned: Vec::new(),
+                asker: None,
             }),
             r#"{"type":"permission_requested","session_id":"ses_1","id":"perm_1","call_id":"call_1","tool":"shell","title":"ls /etc","args":{"command":"ls /etc"},"directories":["/etc","/tmp/scratch"]}"#,
         ),
