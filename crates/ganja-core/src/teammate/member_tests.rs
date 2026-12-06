@@ -178,6 +178,42 @@ async fn a_member_postbox_stamps_the_name_it_was_built_with() {
 }
 
 #[test]
+fn outbound_classification_agrees_with_inbox_decoding_at_document_boundaries() {
+    for document in [
+        json!({"type":"mode_set_request", "from":"lead", "mode":"default"}),
+        serde_json::to_value(Frame::PermissionResponse(response_of(
+            "r",
+            "read",
+            &json!({}),
+            PermissionReply::Reject,
+        )))
+        .expect("a wire frame"),
+        json!({"type":"sandbox_permission_response", "requestId":"r", "host":"example.invalid", "allow":false, "timestamp":"t"}),
+        json!({"type":"team_permission_update"}),
+        json!({"type":"plan_approval_response", "requestId":"r", "approved":false, "timestamp":"t", "permissionMode":"default"}),
+    ] {
+        let kind = document["type"].as_str().expect("a frame kind");
+        let text = document.to_string();
+        for (body, complete) in [
+            (text.clone(), true),
+            (format!(" \n{text}"), true),
+            (text.strip_suffix('}').expect("an object").to_owned(), false),
+            (format!("{text} x"), false),
+        ] {
+            let mail = MailboxMessage::new("lead", body, "t");
+            let decoded = mail.frame().map(|frame| frame.kind());
+            assert_eq!(decoded, complete.then_some(kind), "{kind}: {:?}", mail.text);
+            assert_eq!(
+                Frame::outbound_kind(&mail.text),
+                decoded.map(|kind| (kind, true)),
+                "{kind}: {:?}",
+                mail.text
+            );
+        }
+    }
+}
+
+#[test]
 fn a_member_postbox_classifies_with_the_protocols_own_lists() {
     let team = Team::new();
     let postbox = team.postbox("worker");
