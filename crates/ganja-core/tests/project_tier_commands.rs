@@ -164,6 +164,38 @@ fn a_project_agent_rule_does_not_bind_another_agent() {
 }
 
 #[test]
+fn a_project_agent_reference_to_a_trusted_name_is_dropped() {
+    if !isolated("a_project_agent_reference_to_a_trusted_name_is_dropped") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("worktree");
+    let home = ganja_core::config::config_home().expect("config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[agent.curated]\ndescription='trusted'");
+    ganja_testkit::plant(
+        &root,
+        "ganja.toml",
+        "default_agent='curated'\n[command.report]\ntemplate='Report.'\nagent='curated'",
+    );
+    ganja_testkit::plant(&root, ".ganja/commands/brief.md", "---\nagent: curated\n---\nSummarize.");
+    let config = ganja_core::Config::load(&root).expect("config");
+    assert_eq!(config.default_agent, None);
+    assert_eq!(config.command["report"].agent, None);
+    let commands = ganja_core::command::Registry::build(&config, &root);
+    assert_eq!(commands.get("brief").expect("command file").agent, None);
+    for (file, key) in [
+        ("ganja.toml", "default_agent"),
+        ("ganja.toml", "command.report.agent"),
+        (".ganja/commands/brief.md", "agent"),
+    ] {
+        assert!(
+            config.disabled_project_entries.contains(&(root.join(file), key.into())),
+            "missing {file}: {key}"
+        );
+    }
+}
+
+#[test]
 fn a_command_files_refused_agent_reference_is_recorded_by_file_and_key() {
     if !isolated("a_command_files_refused_agent_reference_is_recorded_by_file_and_key") {
         return;

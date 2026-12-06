@@ -1407,6 +1407,7 @@ pub struct ConfigOrigins {
     project_servers: BTreeMap<String, Vec<PathBuf>>,
     preview_removals: Option<BTreeSet<Vec<String>>>,
     pub(crate) trusted_agents: BTreeSet<String>,
+    trusted_default_agent: bool,
     pub(crate) agent_files: Option<(PathBuf, Vec<crate::agent::Definition>)>,
 }
 
@@ -2833,7 +2834,7 @@ impl Config {
 
     /// Allows a builtin name or a name no trusted source defines; refuses other trusted names.
     pub fn project_agent_reference_allowed(&self, name: &str) -> bool {
-        !self.origins.trusted_agents.contains(name) || crate::agent::builtin_mode(name).is_some()
+        agent_reference_allowed(&self.origins.trusted_agents, name)
     }
 
     /// The ids in `provider` that declare an **endpoint** — every key of the
@@ -3134,6 +3135,7 @@ impl Config {
         // several. The source moves only when the value did: a project file
         // that agrees with the standing policy did not establish it.
         config.origins.trusted_agents.extend(crate::agent::config_home_agent_names());
+        config.origins.trusted_default_agent |= checkout.default_agent.is_some();
         config.origins.trusted_agents.extend(checkout.agent.keys().cloned());
         Ok((TrustedBaseline { config, checkout, root, source }, project_paths))
     }
@@ -3198,6 +3200,7 @@ impl Config {
 
     fn merge_from(&mut self, other: Self, project: Option<&Path>) {
         if project.is_none() {
+            self.origins.trusted_default_agent |= other.default_agent.is_some();
             self.origins.trusted_agents.extend(other.agent.keys().cloned());
         }
         overlay(&mut self.schema, other.schema);
@@ -3394,10 +3397,25 @@ impl Config {
             other.checkout.clear();
             disabled(&["checkout"], &[]);
         }
-        other.command.retain(|name, _| {
+        if other.default_agent.as_deref().is_some_and(|name| {
+            self.origins.trusted_default_agent
+                || !agent_reference_allowed(&self.origins.trusted_agents, name)
+        }) {
+            other.default_agent = None;
+            disabled(&["default_agent"], &[]);
+        }
+        other.command.retain(|name, command| {
             if name.contains(':') {
                 disabled(&["command", name], &[]);
                 return false;
+            }
+            if command
+                .agent
+                .as_deref()
+                .is_some_and(|agent| !agent_reference_allowed(&self.origins.trusted_agents, agent))
+            {
+                command.agent = None;
+                disabled(&["command", name, "agent"], &[]);
             }
             true
         });
@@ -3481,6 +3499,10 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn agent_reference_allowed(trusted: &BTreeSet<String>, name: &str) -> bool {
+    !trusted.contains(name) || crate::agent::builtin_mode(name).is_some()
 }
 
 /// Reads `paths` in order and merges each onto the one before it.
