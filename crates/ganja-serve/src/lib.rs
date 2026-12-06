@@ -8,12 +8,10 @@
 //! terminal must never pull an HTTP server, and CI asserts it the same
 //! inverted way (`! cargo tree -p ganja-core -e normal | grep -q axum`).
 //!
-//! Four postures are load-bearing here and pinned by `tests/`:
+//! The following rules are pinned by `tests/`:
 //!
-//! * **A non-loopback bind with no password is refused at startup.** Upstream
-//!   warns and serves anyway (`cli/cmd/serve.ts:15-17`); this build treats an
-//!   open engine on a network interface as a mistake nobody meant to make
-//!   (deviation: non-loopback-requires-a-password).
+//! * **Every TCP listener requires credentials.** Callers supply them in
+//!   [`Listen::Tcp`], including when supplying an already-bound listener.
 //! * **The launch directory is the only directory served.** Upstream loads an
 //!   app instance per `x-opencode-directory` header
 //!   (`server/routes/instance/httpapi/middleware/workspace-routing.ts:87`);
@@ -101,8 +99,7 @@ pub use routes::{DIRECTORY_HEADER, EPOCH_HEADER};
 pub use socket::DirectoryRefusal;
 use tokio::net::TcpListener;
 
-/// The hostname a server binds when nobody chose one: loopback, so an
-/// unsecured default cannot face a network.
+/// The default bind address limits connections to the local host.
 pub const DEFAULT_HOSTNAME: &str = "127.0.0.1";
 
 /// The port tried first when none was asked for, upstream's legacy listener
@@ -117,8 +114,17 @@ pub const DEFAULT_PORT: u16 = 4096;
 /// (`ganja-cli/tests/frames.rs` holds it to a third).
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// Which Host headers a TCP listener accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostCheck {
+    /// Accept only loopback IP literals and `localhost`.
+    Loopback,
+    /// Accept the Host supplied by the client or reverse proxy.
+    Off,
+}
+
 /// Where a server listens: the ask, which [`Address`] answers with the truth.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Listen {
     /// A TCP listener, upstream's only shape.
     Tcp {
@@ -127,6 +133,10 @@ pub enum Listen {
         /// Port to bind, taken exactly or refused. [`None`] tries
         /// [`DEFAULT_PORT`] first and falls back to an OS-assigned one.
         port: Option<u16>,
+        /// Basic credential required on protected routes.
+        credentials: Credentials,
+        /// Whether requests must name a loopback host.
+        host_check: HostCheck,
     },
     /// A Unix domain socket at exactly this path (**D505**). Its directory is
     /// created at `0700` when absent and refused when it is not ours at that
@@ -152,11 +162,34 @@ pub enum Listen {
     },
 }
 
+impl PartialEq for Listen {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Tcp { hostname, port, credentials, host_check },
+                Self::Tcp { hostname: h, port: p, credentials: c, host_check: check },
+            ) => {
+                hostname == h
+                    && port == p
+                    && credentials.username == c.username
+                    && host_check == check
+            }
+            (Self::Unix { path }, Self::Unix { path: other }) => path == other,
+            (Self::Session { id, directory }, Self::Session { id: i, directory: d }) => {
+                id == i && directory == d
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Listen {}
+
 impl Listen {
-    /// The default: loopback TCP, no fixed port.
+    /// A loopback TCP listener with no fixed port.
     #[must_use]
-    pub fn loopback() -> Self {
-        Self::Tcp { hostname: DEFAULT_HOSTNAME.to_owned(), port: None }
+    pub fn loopback(credentials: Credentials, host_check: HostCheck) -> Self {
+        Self::Tcp { hostname: DEFAULT_HOSTNAME.to_owned(), port: None, credentials, host_check }
     }
 
     /// The socket `id` owns in this user's own socket directory.
@@ -211,11 +244,6 @@ impl fmt::Display for Address {
 pub struct ServeConfig {
     /// Where to listen: TCP by hostname and port, or a Unix socket.
     pub listen: Listen,
-    /// The credential every route requires when present. Required — not
-    /// optional — for a TCP bind that is not loopback; a socket needs none,
-    /// its directory and the peer-uid check having already said who may
-    /// connect.
-    pub credentials: Option<Credentials>,
     /// The directory this server serves, and the only one: a request naming
     /// another via [`DIRECTORY_HEADER`] or `?directory=` is answered `400`.
     pub directory: PathBuf,
@@ -239,13 +267,11 @@ pub struct ServeConfig {
 }
 
 impl ServeConfig {
-    /// A loopback server for `directory` with every default: no fixed port,
-    /// no password, nothing stored to serve.
+    /// Serve `directory` on `listen`, with no persistent store.
     #[must_use]
-    pub fn in_directory(directory: PathBuf) -> Self {
+    pub fn in_directory(directory: PathBuf, listen: Listen) -> Self {
         Self {
-            listen: Listen::loopback(),
-            credentials: None,
+            listen,
             root: directory.clone(),
             directory,
             data: None,
@@ -269,17 +295,6 @@ pub enum ServeError {
     /// The operating system could not report the prebound listener's address.
     #[error("failed to read the already-bound TCP listener's local address")]
     ListenerAddress(#[source] io::Error),
-    /// A bind that faces the network was asked for with nothing guarding it.
-    /// Upstream warns and serves anyway; refusing is deliberate — see the
-    /// crate docs (deviation: non-loopback-requires-a-password).
-    #[error(
-        "refusing to bind {hostname} without a password: every route would be \
-         open to the network; set {PASSWORD_ENV}, or bind loopback"
-    )]
-    UnsecuredNonLoopback {
-        /// The hostname that was asked for.
-        hostname: String,
-    },
     /// The hostname is neither an IP address nor `localhost`. Resolving names
     /// is a resolver's job, and guessing what a name binds to is not.
     #[error("cannot bind {hostname}: use an IP address, or \"localhost\"")]
@@ -394,16 +409,13 @@ impl Handle {
 ///
 /// # Errors
 ///
-/// [`ServeError::UnsecuredNonLoopback`] before anything is bound, then the
-/// hostname and bind refusals above; for a Unix socket, the directory and
-/// live-socket refusals.
+/// Returns an error if the TCP hostname is invalid, the socket cannot be
+/// bound, or the journal cannot attach to the engine. Unix sockets also
+/// report directory and live-socket refusals.
 pub async fn serve(engine: Arc<Engine>, config: ServeConfig) -> Result<Handle, ServeError> {
     let bound = match &config.listen {
-        Listen::Tcp { hostname, port } => {
+        Listen::Tcp { hostname, port, .. } => {
             let ip = resolve_hostname(hostname)?;
-            if !ip.is_loopback() && config.credentials.is_none() {
-                return Err(ServeError::UnsecuredNonLoopback { hostname: hostname.clone() });
-            }
 
             let listener = bind(ip, *port).await?;
             let address = listener.local_addr().map_err(|source| ServeError::Bind {
@@ -420,15 +432,14 @@ pub async fn serve(engine: Arc<Engine>, config: ServeConfig) -> Result<Handle, S
 }
 
 /// Serves `engine` on an already-bound TCP `listener`, without binding again.
-/// The listener's actual address determines whether credentials are required;
-/// `config.listen` must select TCP so its routes and credential guard agree.
+/// The supplied listener determines the address; `config.listen` must select
+/// TCP and supplies the credentials and Host check.
 ///
 /// # Errors
 ///
 /// [`ServeError::ExpectedTcp`] for a socket-classified config,
 /// [`ServeError::ListenerAddress`] when the local address is unavailable,
-/// [`ServeError::UnsecuredNonLoopback`] for a network-facing listener without
-/// credentials, or the journal's engine-subscription refusal.
+/// or an error if the journal cannot attach to the engine.
 /// Every refusal drops the supplied listener.
 pub async fn serve_on_tcp(
     engine: Arc<Engine>,
@@ -439,9 +450,6 @@ pub async fn serve_on_tcp(
         return Err(ServeError::ExpectedTcp);
     }
     let address = listener.local_addr().map_err(ServeError::ListenerAddress)?;
-    if !address.ip().is_loopback() && config.credentials.is_none() {
-        return Err(ServeError::UnsecuredNonLoopback { hostname: address.ip().to_string() });
-    }
     start(engine, config, Bound::Tcp(listener, address)).await
 }
 
@@ -531,7 +539,7 @@ where
 /// The address `hostname` names, without a resolver: an IP address is itself,
 /// `localhost` is IPv4 loopback, and anything else is refused rather than
 /// guessed at.
-fn resolve_hostname(hostname: &str) -> Result<IpAddr, ServeError> {
+pub fn resolve_hostname(hostname: &str) -> Result<IpAddr, ServeError> {
     if hostname.eq_ignore_ascii_case("localhost") {
         return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }

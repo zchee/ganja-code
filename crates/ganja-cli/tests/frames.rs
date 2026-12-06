@@ -64,11 +64,13 @@ async fn served(reply: &str) -> (Arc<Engine>, ganja_serve::Handle) {
     ));
 
     let directory = std::env::current_dir().expect("the working directory resolves");
-    let mut config = ganja_serve::ServeConfig::in_directory(directory);
-    config.listen = ganja_serve::Listen::Tcp {
+    let listen = ganja_serve::Listen::Tcp {
         hostname: ganja_serve::DEFAULT_HOSTNAME.to_owned(),
         port: Some(0),
+        credentials: ganja_serve::Credentials { username: "ganja".into(), password: "test".into() },
+        host_check: ganja_serve::HostCheck::Off,
     };
+    let mut config = ganja_serve::ServeConfig::in_directory(directory, listen);
     config.heartbeat = FAST_HEARTBEAT;
 
     let handle = ganja_serve::serve(Arc::clone(&engine), config)
@@ -97,7 +99,7 @@ impl Reader {
             .expect("the server accepts");
         socket
             .write_all(
-                b"GET /event HTTP/1.0\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n",
+                b"GET /event HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Basic Z2FuamE6dGVzdA==\r\nAccept: text/event-stream\r\n\r\n",
             )
             .await
             .expect("the request writes");
@@ -335,7 +337,7 @@ async fn a_resumable_reader_recovers_from_live_journal_overflow_with_one_gap() {
     let (engine, handle) = served(&reply).await;
     let client = ganja_client::Client::new(
         &format!("http://{}", handle.address().tcp().expect("tcp address")),
-        None,
+        Some(ganja_client::Credentials::new("ganja", "test")),
     )
     .expect("client");
     let reader = ganja_client::Resumable::new(client);

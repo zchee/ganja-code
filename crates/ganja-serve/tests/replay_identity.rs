@@ -78,7 +78,7 @@ async fn a_direct_subscriber_and_an_sse_client_see_the_same_turn_frame_for_frame
         .expect("a loopback server with no password comes up");
     let base = base_url(&handle);
 
-    let response = reqwest::get(format!("{base}/event")).await.expect("the event stream answers");
+    let response = support::get(format!("{base}/event")).await.expect("the event stream answers");
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers().get("content-type").and_then(|value| value.to_str().ok()),
@@ -111,7 +111,7 @@ async fn a_direct_subscriber_and_an_sse_client_see_the_same_turn_frame_for_frame
     let mut direct = engine.subscribe().await.expect("a subscriber registers");
 
     let session = engine.session_id();
-    let client = reqwest::Client::new();
+    let client = support::tcp_client();
     let accepted = client
         .post(format!("{base}/session/{}/prompt_async", session.as_str()))
         .header("content-type", "application/json")

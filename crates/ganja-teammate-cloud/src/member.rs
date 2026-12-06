@@ -345,8 +345,7 @@ impl CloudMember {
             let loopback = match url.host() {
                 Some(url::Host::Ipv4(address)) => address.is_loopback(),
                 Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-                None => false,
+                Some(url::Host::Domain(_)) | None => false,
             };
             (url.scheme() == "https" || (url.scheme() == "http" && loopback))
                 && url.host().is_some()

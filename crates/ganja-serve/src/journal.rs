@@ -142,9 +142,8 @@ impl EventJournal {
                 title,
                 args,
                 directories,
-                // The pending list does not carry the request's attribution yet.
-                learned: _,
-                asker: _,
+                learned,
+                asker,
             } => {
                 self.0.pending.insert(PendingPermission {
                     session_id,
@@ -154,6 +153,8 @@ impl EventJournal {
                     title,
                     args,
                     directories,
+                    learned,
+                    asker,
                 });
             }
             Event::PermissionReplied { id, .. } => self.0.pending.remove(&id),

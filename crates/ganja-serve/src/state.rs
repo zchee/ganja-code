@@ -22,18 +22,20 @@ use crate::{Credentials, Listen, ServeConfig};
 /// state of its own, and the flag on each is decided once at bind. Derived
 /// from the config here — the one place the listener enum is read outside
 /// the bind itself — so a respelling of that enum is a one-line change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Transport {
-    /// A TCP bind, loopback or not; the credential rule applies.
-    Tcp,
+    /// A TCP bind and its request policy.
+    Tcp { credentials: Arc<Credentials>, host_check: crate::HostCheck },
     /// A same-uid Unix domain socket; the filesystem is the credential.
     Socket,
 }
 
 impl Transport {
-    pub(crate) fn of(config: &ServeConfig) -> Self {
-        match config.listen {
-            Listen::Tcp { .. } => Self::Tcp,
+    pub(crate) fn of(listen: Listen) -> Self {
+        match listen {
+            Listen::Tcp { credentials, host_check, .. } => {
+                Self::Tcp { credentials: Arc::new(credentials), host_check }
+            }
             // A path named outright and a session's own door are one
             // transport: both bind a Unix socket the binder has vouched for.
             Listen::Unix { .. } | Listen::Session { .. } => Self::Socket,
@@ -61,6 +63,12 @@ pub(crate) struct PendingPermission {
     /// Directories outside the project the call would touch.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) directories: Vec<String>,
+    /// Rules an always reply would remember.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) learned: Vec<ganja_protocol::LearnedPermission>,
+    /// Project file whose rule requested confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) asker: Option<String>,
 }
 
 /// The map behind `GET /permission`, shared between the journal that writes
@@ -125,10 +133,8 @@ impl ServedDirectory {
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) engine: Arc<Engine>,
-    /// What this router listens on, which decides whether `credentials` is
-    /// consulted at all and which routes exist — see the guard.
+    /// Carries the credential only for a TCP listener.
     pub(crate) transport: Transport,
-    pub(crate) credentials: Option<Arc<Credentials>>,
     pub(crate) directory: Arc<ServedDirectory>,
     pub(crate) root: Arc<PathBuf>,
     pub(crate) data: Option<Arc<PathBuf>>,
@@ -154,8 +160,7 @@ impl AppState {
     ) -> Self {
         Self {
             engine,
-            transport: Transport::of(&config),
-            credentials: config.credentials.map(Arc::new),
+            transport: Transport::of(config.listen),
             directory: Arc::new(ServedDirectory::new(config.directory)),
             root: Arc::new(config.root),
             data: config.data.map(Arc::new),

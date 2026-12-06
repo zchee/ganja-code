@@ -436,6 +436,18 @@ impl Drop for FakeServer {
     }
 }
 
+/// The loopback listener used by the two-phase worker fixture.
+#[must_use]
+pub fn worker_listen(username: &str, password: &str) -> ganja_serve::Listen {
+    ganja_serve::Listen::loopback(
+        ganja_serve::Credentials {
+            username: username.into(),
+            password: password.to_owned().into(),
+        },
+        ganja_serve::HostCheck::Off,
+    )
+}
+
 impl FakeProvisioner {
     /// Starts the real init protocol, then switches to the real served engine after
     /// bootstrap's response is drained. No worker request is made by a lifecycle call.
@@ -455,8 +467,8 @@ impl FakeProvisioner {
             username: username.to_owned(),
             password: secrecy::SecretString::from(password.to_owned()),
         };
-        config.credentials = Some(credentials.clone());
-        config.listen = ganja_serve::Listen::loopback();
+        config.listen =
+            ganja_serve::Listen::loopback(credentials.clone(), ganja_serve::HostCheck::Off);
         let initializer = Arc::new(Initializer {
             script: Arc::clone(&script),
             ready: Arc::clone(&ready),

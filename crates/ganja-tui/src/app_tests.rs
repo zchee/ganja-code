@@ -10475,8 +10475,10 @@ impl HostedApp {
             storage.clone(),
         ));
         worker.resume(&session).await.expect("worker session");
-        let mut serve =
-            ganja_testkit::provisioner::ServeConfig::in_directory(home.path().to_owned());
+        let mut serve = ganja_testkit::provisioner::ServeConfig::in_directory(
+            home.path().to_owned(),
+            ganja_testkit::provisioner::worker_listen("ganja", "fixture-password"),
+        );
         serve.storage = Some(storage);
         let (provisioner, server) = ganja_testkit::provisioner::FakeProvisioner::serving(
             worker,

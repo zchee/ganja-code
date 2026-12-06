@@ -37,7 +37,10 @@ impl BootstrapFixture {
         ));
         let (provisioner, server) = FakeProvisioner::serving(
             engine,
-            ServeConfig::in_directory(home.path().to_owned()),
+            ServeConfig::in_directory(
+                home.path().to_owned(),
+                ganja_testkit::provisioner::worker_listen("ganja", "test-password"),
+            ),
             "ganja",
             "test-password",
         )

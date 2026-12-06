@@ -378,7 +378,10 @@ async fn credential_content_is_absent_from_runtime_errors_mail_and_logs() {
         storage.clone(),
     ));
     engine.resume(&session).await.expect("seeded session");
-    let mut config = ganja_serve::ServeConfig::in_directory(home.path().to_owned());
+    let mut config = ganja_serve::ServeConfig::in_directory(
+        home.path().to_owned(),
+        ganja_testkit::provisioner::worker_listen(TOKEN, PASSWORD),
+    );
     config.storage = Some(storage);
     let (provisioner, server) =
         FakeProvisioner::serving(engine, config, TOKEN, PASSWORD).await.expect("real worker");

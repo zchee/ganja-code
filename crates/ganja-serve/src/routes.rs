@@ -74,7 +74,7 @@ pub const EPOCH_HEADER: &str = "ganja-serve-epoch";
 
 pub(crate) fn router(state: AppState) -> axum::Router {
     let router = match state.transport {
-        Transport::Tcp => tcp_routes(),
+        Transport::Tcp { .. } => tcp_routes(),
         Transport::Socket => socket_routes(),
     };
 
@@ -190,19 +190,10 @@ fn socket_routes() -> axum::Router<AppState> {
 ///
 /// # The credential is the transport's to ask for (**D505**)
 ///
-/// The invariant, stated once: **a request is served when it arrives over
-/// loopback TCP with the configured credential, over non-loopback TCP with
-/// the configured credential, or over a same-uid Unix socket with none** —
-/// and a bind with no credential is still refused at startup unless it is
-/// loopback or a socket (that refusal is the binder's, in `lib.rs`; this is
-/// the request half of the same rule). On the socket the filesystem already
-/// decided who may connect — the binder keeps the directory `0700` and the
-/// socket `0600` and refuses a peer whose uid is not this process's at
-/// accept — so a password there would guard nothing and would break the one
-/// thing the socket is for: `GANJA_SERVER_PASSWORD` exported for a TCP
-/// `serve` must not silently lock every local teammate out of the same
-/// session's socket. A credential configured on a socket-bound server is
-/// therefore carried and never consulted, which is what AC-26 pins.
+/// TCP requires its listener's credential except on `GET /readyz`. Requests
+/// carrying `Origin` are refused on TCP, including readiness requests. The
+/// loopback Host policy additionally requires `localhost` or a loopback IP.
+/// Unix sockets authenticate peers by uid rather than HTTP credentials.
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let journal = state.journal.clone();
     stamp_epoch(guarded(state, request, next).await, journal.epoch())
@@ -222,21 +213,22 @@ async fn guarded(state: AppState, request: Request, next: Next) -> Response {
         "serving"
     );
 
-    let readiness = state.transport == Transport::Tcp
+    let readiness = matches!(state.transport, Transport::Tcp { .. })
         && request.method() == axum::http::Method::GET
         && request.uri().path() == "/readyz";
-    if state.transport == Transport::Tcp
-        && !readiness
-        && let Some(credentials) = &state.credentials
-        && !auth::authorized(request.headers(), request.uri().query(), credentials)
-    {
-        // Upstream's challenge, empty-bodied
-        // (`middleware/authorization.ts:90-98`).
-        return Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header(header::WWW_AUTHENTICATE, WWW_AUTHENTICATE)
-            .body(axum::body::Body::empty())
-            .expect("a static header set always builds");
+    if let Transport::Tcp { credentials, host_check } = &state.transport {
+        if request.headers().contains_key(header::ORIGIN)
+            || (*host_check == crate::HostCheck::Loopback && !loopback_host(request.headers()))
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if !readiness && !auth::authorized(request.headers(), request.uri().query(), credentials) {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(header::WWW_AUTHENTICATE, WWW_AUTHENTICATE)
+                .body(axum::body::Body::empty())
+                .expect("a static header set always builds");
+        }
     }
 
     if let Some(refusal) = wrong_directory(&state, request.uri(), request.headers()) {
@@ -247,6 +239,30 @@ async fn guarded(state: AppState, request: Request, next: Next) -> Response {
     }
 
     next.run(request).await
+}
+
+fn loopback_host(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(host) = values.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    if let Ok(address) = host.parse::<std::net::SocketAddr>() {
+        return address.ip().is_loopback();
+    }
+    if let Some((name, port)) = host.split_once(':') {
+        return name.eq_ignore_ascii_case("localhost")
+            && !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The launch directory is the only directory served: a request naming

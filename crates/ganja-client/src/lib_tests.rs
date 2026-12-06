@@ -19,6 +19,21 @@ fn no_rendering_of_a_client_or_its_credential_shows_the_password() {
 }
 
 #[test]
+fn an_attach_to_a_non_loopback_http_host_never_sends_the_credential() {
+    for address in ["http://192.0.2.1:1", "http://localhost:1", "http://[::2]:1"] {
+        let result = Client::new(address, Some(Credentials::new("ganja", "test-password")));
+        assert!(
+            matches!(result, Err(ClientError::Address { ref reason, .. }) if reason.contains("loopback IP literal")),
+            "{address}: {result:?}"
+        );
+    }
+    for address in ["http://127.12.34.56:1", "http://[::1]:1", "https://example.invalid"] {
+        Client::new(address, Some(Credentials::new("ganja", "test-password")))
+            .unwrap_or_else(|error| panic!("{address}: {error}"));
+    }
+}
+
+#[test]
 fn an_address_without_a_scheme_is_refused_rather_than_guessed_at() {
     let error = Client::new("127.0.0.1:4096", None).expect_err("a bare host is not an address");
     let said = error.to_string();

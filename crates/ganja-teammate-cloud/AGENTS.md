@@ -185,8 +185,8 @@ Every other inherited variable is cleared; the two Git overrides above are not c
 
 ### Worker endpoints
 
-A worker endpoint must use HTTPS with a host, or HTTP with a loopback IP address
-or `localhost`. It must name only the origin: parsed path `/`, spelled with no
+A worker endpoint must use HTTPS with a host, or HTTP with a loopback IP literal
+(not `localhost`). It must name only the origin: parsed path `/`, spelled with no
 path or one trailing slash, and no userinfo (including empty userinfo), query or
 fragment. Backslashes and original nonempty paths, including dot-segments that
 URL parsing would normalize, are refused. Provisioner headers named

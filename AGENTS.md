@@ -58,7 +58,7 @@ cargo run -- --auto                         # answer permission dialogs "allow o
 cargo run -- run "what does this crate do"  # one headless turn; --format json; --continue; --attach <url>
 cargo run -- run --auto --command team "port the config loader"   # the /team pipeline headless; needs --auto
 cargo run -- run --json-schema <file|json> "…"                    # structured output; chatgpt and openai only
-cargo run -- serve --port 4096              # binds localhost; a non-loopback --hostname requires GANJA_SERVER_PASSWORD
+cargo run -- serve --port 4096              # binds localhost; loopback without GANJA_SERVER_PASSWORD writes a token file on Unix; non-loopback requires it
 cargo run -- worker init --port 8080        # bootstrap listener; requires server credentials and Git trust paths
 cargo run -- auth login                     # also auth list, auth logout
 cargo run -- sessions                       # stored conversations; --live lists sessions answering on a socket now
@@ -83,7 +83,7 @@ dist build                                  # local archive under target/distrib
 | `GANJA_DISABLE_TERM_PROBE` | Truthy skips the kitty keyboard probe. Every pty test sets it. |
 | `GANJA_DISABLE_MODELS_FETCH`, `GANJA_MODELS_URL`, `GANJA_MODELS_PATH` | Catalog fetching off; fetch base URL; read-only cache path override. |
 | `GANJA_AUTH_ISSUER` | Login endpoint origin for tests. Loopback only; anything else is refused. |
-| `GANJA_SERVER_PASSWORD`, `GANJA_SERVER_USERNAME`, `GANJA_CLOUD_PASSWORD` | `serve` Basic auth: without the server password, a non-loopback `--hostname` is refused. The cloud backend reads `GANJA_CLOUD_PASSWORD` once for worker Basic auth; unset or empty makes cloud spawn fail. |
+| `GANJA_SERVER_PASSWORD`, `GANJA_SERVER_USERNAME`, `GANJA_CLOUD_PASSWORD` | Every TCP listener requires Basic auth (`ganja` default user). Without `GANJA_SERVER_PASSWORD`, non-loopback `serve` and non-Unix `serve`/`--attach` fail; on Unix loopback, `serve` mints a per-launch token in `/tmp/ganja-<uid>/` that `--attach` reads for loopback IP literals (forwarded ports without a local token file need the env var). The cloud backend reads `GANJA_CLOUD_PASSWORD` once for worker Basic auth; unset or empty makes cloud spawn fail. |
 | `GANJA_CLAUDE_BIN` | Absolute path of the `claude` binary the `claude-code` provider spawns. |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY` | Credentials; they outrank the stored `auth.json`. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Endpoint overrides; https or loopback only. |

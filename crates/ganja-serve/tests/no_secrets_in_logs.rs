@@ -73,7 +73,10 @@ async fn the_password_and_the_query_that_carries_it_reach_no_log_line() {
     assert!(!debugged.contains(CANARY), "a Debug rendering leaked the password: {debugged}");
 
     let mut config = loopback_config();
-    config.credentials = Some(credentials);
+    let ganja_serve::Listen::Tcp { credentials: expected, .. } = &mut config.listen else {
+        panic!("expected a TCP fixture")
+    };
+    *expected = credentials;
     let handle = ganja_serve::serve(
         scripted_engine(vec![says("hi")], Registry::new(Vec::new()), Permissions::default()),
         config,

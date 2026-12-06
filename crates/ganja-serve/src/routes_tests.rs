@@ -79,3 +79,26 @@ fn the_socket_table_registers_exactly_the_four_routes_its_doc_claims() {
     );
     assert!(socket_routes_doc().contains("**exactly four**"), "and the doc still counts them");
 }
+
+#[test]
+fn the_loopback_host_policy_requires_a_local_host() {
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    for (host, expected) in [
+        (Some("127.0.0.1"), true),
+        (Some("127.0.0.2:8080"), true),
+        (Some("[::1]"), true),
+        (Some("[::1]:8080"), true),
+        (Some("localhost"), true),
+        (Some("LOCALHOST:8080"), true),
+        (Some("example.invalid"), false),
+        (Some("192.0.2.1:8080"), false),
+        (None, false),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(host) = host {
+            headers.insert(header::HOST, HeaderValue::from_static(host));
+        }
+        assert_eq!(super::loopback_host(&headers), expected, "Host: {host:?}");
+    }
+}

@@ -113,7 +113,7 @@ pub(crate) const fn peer_allowed(peer: u32, own: u32) -> bool {
 }
 
 #[cfg(unix)]
-pub use unix::NameLock;
+pub use unix::{NameLock, prepare_directory};
 #[cfg(unix)]
 pub(crate) use unix::{PeerChecked, bind_path, bind_session};
 
@@ -330,7 +330,7 @@ mod unix {
     /// orphan records, which write a `.shims` sibling into this same
     /// directory — needs it too. What stays here is the wrap: [`ServeError`]
     /// cannot move down, and nothing about it needs to.
-    fn prepare_directory(directory: &Path) -> Result<(), ServeError> {
+    pub fn prepare_directory(directory: &Path) -> Result<(), ServeError> {
         ganja_core::tool::socket::prepare_directory(directory).map_err(|reason| {
             ServeError::UnsafeSocketDirectory { path: directory.to_path_buf(), reason }
         })

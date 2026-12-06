@@ -1256,7 +1256,9 @@ impl Fixture {
             cursor_seq: AtomicUsize::new(0),
             cursor_calls: AtomicUsize::new(0),
         });
-        Arc::get_mut(&mut member).expect("unique member").events = Some(source.clone());
+        if member.events.is_some() {
+            Arc::get_mut(&mut member).expect("unique member").events = Some(source.clone());
+        }
         member.set_phase(Phase::Idle);
         member.gate.open_stream();
         member.gate.open_rest();
@@ -1981,13 +1983,30 @@ async fn worker_endpoints_are_origins_without_path_prefixes() {
 }
 
 #[tokio::test]
+async fn the_cloud_member_builds_no_client_for_http_to_the_name_localhost() {
+    for (base_url, accepted) in
+        [("http://localhost:12345", false), ("http://127.0.0.1:12345", true)]
+    {
+        let fixture = Fixture::with_endpoint(Endpoint {
+            base_url: base_url.to_owned(),
+            headers: http::HeaderMap::new(),
+            username: "ganja".to_owned(),
+            password: secrecy::SecretString::from("test-password"),
+        })
+        .await;
+        assert_eq!(fixture.member.client.is_some(), accepted, "{base_url}");
+        assert_eq!(fixture.member.events.is_some(), accepted, "{base_url}");
+    }
+}
+
+#[tokio::test]
 async fn worker_clients_require_trusted_endpoints_and_separate_auth_headers() {
     let cases = [
         ("https://worker.example", None, true),
         ("http://127.0.0.1:12345", Some("ate-target-actor"), true),
         ("http://127.12.34.56:80", None, true),
         ("http://[::1]:12345", None, true),
-        ("http://localhost:12345", None, true),
+        ("http://localhost:12345", None, false),
         ("http://worker.example", None, false),
         ("http://192.0.2.1", None, false),
         ("http://[::2]", None, false),

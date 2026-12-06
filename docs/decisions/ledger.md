@@ -1304,3 +1304,31 @@ Pinned by: `crates/ganja-core/tests/project_tier_commands.rs`,
 `crates/ganja-core/tests/project_command_turn.rs`, `crates/ganja-core/tests/plugin.rs`,
 `crates/ganja-core/tests/project_mcp_tiers.rs`, `crates/ganja-core/tests/delegated_permissions.rs`,
 `crates/ganja-protocol/src/lib_tests.rs` and `crates/ganja-cli/tests/config_migrate.rs`.
+
+## D596 — the credential requirement extends from non-loopback to every TCP listener; on loopback `ganja serve` mints one per launch; requests carrying an Origin are refused, and so is a foreign Host on the per-launch credential (2026-12-07)
+
+Crates: ganja-serve, ganja-client, ganja-cli, ganja-teammate-cloud, ganja-testkit, ganja-tui
+Amends: D575 and the non-loopback bind rule in `ganja-serve.md` and `root.md`
+
+Every engine TCP listener requires a credential. Only `GET /readyz` is exempt
+from authentication. All engine TCP routes, including readiness, refuse a
+request carrying `Origin`. A listener using the per-launch credential also
+requires one `Host` naming a loopback IP literal or `localhost`. The worker
+init listener retains its separate password check; neither engine header check
+applies there.
+
+On Unix, a loopback `ganja serve` without `GANJA_SERVER_PASSWORD` writes a
+private per-launch token keyed by the bound IP and port. It prints the token
+path, not the value. Processes under the same uid can read it. Orderly exit
+removes the file; an abort or SIGKILL can leave it until another per-launch
+listener binds that address and port. Non-loopback and non-Unix `ganja serve`
+listeners require a configured password. An attach through a forwarded port
+without a matching local token file needs a configured password. Clients send
+Basic credentials over HTTP only to loopback IP literals, not `localhost`.
+The engine listener does not provide TLS; Basic credentials travel in plaintext
+unless the deployment protects the transport.
+
+A pending permission keeps the `asker` and `learned` fields of **D595** in the
+list `GET /permission` returns and across journal replay. An absent `asker` and
+empty `learned` leave the response bytes unchanged. The typed client reads
+these as `None` and an empty list when an older server omits them.

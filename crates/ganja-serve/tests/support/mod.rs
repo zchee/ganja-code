@@ -71,8 +71,7 @@ pub fn engine() -> Arc<Engine> {
 /// parallel suites cannot collide, heartbeating fast.
 pub fn loopback_config() -> ServeConfig {
     let directory = std::env::current_dir().expect("the working directory resolves");
-    let mut config = ServeConfig::in_directory(directory);
-    config.listen = tcp(Some(0));
+    let mut config = ServeConfig::in_directory(directory, tcp(Some(0)));
     config.heartbeat = FAST_HEARTBEAT;
 
     config
@@ -81,7 +80,12 @@ pub fn loopback_config() -> ServeConfig {
 /// A loopback TCP ask on `port` — the shape every suite here but the socket
 /// one binds.
 pub fn tcp(port: Option<u16>) -> Listen {
-    Listen::Tcp { hostname: DEFAULT_HOSTNAME.to_owned(), port }
+    Listen::Tcp {
+        hostname: DEFAULT_HOSTNAME.to_owned(),
+        port,
+        credentials: credentials(),
+        host_check: ganja_serve::HostCheck::Off,
+    }
 }
 
 /// The loopback fixture with its listen swapped for `listen` — the same
@@ -91,6 +95,38 @@ pub fn with_listen(listen: Listen) -> ServeConfig {
     config.listen = listen;
 
     config
+}
+
+/// Method/path pairs registered by the private TCP router. Fail on an unknown
+/// registration shape rather than silently omitting a route from either suite.
+pub fn tcp_routes() -> Vec<(reqwest::Method, &'static str)> {
+    let (_, source) =
+        include_str!("../../src/routes.rs").split_once("fn tcp_routes()").expect("TCP router");
+    let (body, _) = source.split_once("\n}").expect("end of TCP router");
+    let (_, registrations) = body.split_once("axum::Router::new()\n").expect("route registrations");
+    let mut routes = Vec::new();
+    for line in registrations
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+    {
+        let (path, methods) = line
+            .strip_prefix(".route(\"")
+            .and_then(|line| line.strip_suffix("))"))
+            .and_then(|line| line.split_once("\", "))
+            .unwrap_or_else(|| panic!("unrecognized TCP route: {line}"));
+        for handler in methods.split(").") {
+            let (verb, _) = handler.split_once('(').expect("method with handler");
+            let method = match verb {
+                "get" => reqwest::Method::GET,
+                "post" => reqwest::Method::POST,
+                _ => panic!("unrecognized TCP method: {handler}"),
+            };
+            routes.push((method, path));
+        }
+    }
+    assert!(!routes.is_empty(), "expected registered TCP routes");
+    routes
 }
 
 /// The URL a socket-bound client is given: the host is a label, unread by
@@ -113,6 +149,18 @@ pub fn credentials() -> Credentials {
 /// The `Authorization` header for [`credentials`].
 pub fn basic() -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("ganja:hunter2"))
+}
+
+/// A client for routes on a TCP fixture using [`credentials`].
+pub fn tcp_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, basic().parse().expect("fixture header"));
+    reqwest::Client::builder().default_headers(headers).build().expect("TCP fixture client")
+}
+
+/// An authenticated GET against a TCP fixture.
+pub async fn get(url: String) -> reqwest::Result<reqwest::Response> {
+    tcp_client().get(url).send().await
 }
 
 /// The base URL a suite drives `handle` at — a TCP one; the socket suite

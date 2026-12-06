@@ -455,7 +455,7 @@ async fn a_hold_and_its_settlement_reach_the_event_stream() {
     // The stream first: registration precedes the response, so a reader
     // that has the connected frame cannot miss what the POST publishes.
     let response =
-        reqwest::get(format!("{}/event", base_url(&tcp))).await.expect("the event stream answers");
+        support::get(format!("{}/event", base_url(&tcp))).await.expect("the event stream answers");
     assert_eq!(response.status(), 200);
     let mut reader = SseReader::new(response);
     reader.read_until(|frames| frames.iter().any(|frame| frame.event == "connected")).await;

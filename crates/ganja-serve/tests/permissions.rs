@@ -34,7 +34,7 @@ async fn poll_permissions(
     let deadline = tokio::time::Instant::now() + DEADLINE;
 
     loop {
-        let listed = reqwest::get(format!("{base}/permission"))
+        let listed = support::get(format!("{base}/permission"))
             .await
             .expect("the permission route answers")
             .json::<serde_json::Value>()
@@ -71,7 +71,7 @@ async fn a_dialog_is_listed_answered_over_http_and_then_gone() {
 
     let mut direct = engine.subscribe().await.expect("a subscriber registers");
     let session = engine.session_id();
-    let accepted = reqwest::Client::new()
+    let accepted = support::tcp_client()
         .post(format!("{base}/session/{}/prompt_async", session.as_str()))
         .header("content-type", "application/json")
         .body(r#"{"text":"look it up"}"#)
@@ -93,7 +93,7 @@ async fn a_dialog_is_listed_answered_over_http_and_then_gone() {
     assert!(is_uuidv7(id), "a bare UUIDv7 permission id: {id}");
 
     // Answer it over HTTP; the turn resumes and the tool runs.
-    let replied = reqwest::Client::new()
+    let replied = support::tcp_client()
         .post(format!("{base}/permission/{id}/reply"))
         .header("content-type", "application/json")
         .body(r#"{"response":"once"}"#)
@@ -138,7 +138,7 @@ async fn a_rejected_dialog_never_runs_the_tool_and_the_turn_continues() {
 
     let mut direct = engine.subscribe().await.expect("a subscriber registers");
     let session = engine.session_id();
-    reqwest::Client::new()
+    support::tcp_client()
         .post(format!("{base}/session/{}/prompt_async", session.as_str()))
         .header("content-type", "application/json")
         .body(r#"{"text":"look it up"}"#)
@@ -151,7 +151,7 @@ async fn a_rejected_dialog_never_runs_the_tool_and_the_turn_continues() {
             .await;
     let id = listed[0]["id"].as_str().expect("the id travels").to_owned();
 
-    let replied = reqwest::Client::new()
+    let replied = support::tcp_client()
         .post(format!("{base}/permission/{id}/reply"))
         .header("content-type", "application/json")
         .body(r#"{"response":"reject"}"#)

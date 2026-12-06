@@ -9,35 +9,6 @@ use base64::Engine as _;
 use ganja_serve::{Listen, ServeError};
 use support::{base_url, credentials, engine, loopback_config};
 
-#[tokio::test]
-async fn a_non_loopback_bind_with_no_password_is_refused_at_startup() {
-    let mut config = loopback_config();
-    config.listen = Listen::Tcp { hostname: "0.0.0.0".to_owned(), port: Some(0) };
-    config.credentials = None;
-
-    let refused = ganja_serve::serve(engine(), config).await;
-    let error = match refused {
-        Err(error) => error,
-        Ok(handle) => panic!(
-            "an unsecured non-loopback bind must not come up; it did, on {}",
-            handle.address()
-        ),
-    };
-
-    assert!(
-        matches!(
-            error,
-            ServeError::UnsecuredNonLoopback { ref hostname } if hostname == "0.0.0.0"
-        ),
-        "the refusal names the posture: {error:?}"
-    );
-    let message = error.to_string();
-    assert!(
-        message.contains("without a password") && message.contains("GANJA_SERVER_PASSWORD"),
-        "the message says why and what to set: {message}"
-    );
-}
-
 async fn stop_prebound(
     server: ganja_serve::Handle,
     deadline: tokio::time::Instant,
@@ -53,28 +24,6 @@ async fn stop_prebound(
             Err(std::io::Error::other(error))
         }
     }
-}
-
-#[test]
-fn a_prebound_non_loopback_listener_requires_credentials_despite_a_loopback_config() {
-    let (refused, cleanup) = support::server_fixture(|| async {
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.expect("network listener");
-        let result = tokio::time::timeout(
-            support::DEADLINE,
-            ganja_serve::serve_on_tcp(engine(), loopback_config(), listener),
-        )
-        .await;
-        let refused = matches!(&result, Ok(Err(ServeError::UnsecuredNonLoopback { hostname })) if hostname == "0.0.0.0");
-        let cleanup = if let Ok(Ok(server)) = result {
-            stop_prebound(server, tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-                .await
-        } else {
-            Ok(())
-        };
-        (refused, cleanup)
-    });
-    cleanup.expect("prebound fixture stopped before asserting refusal");
-    assert!(refused, "actual non-loopback address must require credentials");
 }
 
 #[test]
@@ -110,8 +59,7 @@ fn a_prebound_listener_preserves_basic_epoch_directory_readiness_and_route_postu
         let result: Result<Result<(), Box<dyn std::error::Error + Send + Sync>>, _> =
             tokio::time::timeout_at(deadline, async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let mut config = loopback_config();
-                config.credentials = Some(credentials());
+                let config = loopback_config();
                 let epoch = config.journal.epoch().to_owned();
                 server = Some(ganja_serve::serve_on_tcp(engine(), config, listener).await?);
                 let base = base_url(server.as_ref().expect("prebound server exists"));
@@ -187,7 +135,8 @@ fn a_held_server_drain_ends_all_tasks_before_the_cleanup_verdict() {
                 let server =
                     ganja_serve::serve_on_tcp(instance, loopback_config(), listener).await?;
                 let mut stream = tokio::net::TcpStream::connect(address).await?;
-                stream.write_all(b"POST /permission/held/reply HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n\r\n").await?;
+                let request = format!("POST /permission/held/reply HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Length: 64\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n\r\n", support::basic());
+                stream.write_all(request.as_bytes()).await?;
                 let mut response = Vec::new();
                 while !response.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
                     let mut bytes = [0; 1024];
@@ -234,13 +183,14 @@ async fn a_request_naming_another_directory_is_refused_with_400() {
     let served =
         std::env::current_dir().expect("the working directory resolves").display().to_string();
 
+    let client = support::tcp_client();
     // The right directory — by header, by query, or unstated — is served.
     for request in [
-        reqwest::Client::new().get(format!("{base}/global/health")),
-        reqwest::Client::new()
+        client.get(format!("{base}/global/health")),
+        client
             .get(format!("{base}/global/health"))
             .header(ganja_serve::DIRECTORY_HEADER, served.clone()),
-        reqwest::Client::new().get(format!("{base}/global/health?directory={served}")),
+        client.get(format!("{base}/global/health?directory={served}")),
     ] {
         let response = request.send().await.expect("the route answers");
         assert_eq!(response.status(), 200, "the served directory is served");
@@ -249,7 +199,7 @@ async fn a_request_naming_another_directory_is_refused_with_400() {
     // Another directory — even a real one — is a refusal, never a silent
     // answer about the wrong worktree.
     let elsewhere = std::env::temp_dir().display().to_string();
-    let by_header = reqwest::Client::new()
+    let by_header = client
         .get(format!("{base}/global/health"))
         .header(ganja_serve::DIRECTORY_HEADER, elsewhere.clone())
         .send()
@@ -263,7 +213,7 @@ async fn a_request_naming_another_directory_is_refused_with_400() {
         "the refusal names the directory it refused: {body}"
     );
 
-    let by_query = reqwest::get(format!("{base}/global/health?directory={elsewhere}"))
+    let by_query = support::get(format!("{base}/global/health?directory={elsewhere}"))
         .await
         .expect("the route answers");
     assert_eq!(by_query.status(), 400, "the query spelling is the same refusal");
@@ -271,10 +221,119 @@ async fn a_request_naming_another_directory_is_refused_with_400() {
     handle.shutdown().await.expect("a clean stop");
 }
 
+fn config_with_host_check(policy: ganja_serve::HostCheck) -> ganja_serve::ServeConfig {
+    support::with_listen(Listen::Tcp {
+        hostname: "127.0.0.1".into(),
+        port: Some(0),
+        credentials: credentials(),
+        host_check: policy,
+    })
+}
+
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_the_token_only() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for policy in [ganja_serve::HostCheck::Off, ganja_serve::HostCheck::Loopback] {
+        let server = ganja_serve::serve(engine(), config_with_host_check(policy))
+            .await
+            .expect("start fixture");
+        let address = server.address().tcp().expect("TCP fixture");
+        for (host, local) in [
+            (None, false),
+            (Some("example.invalid"), false),
+            (Some("localhost:81"), true),
+            (Some("127.0.0.2"), true),
+            (Some("[::1]:81"), true),
+        ] {
+            let response = tokio::time::timeout(support::DEADLINE, async {
+                let mut socket = tokio::net::TcpStream::connect(address).await?;
+                // HTTP/1.0 allows a missing Host without the client inserting one.
+                let host = host.map_or_else(String::new, |value| format!("Host: {value}\r\n"));
+                let request = format!(
+                    "GET /readyz HTTP/1.0\r\n{host}Authorization: {}\r\nConnection: close\r\n\r\n",
+                    support::basic()
+                );
+                socket.write_all(request.as_bytes()).await?;
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await?;
+                Ok::<_, std::io::Error>(response)
+            })
+            .await
+            .expect("bounded request")
+            .expect("HTTP response");
+            let (head, body) = response.split_once("\r\n\r\n").expect("response headers");
+            let expected =
+                if policy == ganja_serve::HostCheck::Loopback && !local { "403" } else { "200" };
+            assert_eq!(head.split_whitespace().nth(1), Some(expected), "{policy:?} {host:?}");
+            assert!(body.is_empty(), "{policy:?} {host:?}");
+        }
+        server.shutdown().await.expect("stop fixture");
+    }
+}
+
+#[tokio::test]
+async fn a_request_carrying_an_origin_is_refused() {
+    for policy in [ganja_serve::HostCheck::Off, ganja_serve::HostCheck::Loopback] {
+        let server = ganja_serve::serve(engine(), config_with_host_check(policy))
+            .await
+            .expect("start fixture");
+        for path in ["/readyz", "/global/health"] {
+            let response = support::tcp_client()
+                .get(format!("{}{path}", base_url(&server)))
+                .header("origin", "https://example.invalid")
+                .send()
+                .await
+                .expect("response");
+            assert_eq!(response.status(), 403, "{policy:?} {path}");
+            assert!(response.bytes().await.expect("body").is_empty());
+        }
+        server.shutdown().await.expect("stop fixture");
+    }
+}
+
+#[tokio::test]
+async fn every_tcp_route_answers_401_without_the_credential() {
+    let home = ganja_testkit::temp_dir();
+    let config =
+        ganja_serve::ServeConfig::in_directory(home.path().to_owned(), support::tcp(Some(0)));
+    let server = ganja_serve::serve(engine(), config).await.expect("start fixture");
+    let base = base_url(&server);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(support::DEADLINE)
+        .build()
+        .expect("fixture client");
+
+    let exempt = [(reqwest::Method::GET, "/readyz")];
+    let mut observed_exempt = Vec::new();
+    let mut saw_protected = false;
+    for (method, path) in support::tcp_routes() {
+        let url = format!("{base}{}", path.replace("{id}", "x"));
+        assert!(!url.contains(['{', '}']), "supply a concrete path for {path}");
+        let response = client.request(method.clone(), &url).send().await.expect("fixture response");
+        if exempt.contains(&(method.clone(), path)) {
+            assert_eq!(response.status(), 200, "{method} {path}");
+            assert!(response.bytes().await.expect("readiness body").is_empty());
+            observed_exempt.push((method, path));
+        } else {
+            assert_eq!(response.status(), 401, "{method} {path}");
+            assert_eq!(
+                response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
+                Some("Basic realm=\"Secure Area\""),
+                "{method} {path}"
+            );
+            saw_protected = true;
+        }
+    }
+    assert_eq!(observed_exempt, exempt, "all named exemptions must be registered");
+    assert!(saw_protected, "expected protected routes");
+    server.shutdown().await.expect("stop fixture");
+}
+
 #[tokio::test]
 async fn a_configured_password_gates_every_route() {
-    let mut config = loopback_config();
-    config.credentials = Some(credentials());
+    let config = loopback_config();
     let handle = ganja_serve::serve(engine(), config).await.expect("a loopback server comes up");
     let base = base_url(&handle);
 
