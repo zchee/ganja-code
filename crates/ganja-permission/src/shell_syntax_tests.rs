@@ -62,6 +62,16 @@ fn each_simple_command_retains_its_complete_source_span() {
 }
 
 #[test]
+fn a_deny_rule_reaches_through_a_wrapper() {
+    let view = ShellView::parse("nohup first --flag KEY=value 'two words'");
+    assert!(!view.inspectable);
+    let suffixes: Vec<_> =
+        view.commands[0].wrapper_suffixes().map(|words| words.join(" ")).collect();
+    assert_eq!(suffixes, ["first --flag KEY=value two words", "two words"]);
+    assert_eq!(ShellView::parse("first second").commands[0].wrapper_suffixes().count(), 0);
+}
+
+#[test]
 fn a_deny_rule_matches_a_quoted_or_escaped_name() {
     for source in [
         r#"'fi'rst 'two words'"#,

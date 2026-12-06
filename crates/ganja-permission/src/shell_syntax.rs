@@ -17,6 +17,28 @@ pub(crate) struct ShellCommand<'a> {
     pub(crate) words: Vec<String>,
 }
 
+impl ShellCommand<'_> {
+    /// Additional deny/ask candidates, never a basis for allowing the wrapper.
+    pub(crate) fn wrapper_suffixes(&self) -> impl Iterator<Item = &[String]> {
+        let wrapped =
+            self.words.first().and_then(|word| word.rsplit('/').next()).and_then(shell_name)
+                == Some(ShellName::Wrapper);
+        (1..self.words.len()).take_while(move |_| wrapped).filter_map(|i| {
+            let word = &self.words[i];
+            (!word.starts_with('-') && assignment_value(word).is_none()).then(|| &self.words[i..])
+        })
+    }
+}
+
+fn assignment_value(word: &str) -> Option<&str> {
+    let (key, value) = word.split_once('=')?;
+    let mut key = key.bytes();
+    let first = key.next()?;
+    ((first == b'_' || first.is_ascii_alphabetic())
+        && key.all(|c| c == b'_' || c.is_ascii_alphanumeric()))
+    .then_some(value)
+}
+
 impl<'a> ShellView<'a> {
     pub(crate) fn parse(source: &'a str) -> Self {
         let mut view = Self { commands: Vec::new(), inspectable: false };
