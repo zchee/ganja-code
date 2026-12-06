@@ -112,7 +112,7 @@ fn the_listing_names_each_server_its_standing_and_the_tools_it_lends() {
     let project = project();
     let data = TempDir::new().expect("a temporary directory is creatable");
     let url = endpoint();
-    let path = config_file(&project, &servers(&url));
+    let path = config_file(&data, &servers(&url));
 
     listing(&project, &data, Some(&path)).assert().success().stdout(
         predicate::str::contains("SERVER")
@@ -139,7 +139,7 @@ fn the_listing_names_a_tool_count_beside_each_servers_standing() {
     let project = project();
     let data = TempDir::new().expect("a temporary directory is creatable");
     let url = endpoint();
-    let path = config_file(&project, &servers(&url));
+    let path = config_file(&data, &servers(&url));
 
     listing(&project, &data, Some(&path)).assert().success().stdout(
         predicate::str::contains("TOOLS")
@@ -161,7 +161,7 @@ fn a_standing_is_reported_per_server_and_not_once_for_all_of_them() {
     let project = project();
     let data = TempDir::new().expect("a temporary directory is creatable");
     let url = endpoint();
-    let path = config_file(&project, &servers(&url));
+    let path = config_file(&data, &servers(&url));
 
     let output =
         listing(&project, &data, Some(&path)).assert().success().get_output().stdout.clone();
@@ -225,7 +225,7 @@ fn a_login_is_refused_by_name_before_it_reaches_a_network() {
     let project = project();
     let data = TempDir::new().expect("a temporary directory is creatable");
     let path = config_file(
-        &project,
+        &data,
         r#"
           [mcp.hub]
           type = "remote"

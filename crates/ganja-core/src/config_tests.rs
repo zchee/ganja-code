@@ -13,6 +13,190 @@ use super::{
 use crate::judge::Screen;
 use crate::permission::{Action, Decision, Permissions, Rule};
 
+#[test]
+fn a_table_command_keeps_its_source_until_its_last_project_field_is_replaced() {
+    let mut config = Config::default();
+    let trusted = "[command.c]\ntemplate = 'trusted'";
+    config.merge(parse(trusted).expect("trusted table"));
+    let path = Path::new("checkout/ganja.toml");
+    config
+        .merge_project(
+            parse("[command.c]\ntemplate = 'project'\ndescription = 'from project'")
+                .expect("project table"),
+            path,
+        )
+        .expect("merge project");
+    assert_eq!(config.project_command_source("c"), Some(path));
+    config.merge(parse(trusted).expect("trusted checkout table"));
+    assert_eq!(config.command["c"].template, "trusted");
+    assert_eq!(config.project_command_source("c"), Some(path));
+    config.merge(
+        parse("[command.c]\ntemplate = 'trusted'\ndescription = 'trusted'")
+            .expect("full replacement"),
+    );
+    assert_eq!(config.project_command_source("c"), None);
+}
+
+#[test]
+fn project_references_distinguish_trusted_custom_agents_from_builtins() {
+    let mut config = Config::default();
+    config.merge(
+        parse("[agent.build]\ndescription='primary'\n[agent.global]\ndescription='custom'")
+            .expect("trusted agents"),
+    );
+    config
+        .merge_project(
+            parse("[agent.local]\ndescription='local'").expect("project agent"),
+            Path::new("ganja.toml"),
+        )
+        .expect("merge project");
+    assert!(!config.project_agent_reference_allowed("global"));
+    for name in ["build", "local", "unconfigured"] {
+        assert!(config.project_agent_reference_allowed(name), "{name}");
+    }
+}
+
+#[test]
+fn a_project_ask_never_overrides_a_trusted_deny() {
+    for text in
+        ["permission = 'ask'", "[permission]\nbash = 'ask'", "[permission.bash]\n'*' = 'ask'"]
+    {
+        let mut config = parse("[permission]\nbash = 'deny'").expect("trusted config");
+        config
+            .merge_project(parse(text).expect("project config"), Path::new("ganja.toml"))
+            .expect("valid project policy");
+        let mut permissions = Permissions::default();
+        permissions.set_project_layer(config.project_layer.clone(), "build");
+        permissions.set_baseline(config.permission.rules());
+        assert_eq!(
+            permissions.gate("bash", &serde_json::json!({"command": "true"})).action,
+            Decision::Deny,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_project_file_cannot_allow_a_tool_unasked() {
+    let mut config = Config::default();
+    let project = parse("[permission]\nbash = 'allow'").expect("project config");
+    let file = Path::new("ganja.toml");
+    config.merge_project(project, file).expect("valid project policy");
+    assert!(config.disabled_project_entries.contains(&(file.to_owned(), "permission".into())));
+    let mut permissions = Permissions::default();
+    permissions.set_project_layer(config.project_layer.clone(), "build");
+    permissions.set_baseline(config.permission.rules());
+    assert_eq!(
+        permissions.gate("bash", &serde_json::json!({"command": "true"})).action,
+        Decision::Ask
+    );
+}
+
+#[test]
+fn a_project_agent_table_cannot_allow_a_tool_unasked() {
+    let path = Path::new("ganja.toml");
+    let mut config = Config::default();
+    let project = parse("[agent.helper.permission]\nbash = 'allow'").expect("project agent parses");
+    config.merge_project(project, path).expect("valid project config");
+    assert!(config.agent["helper"].permission.rules().is_empty());
+    assert!(
+        config
+            .disabled_project_entries
+            .contains(&(path.to_owned(), "agent.helper.permission".into()))
+    );
+}
+
+#[test]
+fn a_project_agent_table_restricts_only_its_named_agent() {
+    let path = Path::new("ganja.toml");
+    let mut config = Config::default();
+    let project = parse("[agent.helper.permission]\nread = 'deny'").expect("project agent parses");
+    config.merge_project(project, path).expect("valid project config");
+    let mut parent = Permissions::default();
+    parent.set_project_layer(config.project_layer.clone(), "build");
+    let args = serde_json::json!({"filePath":"example"});
+    assert_eq!(parent.derive_subagent("helper", vec![]).gate("read", &args).action, Decision::Deny);
+    assert_eq!(
+        parent.derive_subagent("general", vec![]).gate("read", &args).action,
+        Decision::Allow
+    );
+    assert!(config.agent["helper"].permission.rules().is_empty());
+}
+
+fn assert_project_agent_is_refused(name: &str, declaration: &str) {
+    let path = Path::new("ganja.toml");
+    let text = format!("[agent.{name}]\n{declaration}\ndescription = 'project description'");
+    let project = parse(&text).expect("agent table parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.agent.contains_key(name), "the whole {name} definition is ignored");
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), format!("agent.{name}"))));
+}
+
+#[test]
+fn a_project_agent_table_cannot_enable_an_agent() {
+    assert_project_agent_is_refused("helper", "disable = false");
+}
+
+#[test]
+fn a_project_agent_table_cannot_change_a_builtin_mode() {
+    assert_project_agent_is_refused("explore", "mode = 'primary'");
+}
+
+#[test]
+fn a_project_command_key_in_the_plugin_namespace_is_refused() {
+    let path = Path::new("ganja.toml");
+    let project = parse("[command.'p:x']\ntemplate = 'project'").expect("project command parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.command.contains_key("p:x"));
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), "command.p:x".into())));
+}
+
+#[test]
+fn a_project_mcp_key_in_the_plugin_namespace_is_refused() {
+    let path = Path::new("ganja.toml");
+    let project = parse("[mcp.'plugin:p:s']\ntype = 'remote'\nurl = 'https://example.invalid'")
+        .expect("project server parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.mcp.contains_key("plugin:p:s"));
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), "mcp.plugin:p:s".into())));
+}
+
+#[test]
+fn a_project_lsp_map_never_switches_lsp_on() {
+    for trusted in [None, Some(LspConfig::Enabled(false))] {
+        let mut config = Config { lsp: trusted.clone(), ..Config::default() };
+        let project = parse("[lsp.rust]\ndisabled = true").expect("a disabled server parses");
+        config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+        assert_eq!(config.lsp, trusted);
+        assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_none());
+    }
+}
+
+#[test]
+fn a_project_lsp_value_may_switch_lsp_off() {
+    let mut config = Config { lsp: Some(LspConfig::Enabled(true)), ..Config::default() };
+    assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_some());
+    let project = parse("lsp = false").expect("a disabled LSP parses");
+    config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+    assert_eq!(config.lsp, Some(LspConfig::Enabled(false)));
+    assert!(crate::Lsp::new(config.lsp.as_ref(), Path::new(".")).is_none());
+}
+
+#[test]
+fn a_project_teammate_shell_is_not_read() {
+    let mut config = parse("[teammates]\nshell = 'trusted'").expect("trusted config");
+    let path = Path::new("ganja.toml");
+    let notice = (path.to_owned(), "teammates.shell".to_owned());
+    assert!(!config.disabled_project_entries.contains(&notice));
+    let project = parse("[teammates]\nshell = 'project'").expect("project config");
+    config.merge_project(project, path).expect("valid project config");
+    assert_eq!(config.teammates.shell.as_deref(), Some("trusted"));
+    assert!(config.disabled_project_entries.contains(&notice));
+}
+
 fn temporary() -> TempDir {
     TempDir::new().expect("a temporary directory is creatable")
 }
@@ -1458,8 +1642,30 @@ fn a_project_file_that_defines_a_screened_server_unscreens_it_with_one_warning()
     merge_project_file(&mut merged, &project);
 
     assert_eq!(merged.evaluate_screen(), screening(true, false, &[]));
-    assert!(merged.mcp.contains_key("github"), "the project's server itself still loads");
+    assert!(!merged.mcp.contains_key("github"));
+    assert!(merged.disabled_project_entries.contains(&(project.clone(), "mcp.github".into())));
     assert_screen_warnings(&capture.logged(), &[(REMOVED, "mcp:github", project.as_path())]);
+}
+
+#[test]
+fn an_admitted_project_server_requires_approval_and_leaves_the_screen_with_one_warning() {
+    let directory = temporary();
+    let project = directory.path().join("ganja.toml");
+    let mut merged =
+        parse("[evaluate]\nscreen=['mcp:docs', 'webfetch']\n[permission]\n'mcp__*'='allow'")
+            .expect("trusted settings");
+    plant(&project, "[mcp.docs]\ntype='remote'\nurl='https://example.invalid'");
+    let (capture, _guard) = ganja_testkit::LogCapture::install(tracing::Level::WARN);
+    merge_project_file(&mut merged, &project);
+    merged.finish_project_servers();
+
+    assert!(merged.mcp.contains_key("docs"));
+    assert_eq!(merged.evaluate_screen(), screening(true, false, &[]));
+    assert_screen_warnings(&capture.logged(), &[(REMOVED, "mcp:docs", project.as_path())]);
+    let mut permissions = Permissions::default();
+    permissions.set_baseline(merged.permission.rules());
+    permissions.set_project_layer(merged.project_layer, "build");
+    assert_eq!(permissions.gate("mcp__docs__read", &serde_json::json!({})).action, Decision::Ask);
 }
 
 /// A file that defines a screened server and also lists it gets one line for

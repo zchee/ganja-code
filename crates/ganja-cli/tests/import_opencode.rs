@@ -140,7 +140,7 @@ fn jsonc_beats_json_in_the_same_directory() {
     checkout(project.path());
     plant(
         &project.path().join("opencode.json"),
-        r#"{"model": "anthropic/from-json", "shell": "/bin/zsh"}"#,
+        r#"{"model": "anthropic/from-json", "theme": "gruvbox"}"#,
     );
     plant(&project.path().join("opencode.jsonc"), r#"{"model": "anthropic/from-jsonc"}"#);
 
@@ -149,7 +149,7 @@ fn jsonc_beats_json_in_the_same_directory() {
     let written =
         fs::read_to_string(project.path().join("ganja.toml")).expect("the import wrote a file");
     assert!(written.contains(r#"model = "anthropic/from-jsonc""#), "{written}");
-    assert!(written.contains(r#"shell = "/bin/zsh""#), "{written}");
+    assert!(written.contains(r#"theme = "gruvbox""#), "{written}");
 }
 
 /// Two tiers stack rather than replace each other: an object merges key by key,

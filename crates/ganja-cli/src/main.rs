@@ -1258,8 +1258,13 @@ async fn mcp_command(action: Option<McpAction>) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the working directory")?;
     let config = ganja_core::config::Config::load(&cwd).context("failed to read the config")?;
 
-    if config.mcp.is_empty() {
-        println!("no MCP servers configured; add one under `mcp` in this project's ganja.toml");
+    let mut omitted = config
+        .disabled_project_entries
+        .iter()
+        .filter_map(|(file, key)| key.strip_prefix("mcp.").map(|name| (name, file)))
+        .peekable();
+    if config.mcp.is_empty() && omitted.peek().is_none() {
+        println!("no MCP servers configured; add one with `ganja mcp add`");
 
         return Ok(());
     }
@@ -1300,6 +1305,15 @@ async fn mcp_command(action: Option<McpAction>) -> Result<()> {
         if status == Some(&McpStatus::Connected) {
             report(&lent, name);
         }
+    }
+    for (name, file) in omitted {
+        println!(
+            "{:<20}  {:<9}  {:<5}  project file: {}",
+            printable(name),
+            "disabled",
+            "-",
+            printable(&file.display().to_string())
+        );
     }
 
     Ok(())

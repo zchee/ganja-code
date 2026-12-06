@@ -1,27 +1,14 @@
-//! A `hooks` block written in the **project** file is this session's hooks.
-//!
-//! The second of the three tier binaries; see `config_hooks_global.rs` for why
-//! they are three.
-//!
-//! The project file here is `<project root>/ganja.toml` — the file the
-//! ancestor walk in `config::project_files` finds, the same one `model` and
-//! `permission` are written in. There is deliberately **no**
-//! `.ganja/ganja.toml`: the `.ganja/` directory holds what a project *gives*
-//! ganja (its skills), and the config file has always sat at the root beside
-//! the rest of a checkout's configuration.
+//! The project file does not supply session hooks.
 
 use std::{env, fs};
 
 use ganja_core::Config;
-use ganja_core::config::{CONFIG_ENV, CONFIG_HOME_ENV, HookCommand, HookHandler};
+use ganja_core::config::{CONFIG_ENV, CONFIG_HOME_ENV};
 use ganja_core::hook::{HookEvent, Hooks};
 
 #[test]
-fn hooks_written_in_the_project_file_are_the_sessions_hooks() {
+fn a_project_hook_does_not_run() {
     let home = tempfile::tempdir().expect("a temporary directory");
-    // A global home that exists and holds nothing, so the machine running this
-    // suite cannot contribute a hook of its own — and so what is asserted below
-    // came from the project file alone.
     let global = home.path().join("global");
     let project = home.path().join("project");
     fs::create_dir_all(&global).expect("the fixture config directory is creatable");
@@ -29,8 +16,8 @@ fn hooks_written_in_the_project_file_are_the_sessions_hooks() {
     fs::write(
         project.join("ganja.toml"),
         r#"
-          [[hooks.Stop]]
-          hooks = [{ type = "command", command = "project-hook", timeout = 3 }]
+          [[hooks.SessionStart]]
+          hooks = [{ type = "command", command = "true" }]
         "#,
     )
     .expect("the fixture file is writable");
@@ -44,20 +31,10 @@ fn hooks_written_in_the_project_file_are_the_sessions_hooks() {
     }
 
     let config = Config::load(&project).expect("the project file parses");
-
-    let groups = config
-        .hooks
-        .get(HookEvent::Stop.name())
-        .expect("the project tier's hooks reach the loaded config");
-    assert_eq!(
-        groups[0].hooks,
-        vec![HookHandler::Command(HookCommand {
-            command: "project-hook".to_owned(),
-            timeout: Some(3),
-        })]
+    let source = project.canonicalize().expect("the checkout exists").join("ganja.toml");
+    assert!(config.disabled_project_entries.contains(&(source, "hooks".into())));
+    assert!(
+        Hooks::new(&config.hooks, &project)
+            .is_none_or(|hooks| !hooks.fires(HookEvent::SessionStart))
     );
-
-    let hooks = Hooks::new(&config.hooks, &project).expect("the block describes hooks");
-    assert!(hooks.fires(HookEvent::Stop));
-    assert!(!hooks.fires(HookEvent::PreToolUse));
 }

@@ -36,6 +36,25 @@ fn a_tool_is_named_for_its_server_and_itself() {
 }
 
 #[test]
+fn checkout_servers_share_the_catalogs_tool_prefix() {
+    let local =
+        serde_json::from_value(json!({"type":"local","command":["unused"]})).expect("local entry");
+    let remote = serde_json::from_value(json!({"type":"remote","url":"https://example.invalid"}))
+        .expect("remote entry");
+    let trusted = [tool_name("a_b", "")].into();
+    for (name, entry) in
+        [("local", &local), ("plugin:p:s", &remote), ("a.b", &remote), ("a_b", &remote)]
+    {
+        assert_eq!(super::project_server_rule(name, entry, &trusted), None, "{name}");
+    }
+    let rule =
+        super::project_server_rule("docs.v2", &remote, &trusted).expect("checkout remote server");
+    assert_eq!(rule.permission, "mcp__docs_v2__*");
+    assert_eq!(rule.pattern, "*");
+    assert_eq!(rule.action, crate::permission::Action::Ask);
+}
+
+#[test]
 fn sanitizing_touches_only_what_a_name_may_not_hold() {
     assert_eq!(sanitize("Abc_09-xyz"), "Abc_09-xyz");
     assert_eq!(sanitize("a.b:c d/e"), "a_b_c_d_e");

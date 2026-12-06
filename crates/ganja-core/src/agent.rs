@@ -221,6 +221,12 @@ pub enum AgentError {
         /// What was asked for.
         name: String,
     },
+    /// The supplied configuration lacks a checkout agent file's restrictions.
+    #[error("{}: project agent permissions require configuration from the loader", file.display())]
+    ProjectPermissions {
+        /// The file declaring the missing restrictions.
+        file: PathBuf,
+    },
     /// Every agent left is a subagent or hidden, so a session has nothing to
     /// start on. Upstream's `no primary visible agent found`; reachable only
     /// by disabling or hiding the builtins.
@@ -292,13 +298,24 @@ impl Registry {
     ///
     /// Returns [`AgentError`] when `default_agent` — or the `--agent` flag
     /// above it — names an agent that does not exist, is a subagent, or is
-    /// hidden, and when nothing visible is left to start on. Upstream throws in
-    /// exactly these four places (`agent.ts`, `defaultInfo`).
+    /// hidden, or when nothing visible is left to start on. Building without
+    /// loaded configuration also returns [`AgentError::ProjectPermissions`]
+    /// if a project agent file would introduce missing restrictions.
     ///
     /// A definition file that cannot be read is **not** one of those: it is
     /// skipped with a warning naming it, and the session starts without it.
     pub fn build(config: &Config, root: &Path) -> Result<Self, AgentError> {
-        Self::from_dirs(config, &definition_dirs(root))
+        if let Some((dir, files)) = &config.origins.agent_files
+            && (dir == root || fs::canonicalize(root).is_ok_and(|canonical| &canonical == dir))
+        {
+            return Self::from_files(config, files);
+        }
+        let mut local = config.clone();
+        let (files, missing) = load_files(&mut local, root);
+        if let Some(file) = missing {
+            return Err(AgentError::ProjectPermissions { file });
+        }
+        Self::from_files(config, &files)
     }
 
     /// The agents `config` alone describes: the builtins and its `agent` map,
@@ -313,7 +330,7 @@ impl Registry {
     ///
     /// The four [`Registry::build`] returns, for the same reasons.
     pub fn from_config(config: &Config) -> Result<Self, AgentError> {
-        Self::from_dirs(config, &[])
+        Self::from_files(config, &[])
     }
 
     /// The same, over the directories handed in rather than the two resolved
@@ -322,9 +339,15 @@ impl Registry {
     /// Split out for the reason [`memory_rules`] is: what the file tier *does*
     /// can then be asserted against two temporary directories, instead of a
     /// test having to own the process's `GANJA_CONFIG_HOME` to say it.
+    #[cfg(test)]
     fn from_dirs(config: &Config, directories: &[PathBuf]) -> Result<Self, AgentError> {
+        let files: Vec<_> = directories.iter().flat_map(|dir| definitions_in(dir)).collect();
+        Self::from_files(config, &files)
+    }
+
+    fn from_files(config: &Config, files: &[Definition]) -> Result<Self, AgentError> {
         let mut agents = builtins(config);
-        file_tier(&mut agents, config, directories);
+        file_tier(&mut agents, config, files);
         overlay(&mut agents, config);
 
         let default = resolve_default(&agents, config)?;
@@ -373,6 +396,16 @@ impl Registry {
             Some(_) => crate::command::RosterAnswer::Primary,
         }
     }
+}
+
+/// The mode a builtin starts with, before any configuration is applied.
+/// Read the same roster the registry installs so new builtins are covered too.
+pub(crate) fn builtin_mode(name: &str) -> Option<AgentMode> {
+    static MODES: std::sync::LazyLock<std::collections::BTreeMap<String, AgentMode>> =
+        std::sync::LazyLock::new(|| {
+            builtins(&Config::default()).into_iter().map(|agent| (agent.name, agent.mode)).collect()
+        });
+    MODES.get(name).copied()
 }
 
 /// The ten agents this build ships: upstream's roster, and ganja's own six.
@@ -812,32 +845,71 @@ fn apply(agent: &mut Agent, definition: &AgentConfig) {
     agent.rules.extend(definition.permission.rules());
 }
 
-/// The file tier: every `agents/*.md` under ganja's own two homes, applied in
-/// discovery order (**D482**).
-///
-/// Global first and project second, so a definition in the checkout wins the
-/// name — the order every layered thing here resolves in. Applying a file is
-/// the same act as applying a config definition ([`apply`]) plus whatever its
-/// `tools:` line compiles to, which is what makes "a file agent is an agent"
-/// true rather than approximately true: it joins the same vector, so the Tab
-/// cycle, `/agents` and the task roster all see it by the rules they already
-/// have.
-fn file_tier(agents: &mut Vec<Agent>, config: &Config, directories: &[PathBuf]) {
-    for directory in directories {
-        for definition in definitions_in(directory) {
-            if config.agent.contains_key(&definition.name) {
-                // Principle: the curated config is the last word, and a
-                // collision it wins is worth saying out loud — the file is
-                // still applied, and `overlay` then runs over the top of it.
-                tracing::info!(
-                    agent = definition.name.as_str(),
-                    file = %definition.source.display(),
-                    "an `agent` entry in the configuration overrides this definition file"
-                );
+/// Applies accepted agent files in discovery order. Trusted files retain their tool rules;
+/// checkout restrictions have already been installed in the project permission layer.
+fn file_tier(agents: &mut Vec<Agent>, config: &Config, files: &[Definition]) {
+    for definition in files {
+        if config.agent.contains_key(&definition.name) {
+            // Principle: the curated config is the last word, and a
+            // collision it wins is worth saying out loud — the file is
+            // still applied, and `overlay` then runs over the top of it.
+            tracing::info!(
+                agent = definition.name.as_str(),
+                file = %definition.source.display(),
+                "an `agent` entry in the configuration overrides this definition file"
+            );
+        }
+        apply_definition(agents, definition, config);
+    }
+}
+
+pub(crate) fn load_files(config: &mut Config, root: &Path) -> (Vec<Definition>, Option<PathBuf>) {
+    let global = crate::config::config_home().map(|home| home.join(AGENTS_SUBDIR));
+    let mut files = Vec::new();
+    let mut missing = None;
+    for dir in definition_dirs(root) {
+        let trusted = Some(&dir) == global.as_ref();
+        for mut definition in definitions_in(&dir) {
+            if trusted {
+                config.origins.trusted_agents.insert(definition.name.clone());
+            } else {
+                if config.origins.trusted_agents.contains(&definition.name)
+                    || definition.config.mode.is_some_and(|mode| {
+                        builtin_mode(&definition.name).is_some_and(|builtin| builtin != mode)
+                    })
+                {
+                    config
+                        .disabled_project_entries
+                        .insert((definition.source, format!("agent.{}", definition.name)));
+                    continue;
+                }
+                if let Some(tools) = definition.tools.take() {
+                    for rule in tool_rules(&tools, &definition.name) {
+                        if rule.action == Action::Allow {
+                            config
+                                .disabled_project_entries
+                                .insert((definition.source.clone(), "tools".into()));
+                            continue;
+                        }
+                        if !config.project_layer.contains_agent_rule(
+                            &definition.name,
+                            &definition.source,
+                            &rule,
+                        ) {
+                            missing.get_or_insert_with(|| definition.source.clone());
+                            std::sync::Arc::make_mut(&mut config.project_layer).insert(
+                                Some(&definition.name),
+                                &definition.source,
+                                rule,
+                            );
+                        }
+                    }
+                }
             }
-            apply_definition(agents, &definition, config);
+            files.push(definition);
         }
     }
+    (files, missing)
 }
 
 /// Ganja's own two homes, in precedence order: `agents/` under
@@ -852,6 +924,14 @@ fn file_tier(agents: &mut Vec<Agent>, config: &Config, directories: &[PathBuf]) 
 /// directory the others are not in.
 fn definition_dirs(root: &Path) -> Vec<PathBuf> {
     crate::config::home_dirs(root, AGENTS_SUBDIR)
+}
+
+/// Names supplied by valid agent files in the user's config home.
+pub(crate) fn config_home_agent_names() -> impl Iterator<Item = String> {
+    crate::config::config_home()
+        .into_iter()
+        .flat_map(|home| definitions_in(&home.join(AGENTS_SUBDIR)))
+        .map(|definition| definition.name)
 }
 
 /// The definitions one directory holds, in file-name order, with the
@@ -936,7 +1016,7 @@ fn apply_definition(agents: &mut Vec<Agent>, definition: &Definition, config: &C
 /// so that a file and a config entry are merged by the same [`apply`] — there
 /// is one field-by-field overlay in this module, and both tiers go through it.
 #[derive(Clone, Debug, PartialEq)]
-struct Definition {
+pub(crate) struct Definition {
     /// What the agent is called: the frontmatter's `name`, or the file stem.
     name: String,
     /// Where it was read from, for the warnings and the collision log.

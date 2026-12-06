@@ -1253,3 +1253,54 @@ launch; those counts are not a production guarantee.
 
 Pinned by: `crates/ganja-teammate-cloud/tests/fake_provisioner.rs` and
 `crates/ganja-teammate-cloud/src/member_tests.rs`.
+
+## D595 — a project file and the checkout's `.ganja` directory may tighten but not start processes unasked or widen permissions; a trusted checkout table holds per-checkout entries (2026-12-06)
+
+Crates: ganja-core, ganja-permission, ganja-protocol, ganja-cli, ganja-tui
+Amends: D583, D584
+
+A file named by `GANJA_CONFIG` or `--config` is project configuration if it
+resolves inside the worktree or identifies the same file as a discovered
+project config. The global config and an eligible explicit file may set
+`[checkout."<absolute root>"]`. The table for the canonical worktree root
+merges after project files and before plugin contributions. Each load reads
+one snapshot of enabled plugins for both agent selection and the final merge.
+
+Project files may restrict permissions, disable language servers and declare
+remote MCP servers subject to an ask floor. They cannot supply hooks, shells,
+local MCP launches or plugin-reserved command names. A project MCP name cannot
+displace a trusted or plugin server. Project-declared servers are removed from
+the screening list. A project agent definition that names a trusted agent is
+omitted as a whole. Project references may select builtins, including a builtin
+widened by trusted settings, but not other trusted agents. A standalone agent
+registry refuses project agent files whose restrictions its supplied config
+does not carry.
+
+Project allow rules, including a scalar `allow`, are omitted and reported.
+Put a grant in the config home or the trusted checkout table. Checkout-wide
+and agent-specific project ask and deny rules stay separate from trusted
+rules through delegation. Tool and location decisions take the stricter
+result. Only editing the project restriction can relax it. A trusted
+`PreToolUse` allow can answer a project ask for the current call.
+`PermissionRequested` adds optional `asker` (the source file) and `learned`
+(the rules an “always” answer would store); with neither, its wire shape is
+unchanged. An ask attributed to a project file learns nothing.
+
+Shell substitutions in a project template require one-time decisions using
+the existing shell splitter. `UserPromptSubmit` sees the template, not the
+substitution results; refusal there runs no substitution. Cancellation on a
+session's first turn can leave a stored session without a user message.
+Project instructions, agent prompts, skills and command text remain prompt
+inputs. File mentions in project command templates attach without a location
+question, and `webfetch.allow_private` remains project-configurable.
+
+Disabled entries are reported by file and key, not value. Project-destination
+imports omit refused entries and retain accepted siblings. Migration converts
+in place and warns. When an unmigrated trusted file prevents a complete
+preview, migration names that file and defers the per-key report. A project
+import instead refuses without writing, including in dry-run mode.
+
+Pinned by: `crates/ganja-core/tests/project_tier_commands.rs`,
+`crates/ganja-core/tests/project_command_turn.rs`, `crates/ganja-core/tests/plugin.rs`,
+`crates/ganja-core/tests/project_mcp_tiers.rs`, `crates/ganja-core/tests/delegated_permissions.rs`,
+`crates/ganja-protocol/src/lib_tests.rs` and `crates/ganja-cli/tests/config_migrate.rs`.

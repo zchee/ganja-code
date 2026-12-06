@@ -1573,6 +1573,16 @@ pub enum Command {
     },
 }
 
+/// An allow rule an “always” answer would remember. The field names mirror the
+/// engine's rule without making protocol consumers depend on its evaluator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearnedPermission {
+    /// The tool or tool pattern covered by the rule.
+    pub permission: String,
+    /// The argument pattern covered by the rule.
+    pub pattern: String,
+}
+
 /// What the user decided about one permission request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1988,6 +1998,13 @@ pub enum Event {
         /// about something narrower than what the answer covers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         directories: Vec<String>,
+        /// Rules shown for an “always” answer. These are for display only:
+        /// the reply carries the request id and answer, not the rules.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        learned: Vec<LearnedPermission>,
+        /// Path of the file that prompted the request, as text for display.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asker: Option<String>,
     },
     /// A [`Command::Steer`]'s message was taken into the running turn.
     ///

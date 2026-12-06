@@ -42,7 +42,7 @@
 //! block carries `options.apiKey`, and ganja's entry carries `key_env`, the
 //! *name* of the variable holding it, instead.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1338,6 +1338,101 @@ pub struct CloudBootstrap {
     pub branch_prefix: String,
 }
 
+/// Trusted settings surrounding the project tier, kept separate until the checkout has been read.
+pub struct TrustedBaseline {
+    plugins: Vec<(String, crate::plugin::Contribution)>,
+    config: Config,
+    checkout: Config,
+    root: Project,
+    source: Option<ganja_protocol::PolicySource>,
+}
+
+/// Disabled declarations in a prospective project file, without their values.
+#[derive(Debug, Default)]
+pub struct ProjectPreview {
+    /// The same file and key pairs reported during session configuration loading.
+    pub notices: BTreeSet<(PathBuf, String)>,
+    /// TOML key paths to omit, preserving literal dots within each segment.
+    pub removals: BTreeSet<Vec<String>>,
+}
+
+impl TrustedBaseline {
+    /// Evaluates a parsed candidate without writing it or reading project command files.
+    ///
+    /// # Errors
+    /// Returns the same configuration and plugin errors as loading this project tier.
+    pub fn preview_project(
+        mut self,
+        candidate: Config,
+        path: &Path,
+    ) -> Result<ProjectPreview, ConfigError> {
+        self.config.origins.preview_removals = Some(BTreeSet::new());
+        self.apply_project(checked(path, candidate)?, path)?;
+        let config = self.finish();
+        Ok(ProjectPreview {
+            notices: config.disabled_project_entries,
+            removals: config.origins.preview_removals.unwrap_or_default(),
+        })
+    }
+
+    fn finish(self) -> Config {
+        let Self { mut config, checkout, source, plugins, .. } = self;
+        config.merge(checkout);
+        config.cross_session_inbound_source = source;
+        // Plugin hooks append to the completed configuration rather than replacing an event.
+        crate::plugin::apply(plugins, &mut config);
+        config.finish_project_servers();
+        config
+    }
+
+    fn apply_project(&mut self, tier: Config, path: &Path) -> Result<(), ConfigError> {
+        let standing = self.config.cross_session_inbound;
+        self.config.merge_project(tier, path)?;
+        if self.config.cross_session_inbound != standing {
+            self.source = Some(ganja_protocol::PolicySource::Project);
+        }
+        Ok(())
+    }
+}
+
+/// Source information retained while configuration tiers are combined.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigOrigins {
+    command_fields: BTreeMap<String, BTreeMap<&'static str, PathBuf>>,
+    project_servers: BTreeMap<String, Vec<PathBuf>>,
+    preview_removals: Option<BTreeSet<Vec<String>>>,
+    pub(crate) trusted_agents: BTreeSet<String>,
+    trusted_default_agent: bool,
+    pub(crate) agent_files: Option<(PathBuf, Vec<crate::agent::Definition>)>,
+}
+
+impl ConfigOrigins {
+    fn record_command(&mut self, name: &str, command: &CommandConfig, project: Option<&Path>) {
+        let CommandConfig { template: _, description, agent, model } = command;
+        let fields = [
+            ("template", true),
+            ("description", description.is_some()),
+            ("agent", agent.is_some()),
+            ("model", model.is_some()),
+        ];
+        if let Some(path) = project {
+            let sources = self.command_fields.entry(name.to_owned()).or_default();
+            sources.extend(
+                fields.into_iter().filter(|(_, set)| *set).map(|(key, _)| (key, path.to_owned())),
+            );
+        } else if let Some(sources) = self.command_fields.get_mut(name) {
+            for (key, set) in fields {
+                if set {
+                    sources.remove(key);
+                }
+            }
+            if sources.is_empty() {
+                self.command_fields.remove(name);
+            }
+        }
+    }
+}
+
 /// Everything the config files asked for, merged.
 ///
 /// The curated posture — an unknown key is refused **by name** — was
@@ -1734,6 +1829,18 @@ pub struct Config {
     /// where a plain `bool` would have every tier assert a default.
     /// [`Config::snapshots_enabled`] is what reads it.
     pub snapshot: Option<bool>,
+    /// Settings a trusted config applies only to the checkout named by the key.
+    #[serde(default)]
+    pub checkout: BTreeMap<String, CheckoutConfig>,
+    /// Runtime provenance for command fields and trusted agent names; never read from TOML.
+    #[serde(skip)]
+    pub origins: ConfigOrigins,
+    /// Checkout-wide and per-agent restrictions, independent of the trusted rules.
+    #[serde(skip)]
+    pub project_layer: std::sync::Arc<crate::permission::ProjectLayer>,
+    /// Project declarations not applied during loading. Only the file and key are retained.
+    #[serde(skip)]
+    pub disabled_project_entries: BTreeSet<(PathBuf, String)>,
     /// What the caller decided before any of this was read. Not a config key —
     /// `deny_unknown_fields` would reject one — and above every tier here.
     #[serde(skip)]
@@ -1750,6 +1857,44 @@ pub struct Config {
     /// which the accessor reads as the global tier, the least specific claim.
     #[serde(skip)]
     pub cross_session_inbound_source: Option<ganja_protocol::PolicySource>,
+}
+
+/// Per-worktree settings contributed by a trusted configuration file.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckoutConfig {
+    hooks: BTreeMap<String, Vec<HookMatcher>>,
+    mcp: BTreeMap<String, McpServer>,
+    lsp: Option<LspConfig>,
+    permission: PermissionConfig,
+    agent: BTreeMap<String, AgentConfig>,
+    command: BTreeMap<String, CommandConfig>,
+    default_agent: Option<String>,
+    teammates: CheckoutTeammates,
+    shell: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct CheckoutTeammates {
+    shell: Option<String>,
+}
+
+impl From<CheckoutConfig> for Config {
+    fn from(table: CheckoutConfig) -> Self {
+        Self {
+            hooks: table.hooks,
+            mcp: table.mcp,
+            lsp: table.lsp,
+            permission: table.permission,
+            agent: table.agent,
+            command: table.command,
+            default_agent: table.default_agent,
+            teammates: TeammateConfig { shell: table.teammates.shell, ..TeammateConfig::default() },
+            shell: table.shell,
+            ..Self::default()
+        }
+    }
 }
 
 /// How this session runs the agents it has, rather than what those agents are.
@@ -2640,6 +2785,53 @@ pub struct SkillsConfig {
 }
 
 impl Config {
+    fn record_disabled_server(&mut self, name: &str, files: Vec<PathBuf>) {
+        if let Some(removals) = &mut self.origins.preview_removals {
+            removals.insert(vec!["mcp".into(), name.into()]);
+        }
+        self.disabled_project_entries
+            .extend(files.into_iter().map(|path| (path, format!("mcp.{name}"))));
+    }
+
+    fn trusted_mcp_prefixes(&self) -> HashSet<String> {
+        self.mcp
+            .keys()
+            .filter(|name| !self.origins.project_servers.contains_key(*name))
+            .map(|name| crate::mcp::tool_name(name, ""))
+            .collect()
+    }
+
+    /// Resolves project servers against the complete roster before installing their default asks.
+    pub(crate) fn finish_project_servers(&mut self) {
+        if self.origins.project_servers.is_empty() {
+            return;
+        }
+        let trusted = self.trusted_mcp_prefixes();
+        let mut floors = Vec::new();
+        for (name, mut files) in std::mem::take(&mut self.origins.project_servers) {
+            if let Some(rule) = crate::mcp::project_server_rule(&name, &self.mcp[&name], &trusted) {
+                if let Some(source) = files.pop() {
+                    floors.push((source, rule));
+                }
+            } else {
+                self.mcp.remove(&name);
+                self.record_disabled_server(&name, files);
+            }
+        }
+        std::sync::Arc::make_mut(&mut self.project_layer).add_ask_floors(floors);
+    }
+
+    /// The project file supplying the template, or another surviving field, of a table command.
+    pub fn project_command_source(&self, name: &str) -> Option<&Path> {
+        let fields = self.origins.command_fields.get(name)?;
+        fields.get("template").or_else(|| fields.values().next()).map(PathBuf::as_path)
+    }
+
+    /// Allows a builtin name or a name no trusted source defines; refuses other trusted names.
+    pub fn project_agent_reference_allowed(&self, name: &str) -> bool {
+        agent_reference_allowed(&self.origins.trusted_agents, name)
+    }
+
     /// The ids in `provider` that declare an **endpoint** — every key of the
     /// table minus the builtins (**D563**).
     ///
@@ -2837,6 +3029,41 @@ impl Config {
     ///
     /// As [`Config::load`].
     pub fn load_with(cwd: &Path, overrides: &Overrides) -> Result<Self, ConfigError> {
+        let (mut baseline, paths) = Self::prepare_tiers(cwd, overrides, project_files)?;
+        for path in paths {
+            if let Some(tier) = read(&path)? {
+                baseline.apply_project(tier, &path)?;
+            }
+        }
+        let root = baseline.root.root().to_owned();
+        let commands = root.join(PROJECT_DIRECTORY).join("commands");
+        let mut config = baseline.finish();
+        let (files, _) = crate::agent::load_files(&mut config, &root);
+        config.origins.agent_files = Some((root, files));
+        config.record_command_file_notices(&commands);
+        config.overrides = overrides.clone();
+        Ok(config)
+    }
+
+    /// Loads trusted tiers for a prospective project file, even in a checkout awaiting migration.
+    ///
+    /// # Errors
+    /// Returns configuration errors from trusted files or explicit-file identity checks.
+    pub fn trusted_baseline(
+        cwd: &Path,
+        overrides: &Overrides,
+    ) -> Result<TrustedBaseline, ConfigError> {
+        Self::prepare_tiers(cwd, overrides, |cwd| {
+            walk_project_files(cwd, |dir| Ok(existing_toml(dir)))
+        })
+        .map(|(baseline, _)| baseline)
+    }
+
+    fn prepare_tiers(
+        cwd: &Path,
+        overrides: &Overrides,
+        discover: impl FnOnce(&Path) -> Result<Vec<PathBuf>, ConfigError>,
+    ) -> Result<(TrustedBaseline, Vec<PathBuf>), ConfigError> {
         let explicit = explicit_file(overrides);
         if let Some(path) = &explicit {
             // Discovery may find nothing; a file asked for by name is a
@@ -2852,11 +3079,45 @@ impl Config {
         // tier that establishes `cross_session_inbound` is knowable while it
         // still is a tier (**D523**): the fold is the same sequential merge
         // either way, split exactly at the global/explicit boundary.
-        let mut config = merge_files(&global_files()?)?;
+        let mut project_paths = discover(cwd)?;
+        let explicit = match explicit {
+            Some(path) => {
+                let resolved = fs::canonicalize(&path)
+                    .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
+                let mut discovered = false;
+                for candidate in &project_paths {
+                    if same_file::is_same_file(&resolved, candidate)
+                        .map_err(|source| ConfigError::Read { path: candidate.clone(), source })?
+                    {
+                        discovered = true;
+                        break;
+                    }
+                }
+                if discovered {
+                    None
+                } else if resolved.starts_with(Project::resolve(cwd).root()) {
+                    project_paths.insert(0, path);
+                    None
+                } else {
+                    Some(path)
+                }
+            }
+            None => None,
+        };
+        let root = Project::resolve(cwd);
+        let mut checkout = Self::default();
+        let mut config = Self::default();
+        for path in global_files()? {
+            if let Some(mut tier) = read(&path)? {
+                tier.collect_checkout(&path, root.root(), &mut checkout)?;
+                config.merge(tier);
+            }
+        }
         let mut source = config.cross_session_inbound.map(|_| ganja_protocol::PolicySource::Global);
         if let Some(path) = explicit
-            && let Some(tier) = read(&path)?
+            && let Some(mut tier) = read(&path)?
         {
+            tier.collect_checkout(&path, root.root(), &mut checkout)?;
             if tier.cross_session_inbound.is_some() {
                 source = Some(ganja_protocol::PolicySource::ExplicitFile);
             }
@@ -2868,31 +3129,67 @@ impl Config {
         // rules per discovered file, because the ancestor walk can find
         // several. The source moves only when the value did: a project file
         // that agrees with the standing policy did not establish it.
-        for path in project_files(cwd)? {
-            if let Some(tier) = read(&path)? {
-                let standing = config.cross_session_inbound;
-                config.merge_project(tier, &path)?;
-                if config.cross_session_inbound != standing {
-                    source = Some(ganja_protocol::PolicySource::Project);
+        config.origins.trusted_agents.extend(crate::agent::config_home_agent_names());
+        config.origins.trusted_default_agent |= checkout.default_agent.is_some();
+        config.origins.trusted_agents.extend(checkout.agent.keys().cloned());
+        let plugins = match crate::plugin::Store::discover() {
+            Some(store) => crate::plugin::enabled_contributions(&store).map_err(|error| {
+                ConfigError::Parse { path: store.state_path(), message: error.to_string() }
+            })?,
+            None => Vec::new(),
+        };
+        for (_, contribution) in &plugins {
+            config.origins.trusted_agents.extend(contribution.agents.keys().cloned());
+        }
+        Ok((TrustedBaseline { plugins, config, checkout, root, source }, project_paths))
+    }
+
+    fn record_command_file_notices(&mut self, commands: &Path) {
+        if !self.origins.trusted_agents.is_empty()
+            && config_home().map(|home| home.join("commands")).as_deref() != Some(commands)
+        {
+            for command in crate::command::file_commands(commands) {
+                if let Some(agent) = command.agent.as_deref()
+                    && !self.project_agent_reference_allowed(agent)
+                    && let Some(source) = command.source
+                {
+                    self.disabled_project_entries.insert((source, "agent".to_owned()));
                 }
             }
         }
-        config.cross_session_inbound_source = source;
-        // Installed plugins contribute here — below every explicit tier,
-        // above the builtin defaults each surface resolves later — and per
-        // surface rather than as a fourth tier through [`Config::merge`],
-        // whose per-event-key `hooks` replacement would silently kill every
-        // plugin hook (**D473**; the merge table is `crate::plugin`'s module
-        // doc). No store, no state file: nothing to apply, silently.
-        if let Some(store) = crate::plugin::Store::discover() {
-            crate::plugin::apply(&store, &mut config).map_err(|error| ConfigError::Parse {
-                path: store.state_path(),
-                message: error.to_string(),
-            })?;
-        }
-        config.overrides = overrides.clone();
+    }
 
-        Ok(config)
+    /// Collects trusted settings for this worktree without applying them before project settings.
+    fn collect_checkout(
+        &mut self,
+        file: &Path,
+        root: &Path,
+        selected: &mut Self,
+    ) -> Result<(), ConfigError> {
+        for (key, settings) in std::mem::take(&mut self.checkout) {
+            let path = match key.strip_prefix("~/") {
+                Some(rest) => Xdg::new().ok().map(|home| home.home_dir().join(rest)),
+                None => Some(PathBuf::from(&key)),
+            };
+            let Some(path) = path.filter(|path| path.is_absolute()) else {
+                return Err(ConfigError::Parse {
+                    path: file.to_owned(),
+                    message: format!("checkout.{key}: the key must be an absolute path"),
+                });
+            };
+            match fs::canonicalize(&path) {
+                Ok(canonical) if canonical.is_dir() => {
+                    let tier = checked(file, settings.into())?;
+                    if canonical == root {
+                        selected.merge(tier);
+                    }
+                }
+                _ => {
+                    tracing::warn!(file = %file.display(), key = %key, "checkout key does not name a directory")
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Overlays `other` onto this config.
@@ -2902,6 +3199,14 @@ impl Config {
     /// with an order-preserving deduplication, so a project adds to the global
     /// list rather than replacing it.
     fn merge(&mut self, other: Self) {
+        self.merge_from(other, None);
+    }
+
+    fn merge_from(&mut self, other: Self, project: Option<&Path>) {
+        if project.is_none() {
+            self.origins.trusted_default_agent |= other.default_agent.is_some();
+            self.origins.trusted_agents.extend(other.agent.keys().cloned());
+        }
         overlay(&mut self.schema, other.schema);
         overlay(&mut self.model, other.model);
         overlay(&mut self.small_model, other.small_model);
@@ -2972,6 +3277,7 @@ impl Config {
             self.agent.entry(name).or_default().merge(incoming);
         }
         for (name, incoming) in other.command {
+            self.origins.record_command(&name, &incoming, project);
             match self.command.get_mut(&name) {
                 Some(existing) => existing.merge(incoming),
                 None => {
@@ -2984,18 +3290,21 @@ impl Config {
         // `agent` and `command` do: the two shapes carry different keys, so a
         // closer tier turning a `local` server into a `remote` one would
         // otherwise leave the command it no longer has behind.
+        if project.is_none() {
+            for name in other.mcp.keys() {
+                if let Some(paths) = self.origins.project_servers.remove(name) {
+                    self.record_disabled_server(name, paths);
+                }
+            }
+        }
         self.mcp.extend(other.mcp);
         // An entry replaces wholesale for `mcp`'s reason turned around: the
         // fields are one description of one endpoint, and a closer tier that
         // moved a provider to another host without repeating its `key_env`
         // would otherwise present the old credential to the new endpoint.
         self.provider.extend(other.provider);
-        // Per event, and wholesale: a project that lists what to run before a
-        // tool call has said what to run before a tool call, and appending the
-        // global tier's list underneath would run commands the closest file
-        // deliberately left out. Concatenating would also make a global hook
-        // unremovable from a checkout, which is the direction that matters —
-        // these are commands, not settings.
+        // Trusted tiers replace a complete list per event. Project event lists
+        // are removed before this merge so they cannot replace a trusted one.
         self.hooks.extend(other.hooks);
         merge_lsp(&mut self.lsp, other.lsp);
         self.permission.merge(&other.permission);
@@ -3022,8 +3331,9 @@ impl Config {
     /// never added and never fatal; and `evaluate.screen` (**D567**) only
     /// narrows too, losing every server this file's own `mcp` table defines
     /// before it is intersected with this file's list — see
-    /// [`EvaluateConfig::screen`]. Every other key merges exactly as
-    /// [`Config::merge`] merges it; a `webfetch.allow_private = true` here
+    /// [`EvaluateConfig::screen`]. Hook lists and shell choices stay with
+    /// trusted tiers; a checkout may disable LSP or individual servers but
+    /// cannot enable them. A `webfetch.allow_private = true` here
     /// also warns once when the screen, after this file's narrowing, still
     /// names `webfetch`, because no page fetched with it set is screened.
     ///
@@ -3078,6 +3388,103 @@ impl Config {
             other.mcp.keys(),
             path,
         );
+        let trusted_prefixes = self.trusted_mcp_prefixes();
+        let mut disabled = |key: &[&str], suffix: &[&str]| {
+            self.disabled_project_entries.insert((path.to_owned(), key.join(".")));
+            if let Some(paths) = &mut self.origins.preview_removals {
+                paths.insert(
+                    key.iter().chain(suffix).map(|segment| (*segment).to_owned()).collect(),
+                );
+            }
+        };
+        if !other.checkout.is_empty() {
+            other.checkout.clear();
+            disabled(&["checkout"], &[]);
+        }
+        if other.default_agent.as_deref().is_some_and(|name| {
+            self.origins.trusted_default_agent
+                || !agent_reference_allowed(&self.origins.trusted_agents, name)
+        }) {
+            other.default_agent = None;
+            disabled(&["default_agent"], &[]);
+        }
+        other.command.retain(|name, command| {
+            if name.contains(':') {
+                disabled(&["command", name], &[]);
+                return false;
+            }
+            if command
+                .agent
+                .as_deref()
+                .is_some_and(|agent| !agent_reference_allowed(&self.origins.trusted_agents, agent))
+            {
+                command.agent = None;
+                disabled(&["command", name, "agent"], &[]);
+            }
+            true
+        });
+        other.mcp.retain(|name, entry| {
+            if crate::mcp::project_server_rule(name, entry, &trusted_prefixes).is_none() {
+                disabled(&["mcp", name], &[]);
+                return false;
+            }
+            self.origins.project_servers.entry(name.clone()).or_default().push(path.to_owned());
+            true
+        });
+        other.agent.retain(|name, agent| {
+            if self.origins.trusted_agents.contains(name)
+                || agent.disable == Some(false)
+                || agent.mode.is_some_and(|mode| {
+                    crate::agent::builtin_mode(name).is_some_and(|builtin| mode != builtin)
+                })
+            {
+                disabled(&["agent", name], &[]);
+                return false;
+            }
+            true
+        });
+        for (name, agent) in &mut other.agent {
+            std::mem::take(&mut agent.permission).visit_rules(|keys, rule| {
+                if !std::sync::Arc::make_mut(&mut self.project_layer).insert(Some(name), path, rule)
+                {
+                    disabled(&["agent", name, "permission"], keys);
+                }
+            });
+        }
+        std::mem::take(&mut other.permission).visit_rules(|keys, rule| {
+            if !std::sync::Arc::make_mut(&mut self.project_layer).insert(None, path, rule) {
+                disabled(&["permission"], keys);
+            }
+        });
+        if !other.hooks.is_empty() {
+            other.hooks.clear();
+            disabled(&["hooks"], &[]);
+        }
+        if other.shell.take().is_some() {
+            disabled(&["shell"], &[]);
+        }
+        if other.teammates.shell.take().is_some() {
+            disabled(&["teammates", "shell"], &[]);
+        }
+        other.lsp = match other.lsp.take() {
+            None => None,
+            off @ Some(LspConfig::Enabled(false)) => off,
+            Some(LspConfig::Servers(mut entries))
+                if matches!(&self.lsp, Some(LspConfig::Enabled(true) | LspConfig::Servers(_))) =>
+            {
+                entries.retain(|name, entry| {
+                    if !entry.disabled {
+                        disabled(&["lsp", name], &[]);
+                    }
+                    entry.disabled
+                });
+                (!entries.is_empty()).then_some(LspConfig::Servers(entries))
+            }
+            Some(_) => {
+                disabled(&["lsp"], &[]);
+                None
+            }
+        };
         // `webfetch.allow_private` keeps its meaning and its tier here: a
         // project file may still open private fetches. But every page fetched
         // with the guard lifted is stamped `private_allowed: true` and never
@@ -3093,10 +3500,14 @@ impl Config {
                  no page webfetch fetches is screened while it is set"
             );
         }
-        self.merge(other);
+        self.merge_from(other, Some(path));
 
         Ok(())
     }
+}
+
+fn agent_reference_allowed(trusted: &BTreeSet<String>, name: &str) -> bool {
+    !trusted.contains(name) || crate::agent::builtin_mode(name).is_some()
 }
 
 /// Reads `paths` in order and merges each onto the one before it.
@@ -3105,6 +3516,7 @@ impl Config {
 ///
 /// Returns the first [`ConfigError`] any of them produced. A path that is not
 /// there contributes nothing.
+#[cfg(test)]
 fn merge_files(paths: &[PathBuf]) -> Result<Config, ConfigError> {
     let mut config = Config::default();
     for path in paths {
@@ -3497,6 +3909,13 @@ pub(crate) fn home_dirs(root: &Path, subdir: &str) -> Vec<PathBuf> {
 
 /// Every project-tier file, outermost first so the closest directory wins.
 fn project_files(cwd: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    walk_project_files(cwd, existing)
+}
+
+fn walk_project_files(
+    cwd: &Path,
+    discover: impl Fn(&Path) -> Result<Vec<PathBuf>, ConfigError>,
+) -> Result<Vec<PathBuf>, ConfigError> {
     // Canonicalised the same way `Project::resolve` canonicalises its root, or
     // the walk would never recognise the root it is supposed to stop at. The
     // ancestor walk terminates at the filesystem root either way, so the worst
@@ -3506,7 +3925,7 @@ fn project_files(cwd: &Path) -> Result<Vec<PathBuf>, ConfigError> {
 
     let mut found = Vec::new();
     for directory in start.ancestors() {
-        found.extend(existing(directory)?);
+        found.extend(discover(directory)?);
         if directory == stop {
             break;
         }
@@ -3532,7 +3951,11 @@ fn existing(directory: &Path) -> Result<Vec<PathBuf>, ConfigError> {
         return Err(ConfigError::Legacy { path });
     }
 
-    Ok(FILES.iter().map(|name| directory.join(name)).filter(|path| path.is_file()).collect())
+    Ok(existing_toml(directory))
+}
+
+fn existing_toml(directory: &Path) -> Vec<PathBuf> {
+    FILES.iter().map(|name| directory.join(name)).filter(|path| path.is_file()).collect()
 }
 
 /// Whether `path` is read as a config file at all, rather than refused as one
