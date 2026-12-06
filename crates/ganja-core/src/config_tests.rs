@@ -14,6 +14,49 @@ use crate::judge::Screen;
 use crate::permission::{Action, Decision, Permissions, Rule};
 
 #[test]
+fn a_table_command_keeps_its_source_until_its_last_project_field_is_replaced() {
+    let mut config = Config::default();
+    let trusted = "[command.c]\ntemplate = 'trusted'";
+    config.merge(parse(trusted).expect("trusted table"));
+    let path = Path::new("checkout/ganja.toml");
+    config
+        .merge_project(
+            parse("[command.c]\ntemplate = 'project'\ndescription = 'from project'")
+                .expect("project table"),
+            path,
+        )
+        .expect("merge project");
+    assert_eq!(config.project_command_source("c"), Some(path));
+    config.merge(parse(trusted).expect("trusted checkout table"));
+    assert_eq!(config.command["c"].template, "trusted");
+    assert_eq!(config.project_command_source("c"), Some(path));
+    config.merge(
+        parse("[command.c]\ntemplate = 'trusted'\ndescription = 'trusted'")
+            .expect("full replacement"),
+    );
+    assert_eq!(config.project_command_source("c"), None);
+}
+
+#[test]
+fn project_references_distinguish_trusted_custom_agents_from_builtins() {
+    let mut config = Config::default();
+    config.merge(
+        parse("[agent.build]\ndescription='primary'\n[agent.global]\ndescription='custom'")
+            .expect("trusted agents"),
+    );
+    config
+        .merge_project(
+            parse("[agent.local]\ndescription='local'").expect("project agent"),
+            Path::new("ganja.toml"),
+        )
+        .expect("merge project");
+    assert!(!config.project_agent_reference_allowed("global"));
+    for name in ["build", "local", "unconfigured"] {
+        assert!(config.project_agent_reference_allowed(name), "{name}");
+    }
+}
+
+#[test]
 fn a_project_ask_never_overrides_a_trusted_deny() {
     for text in
         ["permission = 'ask'", "[permission]\nbash = 'ask'", "[permission.bash]\n'*' = 'ask'"]

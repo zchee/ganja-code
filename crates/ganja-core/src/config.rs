@@ -42,7 +42,7 @@
 //! block carries `options.apiKey`, and ganja's entry carries `key_env`, the
 //! *name* of the variable holding it, instead.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1338,6 +1338,41 @@ pub struct CloudBootstrap {
     pub branch_prefix: String,
 }
 
+/// Source information retained while configuration tiers are combined.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigOrigins {
+    command_fields: BTreeMap<String, BTreeMap<&'static str, PathBuf>>,
+    project_servers: BTreeMap<String, Vec<PathBuf>>,
+    pub(crate) trusted_agents: BTreeSet<String>,
+}
+
+impl ConfigOrigins {
+    fn record_command(&mut self, name: &str, command: &CommandConfig, project: Option<&Path>) {
+        let CommandConfig { template: _, description, agent, model } = command;
+        let fields = [
+            ("template", true),
+            ("description", description.is_some()),
+            ("agent", agent.is_some()),
+            ("model", model.is_some()),
+        ];
+        if let Some(path) = project {
+            let sources = self.command_fields.entry(name.to_owned()).or_default();
+            sources.extend(
+                fields.into_iter().filter(|(_, set)| *set).map(|(key, _)| (key, path.to_owned())),
+            );
+        } else if let Some(sources) = self.command_fields.get_mut(name) {
+            for (key, set) in fields {
+                if set {
+                    sources.remove(key);
+                }
+            }
+            if sources.is_empty() {
+                self.command_fields.remove(name);
+            }
+        }
+    }
+}
+
 /// Everything the config files asked for, merged.
 ///
 /// The curated posture — an unknown key is refused **by name** — was
@@ -1737,6 +1772,9 @@ pub struct Config {
     /// Settings a trusted config applies only to the checkout named by the key.
     #[serde(default)]
     pub checkout: BTreeMap<String, CheckoutConfig>,
+    /// Runtime provenance for command fields and trusted agent names; never read from TOML.
+    #[serde(skip)]
+    pub origins: ConfigOrigins,
     /// Checkout-wide and per-agent restrictions, independent of the trusted rules.
     #[serde(skip)]
     pub project_layer: std::sync::Arc<crate::permission::ProjectLayer>,
@@ -2687,6 +2725,46 @@ pub struct SkillsConfig {
 }
 
 impl Config {
+    fn trusted_mcp_prefixes(&self) -> HashSet<String> {
+        self.mcp
+            .keys()
+            .filter(|name| !self.origins.project_servers.contains_key(*name))
+            .map(|name| crate::mcp::tool_name(name, ""))
+            .collect()
+    }
+
+    /// Resolves project servers against the complete roster before installing their default asks.
+    pub(crate) fn finish_project_servers(&mut self) {
+        if self.origins.project_servers.is_empty() {
+            return;
+        }
+        let trusted = self.trusted_mcp_prefixes();
+        let mut floors = Vec::new();
+        for (name, mut files) in std::mem::take(&mut self.origins.project_servers) {
+            if let Some(rule) = crate::mcp::project_server_rule(&name, &self.mcp[&name], &trusted) {
+                if let Some(source) = files.pop() {
+                    floors.push((source, rule));
+                }
+            } else {
+                self.mcp.remove(&name);
+                self.disabled_project_entries
+                    .extend(files.into_iter().map(|path| (path, format!("mcp.{name}"))));
+            }
+        }
+        std::sync::Arc::make_mut(&mut self.project_layer).add_ask_floors(floors);
+    }
+
+    /// The project file supplying the template, or another surviving field, of a table command.
+    pub fn project_command_source(&self, name: &str) -> Option<&Path> {
+        let fields = self.origins.command_fields.get(name)?;
+        fields.get("template").or_else(|| fields.values().next()).map(PathBuf::as_path)
+    }
+
+    /// Allows a builtin name or a name no trusted source defines; refuses other trusted names.
+    pub fn project_agent_reference_allowed(&self, name: &str) -> bool {
+        !self.origins.trusted_agents.contains(name) || crate::agent::builtin_mode(name).is_some()
+    }
+
     /// The ids in `provider` that declare an **endpoint** — every key of the
     /// table minus the builtins (**D563**).
     ///
@@ -2949,6 +3027,8 @@ impl Config {
         // rules per discovered file, because the ancestor walk can find
         // several. The source moves only when the value did: a project file
         // that agrees with the standing policy did not establish it.
+        config.origins.trusted_agents.extend(crate::agent::config_home_agent_names());
+        config.origins.trusted_agents.extend(checkout.agent.keys().cloned());
         for path in project_paths {
             if let Some(tier) = read(&path)? {
                 let standing = config.cross_session_inbound;
@@ -2971,6 +3051,21 @@ impl Config {
                 path: store.state_path(),
                 message: error.to_string(),
             })?;
+        } else {
+            config.finish_project_servers();
+        }
+        let commands = root.root().join(PROJECT_DIRECTORY).join("commands");
+        if !config.origins.trusted_agents.is_empty()
+            && config_home().map(|home| home.join("commands")).as_ref() != Some(&commands)
+        {
+            for command in crate::command::file_commands(&commands) {
+                if let Some(agent) = command.agent.as_deref()
+                    && !config.project_agent_reference_allowed(agent)
+                    && let Some(source) = command.source
+                {
+                    config.disabled_project_entries.insert((source, "agent".to_owned()));
+                }
+            }
         }
         config.overrides = overrides.clone();
 
@@ -3017,6 +3112,13 @@ impl Config {
     /// with an order-preserving deduplication, so a project adds to the global
     /// list rather than replacing it.
     fn merge(&mut self, other: Self) {
+        self.merge_from(other, None);
+    }
+
+    fn merge_from(&mut self, other: Self, project: Option<&Path>) {
+        if project.is_none() {
+            self.origins.trusted_agents.extend(other.agent.keys().cloned());
+        }
         overlay(&mut self.schema, other.schema);
         overlay(&mut self.model, other.model);
         overlay(&mut self.small_model, other.small_model);
@@ -3087,6 +3189,7 @@ impl Config {
             self.agent.entry(name).or_default().merge(incoming);
         }
         for (name, incoming) in other.command {
+            self.origins.record_command(&name, &incoming, project);
             match self.command.get_mut(&name) {
                 Some(existing) => existing.merge(incoming),
                 None => {
@@ -3099,6 +3202,14 @@ impl Config {
         // `agent` and `command` do: the two shapes carry different keys, so a
         // closer tier turning a `local` server into a `remote` one would
         // otherwise leave the command it no longer has behind.
+        if project.is_none() {
+            for name in other.mcp.keys() {
+                if let Some(paths) = self.origins.project_servers.remove(name) {
+                    self.disabled_project_entries
+                        .extend(paths.into_iter().map(|path| (path, format!("mcp.{name}"))));
+                }
+            }
+        }
         self.mcp.extend(other.mcp);
         // An entry replaces wholesale for `mcp`'s reason turned around: the
         // fields are one description of one endpoint, and a closer tier that
@@ -3190,6 +3301,7 @@ impl Config {
             other.mcp.keys(),
             path,
         );
+        let trusted_prefixes = self.trusted_mcp_prefixes();
         let mut disabled = |key: &str| {
             self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
         };
@@ -3204,11 +3316,12 @@ impl Config {
             }
             true
         });
-        other.mcp.retain(|name, _| {
-            if name.starts_with("plugin:") {
+        other.mcp.retain(|name, entry| {
+            if crate::mcp::project_server_rule(name, entry, &trusted_prefixes).is_none() {
                 disabled(&format!("mcp.{name}"));
                 return false;
             }
+            self.origins.project_servers.entry(name.clone()).or_default().push(path.to_owned());
             true
         });
         other.agent.retain(|name, agent| {
@@ -3279,7 +3392,7 @@ impl Config {
                  no page webfetch fetches is screened while it is set"
             );
         }
-        self.merge(other);
+        self.merge_from(other, Some(path));
 
         Ok(())
     }

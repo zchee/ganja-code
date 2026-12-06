@@ -1890,6 +1890,7 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
         // said what `reviewer` is, and a plugin quietly rewriting it would
         // change what a running session does without anything saying so.
         for (agent, entry) in contribution.agents {
+            config.origins.trusted_agents.insert(agent.clone());
             match config.agent.entry(agent.clone()) {
                 std::collections::btree_map::Entry::Occupied(_) => {
                     tracing::warn!(
@@ -1959,6 +1960,7 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
         }
     }
 
+    config.finish_project_servers();
     Ok(())
 }
 
