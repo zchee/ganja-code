@@ -153,20 +153,64 @@ fn unjudged(cases: &[&str]) -> Vec<(String, String, String)> {
 
 #[test]
 fn the_inert_corpus_starts_only_judged_programs_in_both_shells() {
-    for command in cases::INERT {
+    for command in INERT {
         assert_eq!(under_a_blanket_allow(command), ganja_permission::Decision::Allow, "{command}");
     }
 
-    let missed = unjudged(cases::INERT);
+    let missed = unjudged(INERT);
     assert!(missed.is_empty(), "programs started but not judged: {missed:?}");
 }
 
 #[test]
 fn non_inert_cases_outside_the_blind_classes_start_only_judged_programs() {
-    for command in cases::NOT_INERT {
+    for command in NOT_INERT {
         assert_eq!(under_a_blanket_allow(command), ganja_permission::Decision::Ask, "{command}");
     }
 
-    let missed = unjudged(cases::NOT_INERT);
+    let missed = unjudged(NOT_INERT);
     assert!(missed.is_empty(), "programs started but not judged: {missed:?}");
 }
+
+/// Calls the command view treats as inert, run by both shells with stub
+/// programs on the path.
+const INERT: &[&str] = &[
+    "first",
+    "first a b",
+    "'first' a",
+    r#"first "a b" 'c|d'"#,
+    "first && second",
+    "first; second",
+    "first || second",
+    "first | second 2>&1",
+    "first > output",
+    "first < input",
+    "first 'α' | second; third",
+    "true && first",
+    "false || second",
+    "(first)",
+    "first | (second)",
+];
+
+/// Calls the command view does not treat as inert, outside the classes whose
+/// programs no parse can see (names from expansions, strings handed to
+/// another interpreter, programs another program starts).
+const NOT_INERT: &[&str] = &[
+    "nohup first a",
+    "env A=b first",
+    "nice first",
+    "stdbuf -oL first",
+    "noglob first",
+    "command first",
+    "exec first",
+    r#"true "$(first)""#,
+    "true `second`",
+    "{ first; }",
+    "if true; then first; fi",
+    "for x in a; do second; done",
+    "export A=b; first",
+    "A=b first",
+    "first $HOME",
+    "first *",
+    "time first",
+    "! first || second",
+];
