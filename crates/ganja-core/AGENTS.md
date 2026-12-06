@@ -77,6 +77,7 @@ GANJA_LIVE_TEST=1 cargo nextest run -p ganja-core -E 'binary(codex_identity_prob
 
 ## Gotchas
 
+- The in-process teammate runner accepts a lead's mode request only when it tightens the current mode. A dropped request sends no engine command and announces no change.
 - `teammate::posture::spawn_gate` asks before starting a backend whose permissions ganja does not govern, unless a deny already refuses the spawn. The external-directory check applies independently.
 - Root turns are serial: a prompt sent while a turn streams or waits on a permission returns `Busy`. Only consecutive `task` calls run concurrently, inside a turn.
 - `JobRegistry` and `TeammateRegistry` hold their own root cancellation tokens; cancelling a turn does not reach a background job or a teammate.

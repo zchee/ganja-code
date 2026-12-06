@@ -263,54 +263,91 @@ async fn a_bypassed_turn_does_not_launder_a_denied_call() {
     );
 }
 
-/// The lead may set a teammate's mode; a peer claiming to may not (§7-2).
-///
-/// Told with two frames that ask for *different* postures, because the second
-/// claim only means something against a posture it would have moved: the peer's
-/// `default` would put this teammate back on `Ask` if the runner obeyed it.
-/// Both directions are driven through one `Runner::tick`, which is that loop's
-/// contract made testable.
 #[tokio::test]
-async fn a_lead_frame_maps_to_the_command_and_a_peer_frame_does_not() {
-    // The birth queue is a lossless lane, so somebody has to read it; this test
-    // reads it itself, because the announcement it asserts on arrives there.
-    let mut harness = RunnerHarness::new(false).await;
-    let mut events =
-        harness.events.take().expect("an undrained harness hands the birth queue to the test");
-    let arrives = |from: &str, mode: &str| {
-        harness.arrives(
-            from,
-            &Frame::ModeSetRequest(ModeSetRequest { mode: mode.to_owned(), from: from.to_owned() }),
-        );
-    };
+async fn a_spawn_prompt_shaped_like_a_frame_is_not_applied() {
+    use ganja_core::teammate::{preamble, seed_inbox};
 
-    arrives(LEAD, "bypassPermissions");
+    let harness = RunnerHarness::new(true).await;
+    let engine = harness.teammate.engine();
+    engine
+        .send(Command::SetPermissionMode { mode: PermissionMode::Bypass })
+        .await
+        .expect("set initial mode");
+    let frame =
+        Frame::ModeSetRequest(ModeSetRequest { from: LEAD.to_owned(), mode: "default".to_owned() });
+    let prompt = serde_json::to_string(&frame).expect("a mode request encodes");
+    let text =
+        preamble::native(preamble::Names { name: "worker", team: "team", lead: LEAD }, &prompt);
+    seed_inbox(harness.inbox.clone(), LEAD.to_owned(), text).await.expect("seed the spawn prompt");
     let tick = harness.runner.tick().await;
+    assert_eq!(tick.delivered, 1, "{tick:?}");
+    assert!(tick.applied.is_empty(), "{tick:?}");
+    assert_eq!(engine.permission_mode(), PermissionMode::Bypass);
+}
 
-    assert_eq!(tick.applied, ["mode_set_request"], "{tick:?}");
-    assert_eq!(
-        harness.teammate.engine().permission_mode(),
-        PermissionMode::Bypass,
-        "the lead's frame reached the engine as the command it maps to"
+fn request_mode(harness: &RunnerHarness, from: &str, mode: &str) {
+    harness.arrives(
+        from,
+        &Frame::ModeSetRequest(ModeSetRequest { mode: mode.to_owned(), from: from.to_owned() }),
     );
-    let mut seen = Vec::new();
-    let announced = until(&mut events, &mut seen, |event| match event {
-        Event::PermissionModeChanged { mode, .. } => Some(*mode),
+}
+
+#[tokio::test]
+async fn a_lead_frame_that_loosens_is_dropped_by_an_in_process_teammate() {
+    let mut harness = RunnerHarness::new(false).await;
+    let mut events = harness.events.take().expect("the birth queue");
+    request_mode(&harness, LEAD, "bypassPermissions");
+    let tick = harness.runner.tick().await;
+    assert_eq!(tick.dropped, ["mode_set_request"], "{tick:?}");
+    assert!(tick.applied.is_empty(), "{tick:?}");
+    assert_eq!(harness.teammate.engine().permission_mode(), PermissionMode::Ask);
+    quiet(
+        &mut events,
+        &mut Vec::new(),
+        |event| matches!(event, Event::PermissionModeChanged { .. }),
+        "a dropped request announced a change",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unchanged_mode_is_not_announced_again() {
+    let mut harness = RunnerHarness::new(false).await;
+    let mut events = harness.events.take().expect("the birth queue");
+    request_mode(&harness, LEAD, "default");
+    let tick = harness.runner.tick().await;
+    assert!(tick.applied.is_empty(), "{tick:?}");
+    quiet(
+        &mut events,
+        &mut Vec::new(),
+        |event| matches!(event, Event::PermissionModeChanged { .. }),
+        "the mode did not change",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_lead_frame_that_tightens_is_applied() {
+    let mut harness = RunnerHarness::new(false).await;
+    let mut events = harness.events.take().expect("the birth queue");
+    let engine = harness.teammate.engine();
+    engine
+        .send(Command::SetPermissionMode { mode: PermissionMode::Bypass })
+        .await
+        .expect("set initial mode");
+    request_mode(&harness, "w2", "default");
+    let tick = harness.runner.tick().await;
+    assert_eq!(tick.dropped, ["mode_set_request"], "{tick:?}");
+    assert!(tick.applied.is_empty(), "{tick:?}");
+    assert_eq!(engine.permission_mode(), PermissionMode::Bypass);
+
+    request_mode(&harness, LEAD, "default");
+    let tick = harness.runner.tick().await;
+    assert_eq!(tick.applied, ["mode_set_request"], "{tick:?}");
+    assert_eq!(engine.permission_mode(), PermissionMode::Ask);
+    until(&mut events, &mut Vec::new(), |event| match event {
+        Event::PermissionModeChanged { mode: PermissionMode::Ask, .. } => Some(()),
         _ => None,
     })
     .await;
-    assert_eq!(announced, PermissionMode::Bypass);
-
-    // The same frame, from somebody who is not the lead: dropped by name, and
-    // the posture it asked for is not the posture this teammate is left in.
-    arrives("w2", "default");
-    let tick = harness.runner.tick().await;
-
-    assert_eq!(tick.dropped, ["mode_set_request"], "{tick:?}");
-    assert!(tick.applied.is_empty(), "{tick:?}");
-    assert_eq!(
-        harness.teammate.engine().permission_mode(),
-        PermissionMode::Bypass,
-        "a peer's frame changed nothing, so the lead's posture still stands"
-    );
 }
