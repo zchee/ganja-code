@@ -1718,6 +1718,8 @@ fn permission_event(id: &str) -> CoreEvent {
         title: "cargo test".to_owned(),
         args: serde_json::json!({"command": "cargo test"}),
         directories: Vec::new(),
+        learned: Vec::new(),
+        asker: None,
     }
 }
 
@@ -6679,6 +6681,8 @@ async fn snapshot_permission_dialog_with_directories() {
         title: "cp report.md /var/www/html".to_owned(),
         args: serde_json::json!({"command": "cp report.md /var/www/html"}),
         directories: vec!["/var/www/html".to_owned(), "/etc/nginx".to_owned()],
+        learned: Vec::new(),
+        asker: None,
     }))
     .await
     .expect("a permission request is handled");
@@ -10152,6 +10156,8 @@ async fn a_teammates_permission_dialog_is_shown_and_answered_on_its_own_channel(
             title: "rm -rf build".to_owned(),
             args: serde_json::json!({"command": "rm -rf build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply,
     });
@@ -10198,6 +10204,8 @@ async fn a_yolo_lead_answers_its_teammates_dialogs_without_drawing_one() {
             title: "cargo build".to_owned(),
             args: serde_json::json!({"command": "cargo build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply,
     });
@@ -11711,6 +11719,8 @@ async fn answering_a_dialog_whose_teammate_stopped_waiting_still_advances_the_qu
             title: "rm -rf build".to_owned(),
             args: serde_json::json!({"command": "rm -rf build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply: tokio::sync::oneshot::channel().0,
     };

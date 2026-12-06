@@ -5297,6 +5297,8 @@ async fn wait_permission(
             title,
             args: args.clone(),
             directories,
+            learned: Vec::new(),
+            asker: None,
         },
     )
     .await

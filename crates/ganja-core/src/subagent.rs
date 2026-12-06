@@ -436,6 +436,8 @@ impl SpawnAsker for Spawn {
                     .iter()
                     .map(|directory| directory.to_string_lossy().into_owned())
                     .collect(),
+                learned: Vec::new(),
+                asker: None,
             })
             .await;
         if published.is_err() {

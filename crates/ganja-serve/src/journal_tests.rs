@@ -79,6 +79,8 @@ fn permission_projection_is_complete_before_the_head_is_observable() {
             title: "read a file".into(),
             args: serde_json::json!({}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         })
     });
     barrier.wait();

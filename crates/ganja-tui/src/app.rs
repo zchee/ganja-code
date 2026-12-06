@@ -7700,6 +7700,8 @@ impl App {
                 title,
                 args,
                 directories,
+                learned,
+                asker,
             } => {
                 // A yolo session stands in for the person before any of the
                 // rest happens (**D479**): nobody is about to be asked, so
@@ -7731,6 +7733,8 @@ impl App {
                         title,
                         args,
                         directories,
+                        learned,
+                        asker,
                     });
 
                     return;
