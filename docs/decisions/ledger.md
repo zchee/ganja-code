@@ -1393,3 +1393,32 @@ but runs under bypass), programs inside strings handed to `eval`, `-c` or an
 interpreter, programs another program starts, unlisted wrappers, or names
 redefined through shell state. The tests run bash and zsh; a host whose
 default shell is `/bin/sh` is covered by neither.
+
+## D598 — a frame may tighten a teammate's mode but not loosen it, models may not send permission or mode frames, a `claude` spawn asks, and an auto-answering lead applies its own denials (2026-12-07)
+
+Crates: ganja-protocol, ganja-tool, ganja-core, ganja-tui, ganja-cli
+Amends: D496, D508, D512
+
+`send_message` refuses mode requests, permission responses, sandbox permission
+responses, team permission updates, and plan approvals carrying a top-level
+`permissionMode` field, even when null. The rule applies to text and structured
+messages. Delivery checks it before selecting a transport and before writing to
+a peer's inbox.
+
+An in-process teammate drops a request to enter bypass. A pane asks its own
+person before widening, even under `--auto`. The dialog names the claimed
+sender and target mode. Its configured expiry runs from receipt, including
+time spent behind another dialog. Dismissal, expiry, or a superseding mode
+request discards the pending change. No command under a ganja lead puts a
+teammate into bypass.
+
+An in-project `claude` spawn asks unless a denial refuses it. A TUI lead
+checks its inherited denials and project restrictions against the tool and
+arguments of a forwarded ask. A denial replies Reject; otherwise `--auto`
+replies Once and an attended lead opens a dialog. A lead allow does not answer
+for the teammate.
+
+Other processes running as the same user can write to a team inbox. A pane
+still accepts a lead-stamped permission response for a pending ask; the mode
+rule does not authenticate the sender. Checking a forwarded call does not
+install the lead's denials in a pane at launch.
