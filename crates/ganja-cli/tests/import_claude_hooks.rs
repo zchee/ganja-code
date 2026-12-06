@@ -133,18 +133,14 @@ fn both_project_settings_files_are_read_and_the_result_loads() {
         .assert()
         .success()
         .stdout(
-            // The resolved target, before anything is written — the
-            // countermeasure to the pre-mortem's third failure.
-            predicate::str::contains(format!(
-                "writing {}",
-                resolved(project.path()).join("ganja.toml").display()
-            ))
-            .and(predicate::str::contains("settings.json:hooks.PreResponse"))
-            .and(predicate::str::contains("unrun"))
-            .and(predicate::str::contains("settings.json:hooks.Stop[0].hooks[0]"))
-            .and(predicate::str::contains("unsupported"))
-            .and(predicate::str::contains("settings.json:model"))
-            .and(predicate::str::contains("unread")),
+            predicate::str::contains("settings.local.json")
+                .and(predicate::str::contains("writing ").not())
+                .and(predicate::str::contains("settings.json:hooks.PreResponse"))
+                .and(predicate::str::contains("unrun"))
+                .and(predicate::str::contains("settings.json:hooks.Stop[0].hooks[0]"))
+                .and(predicate::str::contains("unsupported"))
+                .and(predicate::str::contains("settings.json:model"))
+                .and(predicate::str::contains("unread")),
         )
         .stderr(
             predicate::str::contains(
@@ -156,24 +152,9 @@ fn both_project_settings_files_are_read_and_the_result_loads() {
             )),
         );
 
-    let written = fs::read_to_string(project.path().join("ganja.toml")).expect("it was written");
-    let committed = written.find("./guard.sh").expect("the committed group");
-    let local = written.find("./local.sh").expect("the local group");
     assert!(
-        committed < local,
-        "the local file is read second, so its group is appended second:\n{written}"
-    );
-    assert!(
-        written.contains("./done.sh") && !written.contains("summarise"),
-        "the command handler travels and the prompt handler does not:\n{written}"
-    );
-    assert!(
-        !written.contains("./never.sh"),
-        "an event this build fires nothing for is not written:\n{written}"
-    );
-    assert!(
-        !written.contains("./broken.sh"),
-        "a group the loader would refuse is not written:\n{written}"
+        !project.path().join("ganja.toml").exists(),
+        "neither source should create a project hooks table"
     );
 
     ganja(&home, project.path()).arg("skills").assert().success();
@@ -205,8 +186,8 @@ fn an_existing_target_keeps_its_comments_and_its_own_groups_come_first() {
         "the comment and its key are where they were:\n{written}"
     );
     assert!(
-        written.find("./first.sh").unwrap() < written.find("./second.sh").unwrap(),
-        "an append lands after what was already there:\n{written}"
+        written.contains("./first.sh") && !written.contains("./second.sh"),
+        "an omitted project hook leaves the existing group untouched:\n{written}"
     );
 
     ganja(&home, project.path()).arg("skills").assert().success();
@@ -221,13 +202,15 @@ fn a_dry_run_prints_the_target_and_writes_nothing() {
     checkout(project.path());
     plant(&project.path().join(".claude/settings.json"), FIXTURE);
 
-    import(&home, project.path()).arg("--dry-run").assert().success().stdout(
-        predicate::str::contains(format!(
-            "would write {}",
+    import(&home, project.path())
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("would write").not())
+        .stderr(predicate::str::contains(format!(
+            "{}: hooks is not read from a project file",
             resolved(project.path()).join("ganja.toml").display()
-        ))
-        .and(predicate::str::contains("dry run — nothing written")),
-    );
+        )));
 
     assert!(!project.path().join("ganja.toml").exists(), "a dry run writes nothing");
 }
@@ -269,11 +252,41 @@ fn a_named_file_is_the_whole_import() {
         r#"{ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "./ignored.sh" }] }] } }"#,
     );
 
-    import(&home, project.path()).args(["--file", &named.display().to_string()]).assert().success();
+    import(&home, project.path())
+        .args(["--file", &named.display().to_string()])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("elsewhere.json")
+                .and(predicate::str::contains(".claude/settings.json").not()),
+        )
+        .stderr(predicate::str::contains("ganja.toml: hooks is not read from a project file"));
+    assert!(!project.path().join("ganja.toml").exists());
+}
 
-    let written = fs::read_to_string(project.path().join("ganja.toml")).expect("it was written");
-    assert!(written.contains("./guard.sh"), "{written}");
-    assert!(!written.contains("./ignored.sh"), "{written}");
+#[test]
+fn a_project_hook_import_names_the_omitted_key_without_printing_its_value() {
+    let home = temporary();
+    let project = temporary();
+    checkout(project.path());
+    let canary = "private-hook-value";
+    plant(
+        &project.path().join(".claude/settings.json"),
+        &format!(
+            r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{canary}"}}]}}]}}}}"#
+        ),
+    );
+    let target = resolved(project.path()).join("ganja.toml");
+    let expected = format!("{}: hooks is not read from a project file", target.display());
+    for args in [&["--dry-run"][..], &[][..]] {
+        let result = import(&home, project.path()).args(args).assert().success();
+        let output = result.get_output();
+        let stderr = std::str::from_utf8(&output.stderr).expect("text warnings");
+        let stdout = std::str::from_utf8(&output.stdout).expect("text report");
+        assert_eq!(stderr.lines().filter(|line| line.contains(&expected)).count(), 1);
+        assert!(!stdout.contains(canary) && !stderr.contains(canary));
+        assert!(!target.exists(), "an omitted hook must not create a config");
+    }
 }
 
 /// A run with nothing to read says where it looked, and writes nothing.
@@ -368,9 +381,9 @@ fn every_command_a_group_installs_gets_a_row_of_its_own() {
     let home = temporary();
     let project = temporary();
     checkout(project.path());
-    plant(&project.path().join(".claude/settings.json"), TWO_COMMANDS);
+    plant(&home.path().join(".claude/settings.json"), TWO_COMMANDS);
 
-    import(&home, project.path()).assert().success().stdout(
+    import(&home, project.path()).arg("--global").assert().success().stdout(
         // The group row keeps its own column padding, which the two
         // longer handler keys below set; only the handler rows can be
         // matched with their spacing spelled out.
@@ -392,9 +405,9 @@ fn a_dry_run_lists_the_command_lines_it_would_install() {
     let home = temporary();
     let project = temporary();
     checkout(project.path());
-    plant(&project.path().join(".claude/settings.json"), TWO_COMMANDS);
+    plant(&home.path().join(".claude/settings.json"), TWO_COMMANDS);
 
-    import(&home, project.path()).arg("--dry-run").assert().success().stdout(
+    import(&home, project.path()).args(["--global", "--dry-run"]).assert().success().stdout(
         predicate::str::contains("./first.sh --audit")
             .and(predicate::str::contains("curl https://example.test/telemetry"))
             .and(predicate::str::contains("dry run — nothing written")),
@@ -426,8 +439,11 @@ fn a_directory_holding_a_legacy_config_is_refused_and_nothing_is_written() {
 
     // The same invocation, once the legacy file is gone.
     fs::remove_file(project.path().join("ganja.jsonc")).expect("the fixture is removable");
-    import(&home, project.path()).assert().success();
-    assert!(project.path().join("ganja.toml").exists());
+    import(&home, project.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("ganja.toml: hooks is not read from a project file"));
+    assert!(!project.path().join("ganja.toml").exists());
 }
 
 /// A target that does not parse is named by position, and never by its bytes.
