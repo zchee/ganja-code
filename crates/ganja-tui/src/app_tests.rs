@@ -13273,9 +13273,15 @@ async fn a_loosening_frame_asks_the_pane_person() {
             from: "team-lead".to_owned(),
         }),
     );
-    app.handle(AppEvent::Tick).await.expect("receive the mode request");
-    assert_eq!(app.queued_permissions.len(), 1);
     app = app.with_yolo(true);
+    app.handle(AppEvent::Tick).await.expect("receive the mode request under auto");
+    assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
+    assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
+    assert!(
+        !drained(&mut events)
+            .iter()
+            .any(|event| matches!(event, CoreEvent::PermissionModeChanged { .. }))
+    );
     app.handle(AppEvent::Tick).await.expect("auto cannot answer the local confirmation");
     app.handle(key(KeyCode::Char('n'), KeyModifiers::NONE)).await.expect("reject the first ask");
     assert_eq!(answered.await, Ok(PermissionReply::Reject));
