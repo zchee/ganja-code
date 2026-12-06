@@ -1338,6 +1338,41 @@ pub struct CloudBootstrap {
     pub branch_prefix: String,
 }
 
+/// Trusted settings surrounding the project tier, kept separate until the checkout has been read.
+struct TrustedBaseline {
+    config: Config,
+    checkout: Config,
+    root: Project,
+    source: Option<ganja_protocol::PolicySource>,
+}
+
+impl TrustedBaseline {
+    fn finish(self) -> Result<Config, ConfigError> {
+        let Self { mut config, checkout, source, .. } = self;
+        config.merge(checkout);
+        config.cross_session_inbound_source = source;
+        // Plugin hooks append to the completed configuration rather than replacing an event.
+        if let Some(store) = crate::plugin::Store::discover() {
+            crate::plugin::apply(&store, &mut config).map_err(|error| ConfigError::Parse {
+                path: store.state_path(),
+                message: error.to_string(),
+            })?;
+        } else {
+            config.finish_project_servers();
+        }
+        Ok(config)
+    }
+
+    fn apply_project(&mut self, tier: Config, path: &Path) -> Result<(), ConfigError> {
+        let standing = self.config.cross_session_inbound;
+        self.config.merge_project(tier, path)?;
+        if self.config.cross_session_inbound != standing {
+            self.source = Some(ganja_protocol::PolicySource::Project);
+        }
+        Ok(())
+    }
+}
+
 /// Source information retained while configuration tiers are combined.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigOrigins {
@@ -2962,6 +2997,24 @@ impl Config {
     ///
     /// As [`Config::load`].
     pub fn load_with(cwd: &Path, overrides: &Overrides) -> Result<Self, ConfigError> {
+        let (mut baseline, paths) = Self::prepare_tiers(cwd, overrides, project_files)?;
+        for path in paths {
+            if let Some(tier) = read(&path)? {
+                baseline.apply_project(tier, &path)?;
+            }
+        }
+        let commands = baseline.root.root().join(PROJECT_DIRECTORY).join("commands");
+        let mut config = baseline.finish()?;
+        config.record_command_file_notices(&commands);
+        config.overrides = overrides.clone();
+        Ok(config)
+    }
+
+    fn prepare_tiers(
+        cwd: &Path,
+        overrides: &Overrides,
+        discover: impl FnOnce(&Path) -> Result<Vec<PathBuf>, ConfigError>,
+    ) -> Result<(TrustedBaseline, Vec<PathBuf>), ConfigError> {
         let explicit = explicit_file(overrides);
         if let Some(path) = &explicit {
             // Discovery may find nothing; a file asked for by name is a
@@ -2977,7 +3030,7 @@ impl Config {
         // tier that establishes `cross_session_inbound` is knowable while it
         // still is a tier (**D523**): the fold is the same sequential merge
         // either way, split exactly at the global/explicit boundary.
-        let mut project_paths = project_files(cwd)?;
+        let mut project_paths = discover(cwd)?;
         let explicit = match explicit {
             Some(path) => {
                 let resolved = fs::canonicalize(&path)
@@ -3029,47 +3082,22 @@ impl Config {
         // that agrees with the standing policy did not establish it.
         config.origins.trusted_agents.extend(crate::agent::config_home_agent_names());
         config.origins.trusted_agents.extend(checkout.agent.keys().cloned());
-        for path in project_paths {
-            if let Some(tier) = read(&path)? {
-                let standing = config.cross_session_inbound;
-                config.merge_project(tier, &path)?;
-                if config.cross_session_inbound != standing {
-                    source = Some(ganja_protocol::PolicySource::Project);
-                }
-            }
-        }
-        config.merge(checkout);
-        config.cross_session_inbound_source = source;
-        // Installed plugins contribute here — below every explicit tier,
-        // above the builtin defaults each surface resolves later — and per
-        // surface rather than as a fourth tier through [`Config::merge`],
-        // whose per-event-key `hooks` replacement would silently kill every
-        // plugin hook (**D473**; the merge table is `crate::plugin`'s module
-        // doc). No store, no state file: nothing to apply, silently.
-        if let Some(store) = crate::plugin::Store::discover() {
-            crate::plugin::apply(&store, &mut config).map_err(|error| ConfigError::Parse {
-                path: store.state_path(),
-                message: error.to_string(),
-            })?;
-        } else {
-            config.finish_project_servers();
-        }
-        let commands = root.root().join(PROJECT_DIRECTORY).join("commands");
-        if !config.origins.trusted_agents.is_empty()
-            && config_home().map(|home| home.join("commands")).as_ref() != Some(&commands)
+        Ok((TrustedBaseline { config, checkout, root, source }, project_paths))
+    }
+
+    fn record_command_file_notices(&mut self, commands: &Path) {
+        if !self.origins.trusted_agents.is_empty()
+            && config_home().map(|home| home.join("commands")).as_deref() != Some(commands)
         {
-            for command in crate::command::file_commands(&commands) {
+            for command in crate::command::file_commands(commands) {
                 if let Some(agent) = command.agent.as_deref()
-                    && !config.project_agent_reference_allowed(agent)
+                    && !self.project_agent_reference_allowed(agent)
                     && let Some(source) = command.source
                 {
-                    config.disabled_project_entries.insert((source, "agent".to_owned()));
+                    self.disabled_project_entries.insert((source, "agent".to_owned()));
                 }
             }
         }
-        config.overrides = overrides.clone();
-
-        Ok(config)
     }
 
     /// Collects trusted settings for this worktree without applying them before project settings.
