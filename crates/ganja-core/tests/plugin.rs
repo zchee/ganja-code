@@ -191,6 +191,33 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     assert_eq!(added, "fixture-market", "the marketplace file names it");
     store.install("full", "fixture-market").expect("the fixture plugin installs");
 
+    let other = home.path().join("plugin-agent-checkout");
+    fs::create_dir_all(other.join(".git")).expect("checkout marker");
+    plant(
+        &other,
+        "ganja.toml",
+        "default_agent='helper'\n[command.report]\ntemplate='Report.'\nagent='helper'\n[agent.helper]\ndescription='project description'",
+    );
+    plant(&other, ".ganja/commands/brief.md", "---\nagent: helper\n---\nSummarize.");
+    let scoped = Config::load(&other).expect("load checkout with plugin agent");
+    assert_eq!(scoped.default_agent, None);
+    assert_eq!(scoped.command["report"].agent, None);
+    assert_eq!(scoped.agent["helper"].description.as_deref(), Some("helps"));
+    let commands = ganja_core::command::Registry::build(&scoped, &other);
+    assert_eq!(commands.get("brief").expect("command file").agent, None);
+    let canonical = fs::canonicalize(&other).expect("canonical root");
+    for (file, key) in [
+        ("ganja.toml", "default_agent"),
+        ("ganja.toml", "command.report.agent"),
+        ("ganja.toml", "agent.helper"),
+        (".ganja/commands/brief.md", "agent"),
+    ] {
+        assert!(
+            scoped.disabled_project_entries.contains(&(canonical.join(file), key.into())),
+            "missing {file}: {key}"
+        );
+    }
+
     let loaded = Config::load(&project).expect("the project config loads with the plugin");
     let candidate =
         toml::from_str("[mcp.'plugin.full.db']\ntype='remote'\nurl='https://example.invalid'")

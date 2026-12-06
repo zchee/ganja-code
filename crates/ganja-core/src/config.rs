@@ -1340,6 +1340,7 @@ pub struct CloudBootstrap {
 
 /// Trusted settings surrounding the project tier, kept separate until the checkout has been read.
 pub struct TrustedBaseline {
+    plugins: Vec<(String, crate::plugin::Contribution)>,
     config: Config,
     checkout: Config,
     root: Project,
@@ -1367,27 +1368,21 @@ impl TrustedBaseline {
     ) -> Result<ProjectPreview, ConfigError> {
         self.config.origins.preview_removals = Some(BTreeSet::new());
         self.apply_project(checked(path, candidate)?, path)?;
-        let config = self.finish()?;
+        let config = self.finish();
         Ok(ProjectPreview {
             notices: config.disabled_project_entries,
             removals: config.origins.preview_removals.unwrap_or_default(),
         })
     }
 
-    fn finish(self) -> Result<Config, ConfigError> {
-        let Self { mut config, checkout, source, .. } = self;
+    fn finish(self) -> Config {
+        let Self { mut config, checkout, source, plugins, .. } = self;
         config.merge(checkout);
         config.cross_session_inbound_source = source;
         // Plugin hooks append to the completed configuration rather than replacing an event.
-        if let Some(store) = crate::plugin::Store::discover() {
-            crate::plugin::apply(&store, &mut config).map_err(|error| ConfigError::Parse {
-                path: store.state_path(),
-                message: error.to_string(),
-            })?;
-        } else {
-            config.finish_project_servers();
-        }
-        Ok(config)
+        crate::plugin::apply(plugins, &mut config);
+        config.finish_project_servers();
+        config
     }
 
     fn apply_project(&mut self, tier: Config, path: &Path) -> Result<(), ConfigError> {
@@ -3042,7 +3037,7 @@ impl Config {
         }
         let root = baseline.root.root().to_owned();
         let commands = root.join(PROJECT_DIRECTORY).join("commands");
-        let mut config = baseline.finish()?;
+        let mut config = baseline.finish();
         let (files, _) = crate::agent::load_files(&mut config, &root);
         config.origins.agent_files = Some((root, files));
         config.record_command_file_notices(&commands);
@@ -3137,7 +3132,16 @@ impl Config {
         config.origins.trusted_agents.extend(crate::agent::config_home_agent_names());
         config.origins.trusted_default_agent |= checkout.default_agent.is_some();
         config.origins.trusted_agents.extend(checkout.agent.keys().cloned());
-        Ok((TrustedBaseline { config, checkout, root, source }, project_paths))
+        let plugins = match crate::plugin::Store::discover() {
+            Some(store) => crate::plugin::enabled_contributions(&store).map_err(|error| {
+                ConfigError::Parse { path: store.state_path(), message: error.to_string() }
+            })?,
+            None => Vec::new(),
+        };
+        for (_, contribution) in &plugins {
+            config.origins.trusted_agents.extend(contribution.agents.keys().cloned());
+        }
+        Ok((TrustedBaseline { plugins, config, checkout, root, source }, project_paths))
     }
 
     fn record_command_file_notices(&mut self, commands: &Path) {
@@ -3428,7 +3432,8 @@ impl Config {
             true
         });
         other.agent.retain(|name, agent| {
-            if agent.disable == Some(false)
+            if self.origins.trusted_agents.contains(name)
+                || agent.disable == Some(false)
                 || agent.mode.is_some_and(|mode| {
                     crate::agent::builtin_mode(name).is_some_and(|builtin| mode != builtin)
                 })

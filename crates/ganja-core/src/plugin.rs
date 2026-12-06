@@ -1771,23 +1771,12 @@ fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     }
 }
 
-/// Merges every enabled plugin's contributions into a loaded [`Config`] —
-/// the one point the load path calls, per surface rather than through
-/// `Config::merge` (**D473**, `plugin-component-merge`; the module doc says
-/// why that merge cannot carry these).
-///
-/// One log line per contributed component (name, origin, surface), so what a
-/// session picked up from plugins is readable from its log.
-///
-/// # Errors
-///
-/// [`PluginError`] only for a state file that will not read — ganja's own
-/// file. A plugin directory that has gone missing, and any component file
-/// that will not parse, degrade to a warning instead; the module doc draws
-/// that line.
-pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginError> {
-    let state = store.state()?;
-    for (name, plugin) in &state.plugins {
+/// Reads installed components once so project filtering and the final merge see the same plugins.
+pub(crate) fn enabled_contributions(
+    store: &Store,
+) -> Result<Vec<(String, Contribution)>, PluginError> {
+    let mut enabled = Vec::new();
+    for (name, plugin) in store.state()?.plugins {
         if !plugin.enabled {
             tracing::debug!(
                 plugin = name,
@@ -1795,7 +1784,7 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
             );
             continue;
         }
-        let root = store.plugin_root(name);
+        let root = store.plugin_root(&name);
         if !root.is_dir() {
             tracing::warn!(
                 plugin = name,
@@ -1804,8 +1793,15 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
             );
             continue;
         }
-        let contribution = collect(&root, name);
+        let contribution = collect(&root, &name);
+        enabled.push((name, contribution));
+    }
+    Ok(enabled)
+}
 
+/// Merges a load's enabled plugins after the configuration tiers, in installation-state order.
+pub(crate) fn apply(enabled: Vec<(String, Contribution)>, config: &mut Config) {
+    for (name, contribution) in enabled {
         // Hooks **append** beside config-declared groups for the same event,
         // never displacing them — the `.claude-plugin` spec's additive
         // behavior, and the exact opposite of the per-event-key replacement
@@ -1890,7 +1886,6 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
         // said what `reviewer` is, and a plugin quietly rewriting it would
         // change what a running session does without anything saying so.
         for (agent, entry) in contribution.agents {
-            config.origins.trusted_agents.insert(agent.clone());
             match config.agent.entry(agent.clone()) {
                 std::collections::btree_map::Entry::Occupied(_) => {
                     tracing::warn!(
@@ -1959,9 +1954,6 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
             }
         }
     }
-
-    config.finish_project_servers();
-    Ok(())
 }
 
 #[cfg(test)]
