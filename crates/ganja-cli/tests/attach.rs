@@ -278,6 +278,47 @@ impl Server {
     }
 }
 
+#[tokio::test]
+async fn a_late_client_sees_the_project_file_that_requested_permission() {
+    use futures::StreamExt as _;
+    use ganja_client::{Client, Credentials, Event, Prompt};
+
+    let server =
+        Server::playing_under(&asks_to_run_something(), Some("[permission]\nbash = \"ask\"\n"));
+    let path =
+        ganja_tool::socket::directory().join(format!("serve-127.0.0.1-{}.token", server.port));
+    let token = fs::read_to_string(path).expect("test server token");
+    let client = Client::new(&server.url(), Some(Credentials::new("ganja", token.trim())))
+        .expect("loopback client");
+    let session = client.health().await.expect("server health").session_id;
+    let mut stream = client.events().await.expect("subscribed");
+    client.prompt(&session, &Prompt::new("look up notes")).await.expect("accepted");
+    let (id, asker) = tokio::time::timeout(DEADLINE, async {
+        loop {
+            if let Event::PermissionRequested { id, asker, .. } =
+                stream.next().await.expect("event stream").expect("event")
+            {
+                break (id, asker.expect("project rule raised the ask"));
+            }
+        }
+    })
+    .await
+    .expect("permission request");
+    assert_eq!(
+        fs::canonicalize(&asker).expect("asker file"),
+        fs::canonicalize(server._project.path().join("ganja.toml")).expect("project config")
+    );
+    drop(stream);
+    let late = Client::new(&server.url(), Some(Credentials::new("ganja", token.trim())))
+        .expect("late loopback client");
+    let pending = late.permissions().await.expect("pending requests");
+    late.reply_permission(&id, ganja_client::PermissionReply::Reject).await.expect("reject ask");
+    server.stop();
+    let [request] = pending.as_slice() else { panic!("expected one pending dialog") };
+    assert_eq!(request.id, id);
+    assert_eq!(request.asker.as_deref(), Some(asker.as_str()));
+}
+
 /// Every object of an nd-JSON stream, parsed.
 fn objects(stream: &str) -> Vec<Value> {
     stream

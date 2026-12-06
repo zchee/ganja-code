@@ -63,6 +63,12 @@ pub(crate) struct PendingPermission {
     /// Directories outside the project the call would touch.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) directories: Vec<String>,
+    /// Rules an always reply would remember.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) learned: Vec<ganja_protocol::LearnedPermission>,
+    /// Project file whose rule requested confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) asker: Option<String>,
 }
 
 /// The map behind `GET /permission`, shared between the journal that writes
