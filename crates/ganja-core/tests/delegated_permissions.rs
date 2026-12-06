@@ -156,6 +156,25 @@ async fn without_a_project_refusal_the_trusted_allow_reaches_both_children() {
     assert_teammate_bash(&config, lead, Decision::Allow).await;
 }
 
+#[tokio::test]
+async fn the_session_agents_project_deny_stays_on_delegated_work() {
+    let Some((control, lead)) = isolated(
+        "the_session_agents_project_deny_stays_on_delegated_work",
+        "[permission]\nbash='allow'",
+        "",
+    ) else {
+        return;
+    };
+    assert_task_bash(&control, lead_permissions(&control), Decision::Allow).await;
+    assert_teammate_bash(&control, lead, Decision::Allow).await;
+
+    let checkout = std::env::current_dir().expect("fixture checkout");
+    plant(&checkout, ".ganja/agents/build.md", "---\ntools: task, read\n---\nDelegate reading.");
+    let restricted = Config::load(&checkout).expect("load the session agent file");
+    assert_task_bash(&restricted, lead_permissions(&restricted), Decision::Deny).await;
+    assert_teammate_bash(&restricted, lead_permissions(&restricted), Decision::Deny).await;
+}
+
 async fn assert_teammate_bash(config: &Config, lead: Permissions, expected: Decision) {
     let root = std::env::current_dir().expect("checkout");
     let agents = agent_registry(config);
