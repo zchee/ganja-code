@@ -186,9 +186,13 @@ fn a_project_lsp_value_may_switch_lsp_off() {
 #[test]
 fn a_project_teammate_shell_is_not_read() {
     let mut config = parse("[teammates]\nshell = 'trusted'").expect("trusted config");
+    let path = Path::new("ganja.toml");
+    let notice = (path.to_owned(), "teammates.shell".to_owned());
+    assert!(!config.disabled_project_entries.contains(&notice));
     let project = parse("[teammates]\nshell = 'project'").expect("project config");
-    config.merge_project(project, Path::new("ganja.toml")).expect("valid project config");
+    config.merge_project(project, path).expect("valid project config");
     assert_eq!(config.teammates.shell.as_deref(), Some("trusted"));
+    assert!(config.disabled_project_entries.contains(&notice));
 }
 
 fn temporary() -> TempDir {
