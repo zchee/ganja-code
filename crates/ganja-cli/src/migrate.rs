@@ -86,8 +86,29 @@ mod reason {
     pub const NULL: &str = "null";
 }
 
+/// Imports cannot omit project settings until the loader can evaluate them.
+pub(crate) fn preview_import(
+    cwd: &Path,
+    root: &Project,
+    target: &Path,
+    candidate: Config,
+) -> Result<ganja_core::config::ProjectPreview> {
+    let baseline = match Config::trusted_baseline(cwd, &Default::default()) {
+        Err(ganja_core::ConfigError::Legacy { path })
+            if fs::canonicalize(&path).is_ok_and(|p| !p.starts_with(root.root())) =>
+        {
+            bail!(
+                "cannot import project settings until {} is migrated; use `ganja config migrate --file <path>`",
+                path.to_string_lossy().escape_debug()
+            );
+        }
+        result => result?,
+    };
+    preview_project(baseline, root, target, candidate)
+}
+
 /// Reports the loader's decisions without changing the candidate document.
-pub(crate) fn preview_project(
+fn preview_project(
     baseline: ganja_core::config::TrustedBaseline,
     root: &Project,
     path: &Path,

@@ -164,8 +164,7 @@ pub fn import_claude_hooks(file: Option<PathBuf>, global: bool, dry_run: bool) -
                 )
             })?;
             let project = Project::resolve(&cwd);
-            let baseline = Config::trusted_baseline(&cwd, &Default::default())?;
-            let preview = crate::migrate::preview_project(baseline, &project, &target, candidate)?;
+            let preview = crate::migrate::preview_import(&cwd, &project, &target, candidate)?;
             if preview.removals.contains(&vec![TABLE.to_owned()]) {
                 collected.clear();
                 for (key, _) in std::mem::take(&mut report.mapped) {

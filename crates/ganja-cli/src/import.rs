@@ -292,8 +292,7 @@ pub fn import_opencode(file: Option<PathBuf>, global: bool, dry_run: bool) -> Re
     if !global {
         let project = Project::resolve(&cwd);
         let path = project.root().join(DESTINATION);
-        let baseline = Config::trusted_baseline(&cwd, &Default::default())?;
-        let preview = crate::migrate::preview_project(baseline, &project, &path, candidate)?;
+        let preview = crate::migrate::preview_import(&cwd, &project, &path, candidate)?;
         if !preview.removals.is_empty() {
             let mut omitted = std::collections::HashSet::new();
             for segments in &preview.removals {

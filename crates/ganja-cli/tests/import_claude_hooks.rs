@@ -50,6 +50,55 @@ const FIXTURE: &str = r#"{
 }
 "#;
 
+#[test]
+fn a_project_hook_import_refuses_until_the_global_config_is_migrated() {
+    assert_legacy_refusal(
+        "import-claude-hooks",
+        ".claude/settings.json",
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"import-canary"}]}]}}"#,
+        Some("# unchanged\ntheme = 'old'\n"),
+    );
+}
+
+#[test]
+fn a_project_opencode_import_refuses_until_the_global_config_is_migrated() {
+    assert_legacy_refusal(
+        "import-opencode",
+        "opencode.json",
+        r#"{"theme":"ordinary","shell":"import-canary"}"#,
+        None,
+    );
+}
+
+fn assert_legacy_refusal(command: &str, source: &str, contents: &str, original: Option<&str>) {
+    let home = temporary();
+    let project = temporary();
+    checkout(project.path());
+    let target = project.path().join("ganja.toml");
+    if let Some(original) = original {
+        plant(&target, original);
+    }
+    plant(&project.path().join(source), contents);
+    let legacy = home.path().join("config/ganja/ganja.jsonc");
+    plant(&legacy, "{}");
+    for args in [&["--dry-run"][..], &[][..]] {
+        let result =
+            ganja(&home, project.path()).args(["config", command]).args(args).assert().code(1);
+        let output = result.get_output();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stderr.matches(legacy.to_str().unwrap()).count(), 1, "{stderr}");
+        assert!(stderr.contains("ganja config migrate --file <path>"), "{stderr}");
+        assert!(!stderr.contains("is not read from a project file"));
+        assert!(!stdout.contains("mapped") && !stdout.contains("writing"), "{stdout}");
+        assert!(!stdout.contains("import-canary") && !stderr.contains("import-canary"));
+        match original {
+            Some(text) => assert_eq!(fs::read_to_string(&target).unwrap(), text),
+            None => assert!(!target.exists()),
+        }
+    }
+}
+
 /// The machine-specific overlay Claude reads after the committed file.
 const LOCAL_FIXTURE: &str = r#"{
   "hooks": {
