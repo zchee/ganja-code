@@ -87,6 +87,37 @@ fn naming_a_project_file_explicitly_does_not_trust_its_commands() {
 }
 
 #[test]
+fn remote_server_admission_preserves_the_strongest_permission() {
+    if !isolated("remote_server_admission_preserves_the_strongest_permission") {
+        return;
+    }
+    let root = tempfile::tempdir().expect("checkout");
+    fs::create_dir(root.path().join(".git")).expect("checkout marker");
+    let home = ganja_core::config::config_home().expect("isolated config home");
+    ganja_testkit::plant(&home, "ganja.toml", "[permission]\n'mcp__*' = 'allow'\n");
+    ganja_testkit::plant(
+        root.path(),
+        "ganja.toml",
+        "[mcp.docs]\ntype='remote'\nurl='https://example.invalid'\n[permission]\nmcp__docs__private='deny'\n",
+    );
+    let config = ganja_core::Config::load(root.path()).expect("server config");
+    assert!(config.mcp.contains_key("docs"));
+    let mut set = Permissions::default();
+    set.set_baseline(config.permission.rules());
+    set.set_project_layer(config.project_layer, "build");
+    let args = json!({});
+    assert_eq!(
+        set.gate("mcp__docs__private", &args).action,
+        ganja_core::permission::Decision::Deny
+    );
+    assert_eq!(set.gate("mcp__docs__public", &args).action, ganja_core::permission::Decision::Ask);
+    assert_eq!(
+        set.gate("mcp__other__public", &args).action,
+        ganja_core::permission::Decision::Allow
+    );
+}
+
+#[test]
 fn a_checkout_cannot_select_its_own_trusted_settings() {
     if !isolated("a_checkout_cannot_select_its_own_trusted_settings") {
         return;

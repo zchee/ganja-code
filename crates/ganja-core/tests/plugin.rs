@@ -129,6 +129,10 @@ fn plant_project(project: &Path, config_home: &Path) {
         project,
         "ganja.toml",
         r#"
+          [mcp.plugin_full_db]
+          type = "remote"
+          url = "https://example.invalid"
+
           [command."full:taken"]
           template = "the config's version"
 
@@ -203,6 +207,8 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     );
 
     // MCP arrives namespaced, collision-free by construction.
+    assert!(!loaded.mcp.contains_key("plugin_full_db"));
+    assert!(loaded.disabled_project_entries.iter().any(|(_, key)| key == "mcp.plugin_full_db"));
     let McpServer::Local(db) = &loaded.mcp["plugin:full:db"] else {
         panic!("the plugin's command entry becomes a local server");
     };

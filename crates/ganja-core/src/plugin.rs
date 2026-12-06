@@ -1960,6 +1960,7 @@ pub(crate) fn apply(store: &Store, config: &mut Config) -> Result<(), PluginErro
         }
     }
 
+    config.finish_project_servers();
     Ok(())
 }
 

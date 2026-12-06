@@ -693,6 +693,16 @@ struct ProjectRule {
 }
 
 impl ProjectLayer {
+    /// Adds default asks before explicit checkout rules so a matching deny retains precedence.
+    pub fn add_ask_floors(&mut self, rules: impl IntoIterator<Item = (PathBuf, Rule)>) {
+        self.global.splice(
+            ..0,
+            rules.into_iter().filter_map(|(source, rule)| {
+                (rule.action == Action::Ask).then_some(ProjectRule { source, rule })
+            }),
+        );
+    }
+
     /// Adds a restriction to the checkout or one named agent. Returns false for an allow.
     pub fn insert(&mut self, agent: Option<&str>, source: &Path, rule: Rule) -> bool {
         if rule.action == Action::Allow {

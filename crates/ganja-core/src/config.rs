@@ -42,7 +42,7 @@
 //! block carries `options.apiKey`, and ganja's entry carries `key_env`, the
 //! *name* of the variable holding it, instead.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1342,6 +1342,7 @@ pub struct CloudBootstrap {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigOrigins {
     command_fields: BTreeMap<String, BTreeMap<&'static str, PathBuf>>,
+    project_servers: BTreeMap<String, Vec<PathBuf>>,
     pub(crate) trusted_agents: BTreeSet<String>,
 }
 
@@ -2724,6 +2725,35 @@ pub struct SkillsConfig {
 }
 
 impl Config {
+    fn trusted_mcp_prefixes(&self) -> HashSet<String> {
+        self.mcp
+            .keys()
+            .filter(|name| !self.origins.project_servers.contains_key(*name))
+            .map(|name| crate::mcp::tool_name(name, ""))
+            .collect()
+    }
+
+    /// Resolves project servers against the complete roster before installing their default asks.
+    pub(crate) fn finish_project_servers(&mut self) {
+        if self.origins.project_servers.is_empty() {
+            return;
+        }
+        let trusted = self.trusted_mcp_prefixes();
+        let mut floors = Vec::new();
+        for (name, mut files) in std::mem::take(&mut self.origins.project_servers) {
+            if let Some(rule) = crate::mcp::project_server_rule(&name, &self.mcp[&name], &trusted) {
+                if let Some(source) = files.pop() {
+                    floors.push((source, rule));
+                }
+            } else {
+                self.mcp.remove(&name);
+                self.disabled_project_entries
+                    .extend(files.into_iter().map(|path| (path, format!("mcp.{name}"))));
+            }
+        }
+        std::sync::Arc::make_mut(&mut self.project_layer).add_ask_floors(floors);
+    }
+
     /// The project file supplying the template, or another surviving field, of a table command.
     pub fn project_command_source(&self, name: &str) -> Option<&Path> {
         let fields = self.origins.command_fields.get(name)?;
@@ -3021,6 +3051,8 @@ impl Config {
                 path: store.state_path(),
                 message: error.to_string(),
             })?;
+        } else {
+            config.finish_project_servers();
         }
         let commands = root.root().join(PROJECT_DIRECTORY).join("commands");
         if !config.origins.trusted_agents.is_empty()
@@ -3170,6 +3202,14 @@ impl Config {
         // `agent` and `command` do: the two shapes carry different keys, so a
         // closer tier turning a `local` server into a `remote` one would
         // otherwise leave the command it no longer has behind.
+        if project.is_none() {
+            for name in other.mcp.keys() {
+                if let Some(paths) = self.origins.project_servers.remove(name) {
+                    self.disabled_project_entries
+                        .extend(paths.into_iter().map(|path| (path, format!("mcp.{name}"))));
+                }
+            }
+        }
         self.mcp.extend(other.mcp);
         // An entry replaces wholesale for `mcp`'s reason turned around: the
         // fields are one description of one endpoint, and a closer tier that
@@ -3261,6 +3301,7 @@ impl Config {
             other.mcp.keys(),
             path,
         );
+        let trusted_prefixes = self.trusted_mcp_prefixes();
         let mut disabled = |key: &str| {
             self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
         };
@@ -3275,11 +3316,12 @@ impl Config {
             }
             true
         });
-        other.mcp.retain(|name, _| {
-            if name.starts_with("plugin:") {
+        other.mcp.retain(|name, entry| {
+            if crate::mcp::project_server_rule(name, entry, &trusted_prefixes).is_none() {
                 disabled(&format!("mcp.{name}"));
                 return false;
             }
+            self.origins.project_servers.entry(name.clone()).or_default().push(path.to_owned());
             true
         });
         other.agent.retain(|name, agent| {
