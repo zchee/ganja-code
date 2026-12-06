@@ -13071,3 +13071,91 @@ async fn fast_while_a_turn_streams_shows_the_engine_s_refusal() {
     );
     assert_eq!(app.engine.fast(), None, "and nothing was chosen");
 }
+
+/// A permission request carrying the rules "always" would store, and the
+/// file that raised it when one did.
+fn permission_event_storing(
+    id: &str,
+    command: &str,
+    learned: &[&str],
+    asker: Option<&str>,
+) -> CoreEvent {
+    CoreEvent::PermissionRequested {
+        session_id: session(),
+        id: PermissionId::from(id.to_owned()),
+        call_id: "call_1".to_owned(),
+        tool: "shell".to_owned(),
+        title: command.to_owned(),
+        args: serde_json::json!({ "command": command }),
+        directories: Vec::new(),
+        learned: learned
+            .iter()
+            .map(|pattern| ganja_core::protocol::LearnedPermission {
+                permission: "shell".to_owned(),
+                pattern: (*pattern).to_owned(),
+            })
+            .collect(),
+        asker: asker.map(str::to_owned),
+    }
+}
+
+async fn dialog_screen(event: CoreEvent) -> String {
+    let mut app = app();
+    app.handle(AppEvent::core(event)).await.expect("a permission request is handled");
+    let mut terminal = terminal(80, 24);
+    app.draw(&mut terminal).expect("a frame draws");
+
+    screen(&terminal)
+}
+
+/// An inert call's dialog lists what "always" stores; a call that is not
+/// inert says nothing will be remembered and offers no "always".
+#[tokio::test]
+async fn the_permission_dialog_shows_what_always_stores() {
+    let inert =
+        dialog_screen(permission_event_storing("perm_1", "cargo test", &["cargo test *"], None))
+            .await;
+    let not_inert =
+        dialog_screen(permission_event_storing("perm_2", "cargo test $FLAGS", &[], None)).await;
+
+    insta::assert_snapshot!(format!("{inert}\n\n{not_inert}"));
+}
+
+/// The dialog names the file whose rule raised the ask.
+#[tokio::test]
+async fn the_permission_dialog_names_the_file_that_asked() {
+    let screen =
+        dialog_screen(permission_event_storing("perm_1", "cargo test", &[], Some("ganja.toml")))
+            .await;
+
+    assert!(screen.contains("asked by ganja.toml"), "got:\n{screen}");
+}
+
+/// The "always" key answers only a dialog that offers it.
+#[test]
+fn the_always_key_does_nothing_where_always_is_not_offered() {
+    assert_eq!(super::dialog_reply(KeyCode::Char('a'), false), None);
+    assert_eq!(super::dialog_reply(KeyCode::Char('y'), false), Some(PermissionReply::Once));
+    assert_eq!(super::dialog_reply(KeyCode::Esc, false), Some(PermissionReply::Reject));
+    assert_eq!(super::dialog_reply(KeyCode::Char('a'), true), Some(PermissionReply::Always));
+}
+
+/// A teammate's dialog whose rules did not travel with it still offers
+/// "always" and claims nothing about what it stores: the teammate keeps its
+/// own answer.
+#[tokio::test]
+async fn a_teammate_dialog_without_its_rules_claims_nothing_about_them() {
+    let mut app = app();
+    let (reply, _answered) = tokio::sync::oneshot::channel();
+    app.raise_teammate_dialog(ganja_core::teammate::posture::Forwarded {
+        teammate: "w1".to_owned(),
+        request: permission_event_storing("perm_1", "cargo test", &[], None),
+        reply,
+    });
+    let mut terminal = terminal(80, 24);
+    app.draw(&mut terminal).expect("a frame draws");
+    let screen = screen(&terminal);
+
+    assert!(screen.contains("[a] always allow"), "got:\n{screen}");
+    assert!(!screen.contains("nothing will be remembered"), "got:\n{screen}");
+}

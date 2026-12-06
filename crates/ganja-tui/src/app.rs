@@ -76,7 +76,7 @@ use crate::component::help::Help;
 use crate::component::inspector::{Feed, Inspector, TurnUsage};
 use crate::component::list::{self, ListDialog};
 use crate::component::palette::Palette;
-use crate::component::permission::Permission;
+use crate::component::permission::{Always, Permission};
 use crate::component::question::Question;
 use crate::component::queue::Queue;
 use crate::component::rewind::Rewind;
@@ -520,6 +520,13 @@ fn permission_reply(code: KeyCode) -> Option<PermissionReply> {
         KeyCode::Char('n') | KeyCode::Esc => Some(PermissionReply::Reject),
         _ => None,
     }
+}
+
+/// [`permission_reply`] for a dialog that may not offer "always": where an
+/// "always" would store nothing its key is swallowed like any other, so the
+/// answer sent is never one the dialog did not show.
+fn dialog_reply(code: KeyCode, offers_always: bool) -> Option<PermissionReply> {
+    permission_reply(code).filter(|reply| offers_always || *reply != PermissionReply::Always)
 }
 
 /// The decision a key sends while the held-message approval modal is open
@@ -3517,7 +3524,9 @@ impl App {
                 ask.title,
                 ask.args,
                 ask.directories.iter().map(|directory| directory.display().to_string()).collect(),
-            );
+            )
+            // The spawn gate remembers no answer, so "always" is not offered.
+            .with_always(Always::Nothing);
             self.spawn_dialogs.insert(id, reply);
             self.raise_permission(&summary, asked);
         }
@@ -3550,8 +3559,16 @@ impl App {
     /// Raises one teammate's dialog, or answers it where nobody is going to be
     /// asked.
     fn raise_teammate_dialog(&mut self, forwarded: Forwarded) {
-        let CoreEvent::PermissionRequested { id, tool, title, args, directories, .. } =
-            forwarded.request
+        let CoreEvent::PermissionRequested {
+            id,
+            tool,
+            title,
+            args,
+            directories,
+            learned,
+            asker,
+            ..
+        } = forwarded.request
         else {
             // The channel carries permission requests and nothing else, and
             // the type that fills it says so. An event of another shape is a
@@ -3583,13 +3600,20 @@ impl App {
         // thing this dialog has that the engine's own does not is a subject:
         // the call is not this conversation's, and answering it as though it
         // were is the mistake worth spending a few columns to prevent.
+        // A teammate stores its own answer, from its own decision. A dialog
+        // relayed from a pane arrives without those rules, so an empty list
+        // here says nothing about what "always" would store: the dialog then
+        // offers it and claims nothing.
+        let always = if learned.is_empty() { Always::Unlisted } else { Always::Stores(learned) };
         let asked = Permission::new(
             id.clone(),
             tool,
             format!("{} · {title}", forwarded.teammate),
             args,
             directories,
-        );
+        )
+        .with_asker(asker)
+        .with_always(always);
         self.forwarded_dialogs.insert(id, forwarded.reply);
         self.raise_permission(&summary, asked);
     }
@@ -4570,7 +4594,7 @@ impl App {
                 // Every other key is swallowed while the modal is open: the
                 // editor and the transcript beneath it are not what the user
                 // is acting on right now.
-                if let Some(reply) = permission_reply(key.code) {
+                if let Some(reply) = dialog_reply(key.code, permission.offers_always()) {
                     let id = permission.id().clone();
                     // A teammate's dialog is answered on the channel it
                     // arrived on, because the turn waiting on it is another
@@ -7744,7 +7768,9 @@ impl App {
                 // behind the one already up (**D462**, **D468**) — see
                 // [`App::raise_permission`].
                 let summary = format!("approval requested: {title}");
-                let asked = Permission::new(id, tool, title, args, directories);
+                let asked = Permission::new(id, tool, title, args, directories)
+                    .with_asker(asker)
+                    .with_always(Always::from_learned(learned));
                 self.raise_permission(&summary, asked);
             }
             // The engine took a queued message into the running turn, so the

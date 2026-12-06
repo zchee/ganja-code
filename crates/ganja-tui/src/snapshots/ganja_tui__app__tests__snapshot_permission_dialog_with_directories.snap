@@ -1,5 +1,5 @@
 ---
-source: crates/ganja-tui/src/app.rs
+source: crates/ganja-tui/src/app_tests.rs
 expression: screen(&terminal)
 ---
                                                                                 
@@ -11,13 +11,13 @@ expression: screen(&terminal)
   │  /var/www/html                                                           │  
   │  /etc/nginx                                                              │  
   │                                                                          │  
+  │nothing will be remembered, so "always" is not offered                    │  
+  │                                                                          │  
   │{                                                                         │  
   │  "command": "cp report.md /var/www/html"                                 │  
   │}                                                                         │  
   │                                                                          │  
-  │[y] allow once   [a] always allow   [n]/[Esc] reject                      │  
-  │                                                                          │  
-  │                                                                          │  
+  │[y] allow once   [n]/[Esc] reject                                         │  
   └──────────────────────────────────────────────────────────────────────────┘  
                                                                                 
 ┌ message ─────────────────────────────────────────────────────────────────────┐

@@ -10,7 +10,7 @@
 //! below about measuring rows exists for that case: `y` and `a` are consent,
 //! and consent to a command whose tail was cut without a word is not consent.
 
-use ganja_protocol::PermissionId;
+use ganja_protocol::{LearnedPermission, PermissionId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -37,6 +37,39 @@ const MAX_HEIGHT: u16 = 20;
 /// pty suite waits on this exact line to know the dialog is up.
 const REPLY_KEYS: &str = "[y] allow once   [a] always allow   [n]/[Esc] reject";
 
+/// The keys of a dialog whose "always" would store nothing, which is
+/// therefore not offered.
+const ONCE_KEYS: &str = "[y] allow once   [n]/[Esc] reject";
+
+/// What introduces the rules an "always" answer would store.
+const STORES: &str = "\"always\" stores:";
+
+/// What a dialog says when an "always" answer would store nothing.
+const STORES_NOTHING: &str = "nothing will be remembered, so \"always\" is not offered";
+
+/// What an "always" answer to a dialog leaves behind, as far as the dialog
+/// knows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Always {
+    /// Not known here: the rules stay with whoever raised the request and did
+    /// not travel with it, as for a teammate's forwarded dialog. "Always" is
+    /// offered and the dialog claims nothing about what it stores.
+    Unlisted,
+    /// These rules, listed on the dialog.
+    Stores(Vec<LearnedPermission>),
+    /// Nothing, so "always" is not offered and its key does nothing.
+    Nothing,
+}
+
+impl Always {
+    /// A request's own rules: the rules when there are any, and
+    /// [`Always::Nothing`] when there are none.
+    #[must_use]
+    pub fn from_learned(learned: Vec<LearnedPermission>) -> Self {
+        if learned.is_empty() { Self::Nothing } else { Self::Stores(learned) }
+    }
+}
+
 /// What introduces the directories a call would reach outside the project.
 ///
 /// Said in terms of what the *answer* covers rather than of what the call
@@ -55,10 +88,17 @@ pub struct Permission {
     /// Directories outside the project this call would work in. Usually
     /// empty, and the dialog says nothing when it is.
     directories: Vec<String>,
+    /// The file that raised the request, when one did.
+    asker: Option<String>,
+    /// What an "always" answer would store.
+    always: Always,
 }
 
 impl Permission {
     /// Builds the dialog state for one `PermissionRequested` event.
+    ///
+    /// It names no asker and offers "always" without listing what it stores
+    /// ([`Always::Unlisted`]) until told otherwise.
     #[must_use]
     pub fn new(
         id: PermissionId,
@@ -67,7 +107,27 @@ impl Permission {
         args: serde_json::Value,
         directories: Vec<String>,
     ) -> Self {
-        Self { id, tool, title, args, directories }
+        Self { id, tool, title, args, directories, asker: None, always: Always::Unlisted }
+    }
+
+    /// Names the file that raised the request.
+    #[must_use]
+    pub fn with_asker(mut self, asker: Option<String>) -> Self {
+        self.asker = asker;
+        self
+    }
+
+    /// Says what an "always" answer would store.
+    #[must_use]
+    pub fn with_always(mut self, always: Always) -> Self {
+        self.always = always;
+        self
+    }
+
+    /// Whether the dialog offers "always", and so whether its key answers.
+    #[must_use]
+    pub fn offers_always(&self) -> bool {
+        self.always != Always::Nothing
     }
 
     /// The request this dialog is showing, so a caller can tell whether an
@@ -110,6 +170,9 @@ impl Permission {
     fn lines(&self, inner: Rect, theme: &Theme) -> Vec<Line<'static>> {
         let mut body =
             vec![(format!("tool: {}", self.tool), theme.accent), (self.title.clone(), theme.fg)];
+        if let Some(asker) = &self.asker {
+            body.push((format!("asked by {asker}"), theme.warning));
+        }
         // Inside the body, so these rows are spent out of the same budget the
         // call itself is and the overflow count stays true of the whole
         // dialog. A call that stays in the checkout adds nothing here, which is
@@ -121,9 +184,29 @@ impl Permission {
                 self.directories.iter().map(|directory| (format!("  {directory}"), theme.dim)),
             );
         }
+        // What "always" would leave behind, read from the same decision the
+        // request was judged by, so the person answering sees what they are
+        // agreeing to keep.
+        match &self.always {
+            Always::Unlisted => {}
+            Always::Stores(rules) => {
+                body.push((String::new(), theme.fg));
+                body.push((STORES.to_owned(), theme.accent));
+                body.extend(
+                    rules
+                        .iter()
+                        .map(|rule| (format!("  {} {}", rule.permission, rule.pattern), theme.dim)),
+                );
+            }
+            Always::Nothing => {
+                body.push((String::new(), theme.fg));
+                body.push((STORES_NOTHING.to_owned(), theme.dim));
+            }
+        }
         body.push((String::new(), theme.fg));
         body.extend(self.args_preview().into_iter().map(|text| (text, theme.dim)));
-        let tail = [(String::new(), theme.fg), (REPLY_KEYS.to_owned(), theme.dim)];
+        let keys = if self.offers_always() { REPLY_KEYS } else { ONCE_KEYS };
+        let tail = [(String::new(), theme.fg), (keys.to_owned(), theme.dim)];
 
         let width = usize::from(inner.width);
         let height = usize::from(inner.height);
