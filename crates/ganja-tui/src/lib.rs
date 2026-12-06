@@ -53,6 +53,53 @@ const STORAGE: &str = "storage";
 /// Separates the things the status bar shows on its left.
 pub(crate) const NOTICE_SEPARATOR: &str = " \u{b7} ";
 
+/// Names a disabled project setting and the trusted file for this worktree.
+/// Only the source path and key are needed; setting values never enter the notice.
+#[must_use]
+pub fn disabled_project_entry_notice(
+    file: &Path,
+    key: &str,
+    root: &Path,
+    config_home: Option<&Path>,
+) -> String {
+    use std::fmt::Write as _;
+
+    // Quote the checkout key as TOML, and keep control characters out of the
+    // terminal and log even when they occur in a directory or setting name.
+    fn escaped(text: &str, quoted: bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '"' | '\\' if quoted => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '\'' | '"' | '\\' => out.push(ch),
+                ch if ch.escape_debug().count() > 1 => {
+                    let code = u32::from(ch);
+                    if code <= 0xffff {
+                        write!(out, "\\u{code:04X}").expect("writing to a string");
+                    } else {
+                        write!(out, "\\U{code:08X}").expect("writing to a string");
+                    }
+                }
+                ch => out.push(ch),
+            }
+        }
+        out
+    }
+    let file = escaped(&file.to_string_lossy(), false);
+    let key = escaped(key, false);
+    let root = escaped(&root.to_string_lossy(), true);
+    let dest = config_home.map_or_else(
+        || "<config home>/ganja.toml".to_owned(),
+        |home| escaped(&home.join("ganja.toml").to_string_lossy(), false),
+    );
+    format!(
+        "{file}: {key} is not read from a project file; to use it in this checkout (this worktree only), put it under [checkout.\"{root}\"] in {dest}."
+    )
+}
+
 /// Which stored session a run opens, when it opens one.
 ///
 /// Naming a session is the caller's way of saying it wants *that*
