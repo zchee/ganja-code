@@ -2041,6 +2041,9 @@ pub(crate) async fn deliver_to_lead(
         // Unreachable for the lead's own name; the arm is the enum's,
         // answered rather than unwrapped.
         Undelivered::Unknown => NotReceived::Unknown { name: message.lead },
+        Undelivered::ConsentFrame { kind } => {
+            NotReceived::Failed { reason: ganja_tool::team::consent_frame_refusal(kind) }
+        }
         Undelivered::NoTransport { reason }
         | Undelivered::Ambiguous { reason }
         | Undelivered::NameMoved { reason }

@@ -1653,6 +1653,15 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
+    /// Whether changing from this mode to `target` would answer more calls without asking.
+    #[must_use]
+    pub const fn is_loosened_by(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Ask, Self::Bypass) => true,
+            (Self::Ask, Self::Ask) | (Self::Bypass, Self::Ask | Self::Bypass) => false,
+        }
+    }
+
     /// Reads Claude Code's mode vocabulary as one of ganja's two, or refuses
     /// by name.
     ///

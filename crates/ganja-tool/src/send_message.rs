@@ -659,6 +659,9 @@ impl Tool for SendMessageTool {
                     "structured": structured,
                 }),
             }),
+            Err(Undelivered::ConsentFrame { kind }) => {
+                Err(ToolError::Failed(crate::team::consent_frame_refusal(kind)))
+            }
             Err(Undelivered::Unknown) => {
                 Err(ToolError::Failed(format!("{UNKNOWN_RECIPIENT} {to:?}")))
             }

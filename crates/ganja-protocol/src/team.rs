@@ -691,7 +691,7 @@ impl Frame {
     /// cost with no answer in it.
     #[must_use]
     pub fn reserved_kind(text: &str) -> Option<&'static str> {
-        match tag_of(text, Naming::Skip) {
+        match tag_of(text, Naming::Skip).0 {
             Tagged::Reserved(kind) => Some(kind),
             Tagged::NotAnObject | Tagged::Untagged | Tagged::Unknown { .. } => None,
         }
@@ -721,7 +721,18 @@ impl Frame {
     /// makes is kept by that reader asking this walk not to keep the name.
     #[must_use]
     pub fn classify(text: &str) -> Tagged {
-        tag_of(text, Naming::Keep)
+        tag_of(text, Naming::Keep).0
+    }
+
+    /// Returns the reserved kind and whether it carries a permission decision.
+    /// A decision takes precedence over other tags in the same object.
+    #[must_use]
+    pub fn outbound_kind(text: &str) -> Option<(&'static str, bool)> {
+        match tag_of(text, Naming::Skip) {
+            (_, Some(kind)) => Some((kind, true)),
+            (Tagged::Reserved(kind), None) => Some((kind, false)),
+            _ => None,
+        }
     }
 }
 
@@ -788,15 +799,15 @@ enum Naming {
 /// `serde_json::from_str`'s own, kept because this walk stands in for a call
 /// that had it and a text both readers disagree about is the bypass this whole
 /// module is built to refuse.
-fn tag_of(text: &str, naming: Naming) -> Tagged {
+fn tag_of(text: &str, naming: Naming) -> (Tagged, Option<&'static str>) {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let Ok(found) = de::DeserializeSeed::deserialize(TagWalk { naming }, &mut deserializer) else {
-        return Tagged::NotAnObject;
+        return (Tagged::NotAnObject, None);
     };
 
     match deserializer.end() {
         Ok(()) => found,
-        Err(_) => Tagged::NotAnObject,
+        Err(_) => (Tagged::NotAnObject, None),
     }
 }
 
@@ -807,7 +818,7 @@ struct TagWalk {
 }
 
 impl<'de> de::DeserializeSeed<'de> for TagWalk {
-    type Value = Tagged;
+    type Value = (Tagged, Option<&'static str>);
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
@@ -818,7 +829,7 @@ impl<'de> de::DeserializeSeed<'de> for TagWalk {
 }
 
 impl<'de> de::Visitor<'de> for TagWalk {
-    type Value = Tagged;
+    type Value = (Tagged, Option<&'static str>);
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object")
@@ -830,6 +841,9 @@ impl<'de> de::Visitor<'de> for TagWalk {
     {
         let mut reserved = None;
         let mut unknown = None;
+        let mut decision = None;
+        let mut plan_reply = false;
+        let mut mode_field = false;
 
         // The loop runs to the end even once an answer is in hand: stopping
         // early would leave the document half-read, and the point of reading
@@ -837,23 +851,40 @@ impl<'de> de::Visitor<'de> for TagWalk {
         while let Some(key) = map.next_key::<TagKey>()? {
             match key {
                 TagKey::Type => match map.next_value_seed(TagValue { naming: self.naming })? {
-                    TagSeen::Reserved(kind) => reserved = reserved.or(Some(kind)),
+                    TagSeen::Reserved(kind) => {
+                        reserved.get_or_insert(kind);
+                        match kind {
+                            "plan_approval_response" => plan_reply = true,
+                            "mode_set_request"
+                            | "permission_response"
+                            | "sandbox_permission_response"
+                            | "team_permission_update" => {
+                                decision.get_or_insert(kind);
+                            }
+                            _ => {}
+                        }
+                    }
                     // First unknown rather than last, so a decoy cannot change
                     // which kind a refusal names. It is reported only when no
                     // entry named one of the fifteen.
                     TagSeen::Unknown(name) => unknown = unknown.or(Some(name)),
                 },
+                TagKey::PermissionMode => {
+                    mode_field = true;
+                    map.next_value::<de::IgnoredAny>()?;
+                }
                 TagKey::Other => drop(map.next_value::<de::IgnoredAny>()?),
             }
         }
 
-        Ok(match (reserved, unknown) {
+        let tagged = match (reserved, unknown) {
             // Reserved wins over everything, from whichever entry it came —
             // the strictness rung 7 depends on.
             (Some(kind), _) => Tagged::Reserved(kind),
             (None, Some(name)) => Tagged::Unknown { name },
             (None, None) => Tagged::Untagged,
-        })
+        };
+        Ok((tagged, decision.or((plan_reply && mode_field).then_some("plan_approval_response"))))
     }
 }
 
@@ -861,6 +892,8 @@ impl<'de> de::Visitor<'de> for TagWalk {
 /// is handed the key already unescaped, so `"type"` is `type` here as it
 /// is to every other reader.
 enum TagKey {
+    /// The plan-reply field matters even when its value is null.
+    PermissionMode,
     /// The key is `type`.
     Type,
     /// Anything else, whose value is skipped unread.
@@ -885,7 +918,11 @@ impl<'de> Deserialize<'de> for TagKey {
             where
                 E: de::Error,
             {
-                Ok(if key == "type" { TagKey::Type } else { TagKey::Other })
+                Ok(match key {
+                    "type" => TagKey::Type,
+                    "permissionMode" => TagKey::PermissionMode,
+                    _ => TagKey::Other,
+                })
             }
         }
 
@@ -1316,6 +1353,26 @@ pub enum MemberBackend {
     Grok,
     /// A hosted worker reached through the resumable engine transport.
     Cloud,
+}
+
+impl MemberBackend {
+    /// Whether this backend's permission decisions are made by ganja.
+    #[must_use]
+    pub const fn ganja_governs_permissions(self) -> bool {
+        match self {
+            Self::InProcess | Self::Ganja | Self::Cloud => true,
+            Self::Claude | Self::Codex | Self::Agy | Self::Grok => false,
+        }
+    }
+}
+
+/// A recognized mode requested by the named mailbox sender, not a permission decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestedMode {
+    /// Sender from the mailbox envelope.
+    pub sender: String,
+    /// Requested mode after parsing its wire spelling.
+    pub target: crate::PermissionMode,
 }
 
 /// One member of a team, as a reader of the team sees it.

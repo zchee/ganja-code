@@ -8523,6 +8523,7 @@ impl ganja_core::SpawnAsker for DialogAsker {
 /// dialog, which is why it is spelled here rather than reached for.
 fn undelivered_reason(undelivered: &ganja_tool::team::Undelivered) -> String {
     match undelivered {
+        ganja_tool::team::Undelivered::ConsentFrame { .. } => "That message is a permission or mode frame, which teammates do not accept as a message; answer the teammate's dialog instead.".to_owned(),
         ganja_tool::team::Undelivered::Unknown => {
             "nobody on this team answers to that name".to_owned()
         }

@@ -107,9 +107,22 @@ pub struct Sent {
     pub note: String,
 }
 
+/// Explains to the model why a permission decision was not sent.
+#[must_use]
+pub fn consent_frame_refusal(kind: &str) -> String {
+    format!(
+        "This frame carries a permission or mode decision, which the person makes through the harness; it is not sent. The frame is {kind}."
+    )
+}
+
 /// Why a message did not reach anybody.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undelivered {
+    /// The frame carries a decision the person makes through the harness.
+    ConsentFrame {
+        /// The reserved frame kind, without message contents.
+        kind: &'static str,
+    },
     /// Nobody this session may address goes by that name. Reported rather
     /// than asked about beforehand, so that the sentence the model reads and
     /// retries on is written in exactly one place — `send_message`'s own
