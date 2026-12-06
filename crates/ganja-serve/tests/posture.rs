@@ -293,6 +293,69 @@ async fn a_request_carrying_an_origin_is_refused() {
 }
 
 #[tokio::test]
+async fn every_tcp_route_answers_401_without_the_credential() {
+    let home = ganja_testkit::temp_dir();
+    let config =
+        ganja_serve::ServeConfig::in_directory(home.path().to_owned(), support::tcp(Some(0)));
+    let server = ganja_serve::serve(engine(), config).await.expect("start fixture");
+    let base = base_url(&server);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(support::DEADLINE)
+        .build()
+        .expect("fixture client");
+
+    // The private router has no method/path iterator. Consume each registration rather
+    // than maintaining another route list; a new builder form must not be skipped.
+    let (_, source) =
+        include_str!("../src/routes.rs").split_once("fn tcp_routes()").expect("TCP router");
+    let (body, _) = source.split_once("\n}").expect("end of TCP router");
+    let (_, registrations) = body.split_once("axum::Router::new()\n").expect("route registrations");
+    let exempt = [("get", "/readyz")];
+    let mut observed_exempt = Vec::new();
+    let mut saw_protected = false;
+    for line in registrations
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+    {
+        let (path, methods) = line
+            .strip_prefix(".route(\"")
+            .and_then(|line| line.strip_suffix("))"))
+            .and_then(|line| line.split_once("\", "))
+            .unwrap_or_else(|| panic!("unrecognized TCP route: {line}"));
+        let url = format!("{base}{}", path.replace("{id}", "x"));
+        assert!(!url.contains(['{', '}']), "supply a concrete path for {path}");
+        for handler in methods.split(").") {
+            let (verb, _) = handler.split_once('(').expect("method with handler");
+            let method = match verb {
+                "get" => reqwest::Method::GET,
+                "post" => reqwest::Method::POST,
+                _ => panic!("unrecognized TCP method: {handler}"),
+            };
+            let response =
+                client.request(method.clone(), &url).send().await.expect("fixture response");
+            if exempt.contains(&(verb, path)) {
+                assert_eq!(response.status(), 200, "{method} {path}");
+                assert!(response.bytes().await.expect("readiness body").is_empty());
+                observed_exempt.push((verb, path));
+            } else {
+                assert_eq!(response.status(), 401, "{method} {path}");
+                assert_eq!(
+                    response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
+                    Some("Basic realm=\"Secure Area\""),
+                    "{method} {path}"
+                );
+                saw_protected = true;
+            }
+        }
+    }
+    assert_eq!(observed_exempt, exempt, "all named exemptions must be registered");
+    assert!(saw_protected, "expected protected routes");
+    server.shutdown().await.expect("stop fixture");
+}
+
+#[tokio::test]
 async fn a_configured_password_gates_every_route() {
     let config = loopback_config();
     let handle = ganja_serve::serve(engine(), config).await.expect("a loopback server comes up");
