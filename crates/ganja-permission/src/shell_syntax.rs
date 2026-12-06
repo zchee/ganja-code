@@ -166,8 +166,8 @@ fn shell_name(name: &str) -> Option<ShellName> {
         | "end" | "esac" | "fi" | "for" | "foreach" | "function" | "if" | "in" | "repeat"
         | "select" | "then" | "until" | "while" | "always" => ShellName::Reserved,
         "print" | "printf" => ShellName::Output,
-        ":" | "[" | "caller" | "cd" | "dirs" | "echo" | "false" | "help" | "jobs" | "pushd"
-        | "pwd" | "test" | "times" | "true" | "type" | "whence" | "where" | "which" => {
+        ":" | "[" | "caller" | "cd" | "dirs" | "echo" | "false" | "help" | "jobs" | "popd"
+        | "pushd" | "pwd" | "test" | "times" | "true" | "type" | "whence" | "where" | "which" => {
             ShellName::Literal
         }
         "." | "alias" | "autoload" | "bg" | "bind" | "bindkey" | "break" | "bye" | "chdir"
@@ -176,12 +176,12 @@ fn shell_name(name: &str) -> Option<ShellName> {
         | "comptags" | "comptry" | "compvalues" | "continue" | "declare" | "disable" | "disown"
         | "echotc" | "echoti" | "emulate" | "enable" | "eval" | "exit" | "export" | "fc" | "fg"
         | "float" | "functions" | "getln" | "getopts" | "hash" | "history" | "integer" | "kill"
-        | "let" | "limit" | "local" | "log" | "logout" | "mapfile" | "popd" | "private"
-        | "pushln" | "r" | "read" | "readarray" | "readonly" | "rehash" | "return" | "sched"
-        | "set" | "setopt" | "shift" | "shopt" | "source" | "suspend" | "trap" | "ttyctl"
-        | "typeset" | "ulimit" | "umask" | "unalias" | "unfunction" | "unhash" | "unlimit"
-        | "unset" | "unsetenv" | "unsetopt" | "vared" | "wait" | "zcompile" | "zformat" | "zle"
-        | "zmodload" | "zparseopts" | "zregexparse" | "zstyle" => ShellName::ChangesState,
+        | "let" | "limit" | "local" | "log" | "logout" | "mapfile" | "private" | "pushln" | "r"
+        | "read" | "readarray" | "readonly" | "rehash" | "return" | "sched" | "set" | "setopt"
+        | "shift" | "shopt" | "source" | "suspend" | "trap" | "ttyctl" | "typeset" | "ulimit"
+        | "umask" | "unalias" | "unfunction" | "unhash" | "unlimit" | "unset" | "unsetenv"
+        | "unsetopt" | "vared" | "wait" | "zcompile" | "zformat" | "zle" | "zmodload"
+        | "zparseopts" | "zregexparse" | "zstyle" => ShellName::ChangesState,
         _ => return None,
     })
 }

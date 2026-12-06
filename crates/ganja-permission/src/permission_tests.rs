@@ -2179,6 +2179,30 @@ fn an_absolute_or_climbing_argument_of_any_verb_is_gated() {
     assert_eq!(climbing.directories, [parent]);
 }
 
+/// `popd` returns to a directory the call cannot see, so a relative path or
+/// redirect target after it is not placed in the working directory: the call
+/// asks and stores nothing.
+#[test]
+fn a_path_after_a_popd_is_not_placed_in_the_working_directory() {
+    let (_store, _project, _elsewhere, mut permissions) = beside_a_project();
+    for pattern in ["cat *", "printf *"] {
+        permissions.rules.push(Rule {
+            permission: "shell".to_owned(),
+            pattern: pattern.to_owned(),
+            action: Action::Allow,
+        });
+    }
+    assert_eq!(permissions.gate("shell", &shell("popd")).action, Decision::Allow);
+    assert_eq!(permissions.gate("shell", &shell("cat notes; popd")).action, Decision::Allow);
+
+    for command in ["popd; cat notes", "popd && printf a > out"] {
+        let decision = permissions.gate("shell", &shell(command));
+
+        assert_eq!(decision.action, Decision::Ask, "{command}");
+        assert!(decision.learned().is_empty(), "{command}: {:?}", decision.learned());
+    }
+}
+
 /// The other spellings of a command take their place in the rules' order
 /// like its text does: an allow written for the whole command after a
 /// blanket deny still allows it, and a deny after a blanket allow still
