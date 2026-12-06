@@ -214,18 +214,14 @@ async fn post_team_message_is_not_registered_on_tcp() {
 // AC-26
 // ---------------------------------------------------------------------------
 
-/// The guard's invariant, both ways, with the same credential configured on
-/// both servers: TCP refuses a request without it and serves one with it;
-/// the socket serves without it — for the read route and the write route
-/// alike.
 #[tokio::test]
-async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
+async fn the_socket_still_serves_its_four_routes_without_a_credential() {
     let home = ganja_testkit::temp_dir();
     let (engine, registry) = led_engine(home.path());
-    let path = socket_path(&home, "s.sock");
-
-    let tcp_config = loopback_config();
-    let socket_config = with_listen(Listen::Unix { path: path.clone() });
+    let listen = Listen::Session { id: engine.session_id(), directory: home.path().join("run") };
+    let socket_config = ganja_serve::ServeConfig::in_directory(home.path().to_owned(), listen);
+    let tcp_config =
+        ganja_serve::ServeConfig::in_directory(home.path().to_owned(), support::tcp(Some(0)));
 
     let tcp =
         ganja_serve::serve(Arc::clone(&engine), tcp_config).await.expect("the TCP server comes up");
@@ -246,8 +242,10 @@ async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
         .expect("TCP answers");
     assert_eq!(with.status(), 200, "and serves the credentialed request");
 
-    // The socket: no credential presented, and everything served.
-    let client = socket_client(&path);
+    let client = socket_client(socket.address().path().expect("bound session socket"));
+    let health =
+        client.get(format!("{SOCKET_URL}/global/health")).send().await.expect("socket health");
+    assert_eq!(health.status(), 200);
     let read = client.get(format!("{SOCKET_URL}/team")).send().await.expect("the socket answers");
     assert_eq!(read.status(), 200, "the socket asks for no password");
     let write = client
@@ -261,6 +259,16 @@ async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
         .expect("the socket answers");
     assert_eq!(write.status(), 200, "on the write route too");
     assert_eq!(lead_inbox(&registry).len(), 1);
+    let receipt = client
+        .post(format!("{SOCKET_URL}/peer/receipt"))
+        .json(&receipt_body("01998ad0-0000-7000-8000-000000000001", "delivered"))
+        .send()
+        .await
+        .expect("socket receipt");
+    assert_eq!(receipt.status(), 204);
+    let absent =
+        client.post(format!("{SOCKET_URL}/session/x/shell")).send().await.expect("socket response");
+    assert_eq!(absent.status(), 404, "the shell route is not registered on the socket");
 
     tcp.shutdown().await.expect("the TCP server stops");
     socket.shutdown().await.expect("the socket server stops");
