@@ -55,13 +55,9 @@ use serde::{Deserialize, Serialize, de};
 /// envelope: §5.3's `hWp`/`mWp`, both two hundred.
 pub const DISPLAY_FIELD_CAP: usize = 200;
 
-/// The ten frame kinds an agent may legitimately originate, in §5.1's own
-/// order.
-///
-/// Claude Code's `SendMessage` refuses *plain text* that parses to one of
-/// these and tells the caller to send the structured object form instead —
-/// so the set is not a denylist, it is the list of frames that have a
-/// legitimate sender other than the harness.
+/// The wire protocol's ten agent-sendable kinds, in their original order.
+/// Ganja's senders additionally refuse permission decisions in both forms;
+/// [`Frame::outbound_kind`] identifies them without changing the wire lists.
 pub const AGENT_SENDABLE: [&str; 10] = [
     "permission_request",
     "permission_response",
@@ -598,13 +594,8 @@ impl Frame {
         }
     }
 
-    /// Whether an agent may originate this frame (§5.1).
-    ///
-    /// Ten kinds may, five may not, and the split is the point: the first ten
-    /// have a legitimate sender other than the harness, so a messaging tool
-    /// refuses them as *plain text* while accepting them in structured form;
-    /// the other five have no legitimate agent sender at all and are refused
-    /// with no escape hatch.
+    /// Whether this kind is agent-sendable in the wire protocol.
+    /// Ganja's senders also check [`Frame::outbound_kind`] for permission decisions.
     ///
     /// Written as an exhaustive match rather than as a lookup in
     /// [`AGENT_SENDABLE`], because a lookup answers `false` for a name it has

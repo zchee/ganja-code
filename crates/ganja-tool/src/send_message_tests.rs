@@ -14,8 +14,7 @@ use crate::socket::{AddressRefusal, SessionSocket};
 use crate::team::{Address, Body, Peer, Postbox, Reserved, Sent, Undelivered};
 use crate::{Tool as _, ToolCtx, ToolError};
 
-/// A handful of §5.1's ten, which is all any test here needs: the real
-/// answer is one `Frame::is_agent_sendable` call on the engine's side.
+/// A subset of the wire list. Decision frames are refused independently of membership.
 const SENDABLE: &[&str] =
     &["shutdown_approved", "shutdown_request", "plan_approval_response", "mode_set_request"];
 

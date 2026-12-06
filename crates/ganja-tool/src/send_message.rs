@@ -56,7 +56,8 @@
 //! puts `shutdown_approved` among the ten an agent may send while
 //! `shutdown_rejected` is one of the five only the harness originates. Ganja
 //! reads the rung as being about **`shutdown_approved`** and decides it in
-//! three clauses:
+//! the clauses below. The wire lists stay unchanged; ganja additionally
+//! refuses permission decisions in both plain text and structured messages:
 //!
 //! - a structured `shutdown_approved` must be addressed to the lead, because
 //!   it answers the lead's own request and nobody else's;
@@ -305,7 +306,7 @@ enum Refused {
     StructuredOverSocket,
     /// A decision only the person can send through the harness.
     ConsentFrame { kind: &'static str },
-    /// Rung 7: plain text parsing to one of §5.1's ten agent-sendable frames.
+    /// An ordinary agent-sendable wire kind carried in plain text, not a permission decision.
     ProtocolFrame {
         /// The frame the text read as.
         kind: &'static str,

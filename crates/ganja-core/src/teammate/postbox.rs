@@ -99,6 +99,9 @@ pub(crate) fn peer_description(backend_word: &str) -> String {
 ///
 /// # Errors
 ///
+/// [`Undelivered::ConsentFrame`]: this writer never delivers permission decisions;
+/// a person-facing consent sender must use its own harness writer.
+///
 /// [`Undelivered::Failed`]: a roster name the grammar refuses (impossible
 /// through this build's own registration, answered rather than unwrapped
 /// because the cost of being wrong is a panic in somebody's turn), or a write
@@ -122,7 +125,6 @@ pub(crate) async fn write_to_peer(
         // spelling of one document.
         Body::Frame(document) => (document.to_string(), None),
     };
-    // A person's consent uses the harness writer, never this message writer.
     check_message(&text)?;
     let mut message = MailboxMessage::new(sender, text, record::now_iso8601());
     message.summary = summary;
