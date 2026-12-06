@@ -8,6 +8,23 @@ use super::{
 /// through the built binary.
 const FIXTURE: &str = include_str!("../tests/fixtures/opencode.jsonc");
 
+#[test]
+fn removing_an_imported_key_preserves_literal_dots_and_sibling_rules() {
+    let mut doc = "[permission]\nbash = { 'git.status' = 'allow', '*' = 'deny' }\n[mcp.'docs.v2']\nenabled = false\n[mcp.docs]\nenabled = true\n"
+        .parse::<toml_edit::DocumentMut>()
+        .expect("fixture parses");
+    for path in [vec!["permission", "bash", "git.status"], vec!["mcp", "docs.v2"]] {
+        let path: Vec<String> = path.into_iter().map(str::to_owned).collect();
+        super::remove_project_entry(&mut doc, &path).expect("preview names an existing key");
+    }
+    let rules = doc["permission"]["bash"].as_inline_table().expect("inline rules");
+    assert!(!rules.contains_key("git.status"));
+    assert_eq!(rules.get("*").and_then(toml_edit::Value::as_str), Some("deny"));
+    let servers = doc["mcp"].as_table().expect("server table");
+    assert!(!servers.contains_key("docs.v2"));
+    assert_eq!(servers["docs"]["enabled"].as_bool(), Some(true));
+}
+
 /// The table rows as borrowed pairs, which is the shape the assertions
 /// read in.
 fn rows(rows: &[(String, String)]) -> Vec<(&str, &str)> {
