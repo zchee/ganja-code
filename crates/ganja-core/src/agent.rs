@@ -375,6 +375,16 @@ impl Registry {
     }
 }
 
+/// The mode a builtin starts with, before any configuration is applied.
+/// Read the same roster the registry installs so new builtins are covered too.
+pub(crate) fn builtin_mode(name: &str) -> Option<AgentMode> {
+    static MODES: std::sync::LazyLock<std::collections::BTreeMap<String, AgentMode>> =
+        std::sync::LazyLock::new(|| {
+            builtins(&Config::default()).into_iter().map(|agent| (agent.name, agent.mode)).collect()
+        });
+    MODES.get(name).copied()
+}
+
 /// The ten agents this build ships: upstream's roster, and ganja's own six.
 ///
 /// Four of them are upstream's seven minus the three ganja does not have.

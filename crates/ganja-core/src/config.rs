@@ -3098,6 +3098,17 @@ impl Config {
             }
             true
         });
+        other.agent.retain(|name, agent| {
+            if agent.disable == Some(false)
+                || agent.mode.is_some_and(|mode| {
+                    crate::agent::builtin_mode(name).is_some_and(|builtin| mode != builtin)
+                })
+            {
+                disabled(&format!("agent.{name}"));
+                return false;
+            }
+            true
+        });
         for (name, agent) in &mut other.agent {
             for rule in std::mem::take(&mut agent.permission).rules() {
                 if !std::sync::Arc::make_mut(&mut self.project_layer).insert(Some(name), path, rule)

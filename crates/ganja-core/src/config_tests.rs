@@ -78,6 +78,26 @@ fn a_project_agent_table_restricts_only_its_named_agent() {
     assert!(config.agent["helper"].permission.rules().is_empty());
 }
 
+fn assert_project_agent_is_refused(name: &str, declaration: &str) {
+    let path = Path::new("ganja.toml");
+    let text = format!("[agent.{name}]\n{declaration}\ndescription = 'project description'");
+    let project = parse(&text).expect("agent table parses");
+    let mut config = Config::default();
+    config.merge_project(project, path).expect("valid project config");
+    assert!(!config.agent.contains_key(name), "the whole {name} definition is ignored");
+    assert!(config.disabled_project_entries.contains(&(path.to_owned(), format!("agent.{name}"))));
+}
+
+#[test]
+fn a_project_agent_table_cannot_enable_an_agent() {
+    assert_project_agent_is_refused("helper", "disable = false");
+}
+
+#[test]
+fn a_project_agent_table_cannot_change_a_builtin_mode() {
+    assert_project_agent_is_refused("explore", "mode = 'primary'");
+}
+
 #[test]
 fn a_project_command_key_in_the_plugin_namespace_is_refused() {
     let path = Path::new("ganja.toml");
