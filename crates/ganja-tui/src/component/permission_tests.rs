@@ -426,3 +426,18 @@ fn a_dialog_names_the_file_that_asked() {
 
     assert!(screen.contains("asked by ganja.toml"), "got:\n{screen}");
 }
+
+/// When the dialog runs short, the list of what "always" stores gives way
+/// before the call being asked about: the rules it leaves out are counted,
+/// and the call's preview stays whole.
+#[test]
+fn a_long_list_of_stored_rules_gives_way_before_the_call() {
+    let rules = (0..12).map(|index| learned("shell", &format!("command{index} *"))).collect();
+    let dialog = permission().with_always(Always::from_learned(rules));
+    let screen = rendered(&dialog, Rect::new(0, 0, 60, 18));
+
+    assert!(screen.contains("\"command\": \"cargo test\""), "got:\n{screen}");
+    assert!(screen.contains("rules not shown"), "got:\n{screen}");
+    assert!(!screen.contains("lines not shown"), "got:\n{screen}");
+    assert!(screen.contains(super::REPLY_KEYS), "got:\n{screen}");
+}

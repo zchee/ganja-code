@@ -12,10 +12,10 @@ expression: screen(&terminal)
   │  /etc/nginx                                                              │  
   │                                                                          │  
   │"always" stores:                                                          │  
-  │  external_directory /var/www/html/*                                      │  
-  │  external_directory /etc/nginx/*                                         │  
-  │  bash cp *                                                               │  
-  │... +4 lines not shown                                                    │  
+  │  ... +3 rules not shown                                                  │  
+  │                                                                          │  
+  │{                                                                         │  
+  │... +2 lines not shown                                                    │  
   │                                                                          │  
   │[y] allow once   [a] always allow   [n]/[Esc] reject                      │  
   └──────────────────────────────────────────────────────────────────────────┘  

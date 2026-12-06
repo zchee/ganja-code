@@ -168,6 +168,52 @@ impl Permission {
     /// rows, and spends its budget in priority order: the reply keys first,
     /// then a marker admitting the cut, then as much of the call as is left.
     fn lines(&self, inner: Rect, theme: &Theme) -> Vec<Line<'static>> {
+        let keys = if self.offers_always() { REPLY_KEYS } else { ONCE_KEYS };
+        let tail = [(String::new(), theme.fg), (keys.to_owned(), theme.dim)];
+
+        let width = usize::from(inner.width);
+        let height = usize::from(inner.height);
+        let tail_rows = wrap_all(&tail, width);
+        let room = height.saturating_sub(tail_rows.len());
+
+        // The call is what is being asked about, so when the dialog runs short
+        // the list of what "always" stores gives way first, to a count of the
+        // rules it leaves out, before the cut below reaches the call.
+        let mut shown = match &self.always {
+            Always::Stores(rules) => rules.len(),
+            Always::Unlisted | Always::Nothing => 0,
+        };
+        let mut rows = wrap_all(&self.body(shown, theme), width);
+        while width > 0 && rows.len() > room && shown > 0 {
+            shown -= 1;
+            rows = wrap_all(&self.body(shown, theme), width);
+        }
+
+        // Under this the modal is a border and nothing else — there is no row
+        // left to carry a warning on, either.
+        if width > 0 && height > 0 && rows.len() > room {
+            // The marker outranks the body row it displaces: a call seen in
+            // part is still worth something, a cut nobody mentions is not.
+            // Reserving against the largest count this dialog could report
+            // keeps that to one pass, since a smaller count never wraps to
+            // more rows than a larger one.
+            let reserved = wrap(&overflow_marker(rows.len()), width).len().min(room);
+            let kept = room - reserved;
+            let hidden = rows.len() - kept;
+            rows.truncate(kept);
+
+            let mut marker = wrap_all(&[(overflow_marker(hidden), theme.accent)], width);
+            marker.truncate(reserved);
+            rows.append(&mut marker);
+        }
+
+        rows.extend(tail_rows);
+        rows.into_iter().map(|(text, style)| Line::styled(text, style)).collect()
+    }
+
+    /// The dialog's text above its keys, listing the first `shown` of the
+    /// rules "always" would store and counting the rest.
+    fn body(&self, shown: usize, theme: &Theme) -> Vec<(String, Style)> {
         let mut body =
             vec![(format!("tool: {}", self.tool), theme.accent), (self.title.clone(), theme.fg)];
         if let Some(asker) = &self.asker {
@@ -195,8 +241,15 @@ impl Permission {
                 body.extend(
                     rules
                         .iter()
+                        .take(shown)
                         .map(|rule| (format!("  {} {}", rule.permission, rule.pattern), theme.dim)),
                 );
+                if shown < rules.len() {
+                    body.push((
+                        format!("  ... +{} rules not shown", rules.len() - shown),
+                        theme.dim,
+                    ));
+                }
             }
             Always::Nothing => {
                 body.push((String::new(), theme.fg));
@@ -205,37 +258,8 @@ impl Permission {
         }
         body.push((String::new(), theme.fg));
         body.extend(self.args_preview().into_iter().map(|text| (text, theme.dim)));
-        let keys = if self.offers_always() { REPLY_KEYS } else { ONCE_KEYS };
-        let tail = [(String::new(), theme.fg), (keys.to_owned(), theme.dim)];
 
-        let width = usize::from(inner.width);
-        let height = usize::from(inner.height);
-        let mut rows = wrap_all(&body, width);
-        let tail_rows = wrap_all(&tail, width);
-
-        // Under this the modal is a border and nothing else — there is no row
-        // left to carry a warning on, either.
-        if width > 0 && height > 0 {
-            let room = height.saturating_sub(tail_rows.len());
-            if rows.len() > room {
-                // The marker outranks the body row it displaces: a call seen in
-                // part is still worth something, a cut nobody mentions is not.
-                // Reserving against the largest count this dialog could report
-                // keeps that to one pass, since a smaller count never wraps to
-                // more rows than a larger one.
-                let reserved = wrap(&overflow_marker(rows.len()), width).len().min(room);
-                let kept = room - reserved;
-                let hidden = rows.len() - kept;
-                rows.truncate(kept);
-
-                let mut marker = wrap_all(&[(overflow_marker(hidden), theme.accent)], width);
-                marker.truncate(reserved);
-                rows.append(&mut marker);
-            }
-        }
-
-        rows.extend(tail_rows);
-        rows.into_iter().map(|(text, style)| Line::styled(text, style)).collect()
+        body
     }
 
     /// The call's arguments, pretty-printed and clamped to a few lines: the
