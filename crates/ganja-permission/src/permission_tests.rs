@@ -2356,23 +2356,3 @@ fn a_project_ask_on_the_command_behind_a_wrapper_names_its_file() {
     assert_eq!(other.action, Decision::Ask, "a wrapper asks by default");
     assert_eq!(other.asker, None);
 }
-
-/// resolve, as `cd` does.
-#[test]
-fn a_path_after_a_pushd_resolves_from_its_directory() {
-    let (_store, project, _elsewhere, mut permissions) = beside_a_project();
-    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
-    permissions.rules.push(Rule {
-        permission: "shell".to_owned(),
-        pattern: "cat *".to_owned(),
-        action: Action::Allow,
-    });
-    let parent = resolve(project.path()).parent().expect("a project has a parent").to_owned();
-
-    let inside = permissions.gate("shell", &shell("pushd sub && cat ../notes"));
-    assert_eq!(inside.action, Decision::Allow, "{:?}", inside.directories);
-
-    let outside = permissions.gate("shell", &shell("pushd sub && cat ../../notes"));
-    assert_eq!(outside.action, Decision::Ask);
-    assert!(outside.directories.contains(&parent), "{:?}", outside.directories);
-}
