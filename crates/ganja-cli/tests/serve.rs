@@ -45,6 +45,10 @@ impl Served {
     }
 
     fn on(project: &Path, host: &str, port: u16) -> Self {
+        Self::with_password(project, host, port, None)
+    }
+
+    fn with_password(project: &Path, host: &str, port: u16, password: Option<&str>) -> Self {
         let data = temporary();
         let config = temporary();
         let mut command = served_child::serve_command(
@@ -54,6 +58,9 @@ impl Served {
             config.path(),
             &project.join("script.json"),
         );
+        if let Some(password) = password {
+            command.env("GANJA_SERVER_PASSWORD", password);
+        }
         command.env("RUST_LOG", "ganja=trace").args([
             "--hostname",
             host,
@@ -141,6 +148,26 @@ impl Served {
 /// A script whose only turn says something and nothing else.
 fn one_word() -> serde_json::Value {
     serde_json::json!({"cadence_ms": 1, "turns": [{"text": "script-finished-zarquon"}]})
+}
+
+#[tokio::test]
+async fn readiness_accepts_a_foreign_host_only_with_a_configured_password() {
+    let project = temporary();
+    std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
+    let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().expect("client");
+    for (password, expected) in [
+        (None, reqwest::StatusCode::FORBIDDEN),
+        (Some("fixture-password"), reqwest::StatusCode::OK),
+    ] {
+        let mut server = Served::with_password(project.path(), "127.0.0.1", 0, password);
+        let response = client
+            .get(format!("http://{}/readyz", server.address))
+            .header(reqwest::header::HOST, "example.invalid")
+            .send()
+            .await;
+        server.stop();
+        assert_eq!(response.expect("readiness response").status(), expected);
+    }
 }
 
 #[test]
