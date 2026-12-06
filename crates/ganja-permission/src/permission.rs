@@ -556,24 +556,34 @@ impl PermissionConfig {
     /// The rules this config asks for, flattened and in order.
     #[must_use]
     pub fn rules(&self) -> Vec<Rule> {
-        self.entries
-            .iter()
-            .flat_map(|(tool, set)| match set {
-                RuleSet::All(action) => vec![Rule {
-                    permission: tool.clone(),
-                    pattern: ANY.to_owned(),
-                    action: action.clone(),
-                }],
-                RuleSet::Patterns(patterns) => patterns
-                    .iter()
-                    .map(|(pattern, action)| Rule {
+        let mut rules = Vec::new();
+        self.visit_rules(|_, rule| rules.push(rule));
+        rules
+    }
+
+    /// Visits each rule in document order with its key segments relative to `permission`.
+    pub fn visit_rules(&self, mut visit: impl FnMut(&[&str], Rule)) {
+        for (tool, set) in &self.entries {
+            let mut emit = |keys: &[&str], pattern: &str, action: &Action| {
+                visit(
+                    keys,
+                    Rule {
                         permission: tool.clone(),
-                        pattern: pattern.clone(),
+                        pattern: pattern.to_owned(),
                         action: action.clone(),
-                    })
-                    .collect(),
-            })
-            .collect()
+                    },
+                );
+            };
+            match set {
+                RuleSet::All(action) if self.scalar => emit(&[], ANY, action),
+                RuleSet::All(action) => emit(&[tool], ANY, action),
+                RuleSet::Patterns(patterns) => {
+                    for (pattern, action) in patterns {
+                        emit(&[tool, pattern], pattern, action);
+                    }
+                }
+            }
+        }
     }
 
     /// Overlays `other`, replicating upstream's `mergeDeep` at both levels: a

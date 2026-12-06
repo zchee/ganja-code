@@ -1339,14 +1339,41 @@ pub struct CloudBootstrap {
 }
 
 /// Trusted settings surrounding the project tier, kept separate until the checkout has been read.
-struct TrustedBaseline {
+pub struct TrustedBaseline {
     config: Config,
     checkout: Config,
     root: Project,
     source: Option<ganja_protocol::PolicySource>,
 }
 
+/// Disabled declarations in a prospective project file, without their values.
+#[derive(Debug, Default)]
+pub struct ProjectPreview {
+    /// The same file and key pairs reported during session configuration loading.
+    pub notices: BTreeSet<(PathBuf, String)>,
+    /// TOML key paths to omit, preserving literal dots within each segment.
+    pub removals: BTreeSet<Vec<String>>,
+}
+
 impl TrustedBaseline {
+    /// Evaluates a parsed candidate without writing it or reading project command files.
+    ///
+    /// # Errors
+    /// Returns the same configuration and plugin errors as loading this project tier.
+    pub fn preview_project(
+        mut self,
+        candidate: Config,
+        path: &Path,
+    ) -> Result<ProjectPreview, ConfigError> {
+        self.config.origins.preview_removals = Some(BTreeSet::new());
+        self.apply_project(checked(path, candidate)?, path)?;
+        let config = self.finish()?;
+        Ok(ProjectPreview {
+            notices: config.disabled_project_entries,
+            removals: config.origins.preview_removals.unwrap_or_default(),
+        })
+    }
+
     fn finish(self) -> Result<Config, ConfigError> {
         let Self { mut config, checkout, source, .. } = self;
         config.merge(checkout);
@@ -1378,6 +1405,7 @@ impl TrustedBaseline {
 pub struct ConfigOrigins {
     command_fields: BTreeMap<String, BTreeMap<&'static str, PathBuf>>,
     project_servers: BTreeMap<String, Vec<PathBuf>>,
+    preview_removals: Option<BTreeSet<Vec<String>>>,
     pub(crate) trusted_agents: BTreeSet<String>,
 }
 
@@ -2760,6 +2788,14 @@ pub struct SkillsConfig {
 }
 
 impl Config {
+    fn record_disabled_server(&mut self, name: &str, files: Vec<PathBuf>) {
+        if let Some(removals) = &mut self.origins.preview_removals {
+            removals.insert(vec!["mcp".into(), name.into()]);
+        }
+        self.disabled_project_entries
+            .extend(files.into_iter().map(|path| (path, format!("mcp.{name}"))));
+    }
+
     fn trusted_mcp_prefixes(&self) -> HashSet<String> {
         self.mcp
             .keys()
@@ -2782,8 +2818,7 @@ impl Config {
                 }
             } else {
                 self.mcp.remove(&name);
-                self.disabled_project_entries
-                    .extend(files.into_iter().map(|path| (path, format!("mcp.{name}"))));
+                self.record_disabled_server(&name, files);
             }
         }
         std::sync::Arc::make_mut(&mut self.project_layer).add_ask_floors(floors);
@@ -3010,6 +3045,20 @@ impl Config {
         Ok(config)
     }
 
+    /// Loads trusted tiers for a prospective project file, even in a checkout awaiting migration.
+    ///
+    /// # Errors
+    /// Returns configuration errors from trusted files or explicit-file identity checks.
+    pub fn trusted_baseline(
+        cwd: &Path,
+        overrides: &Overrides,
+    ) -> Result<TrustedBaseline, ConfigError> {
+        Self::prepare_tiers(cwd, overrides, |cwd| {
+            walk_project_files(cwd, |dir| Ok(existing_toml(dir)))
+        })
+        .map(|(baseline, _)| baseline)
+    }
+
     fn prepare_tiers(
         cwd: &Path,
         overrides: &Overrides,
@@ -3233,8 +3282,7 @@ impl Config {
         if project.is_none() {
             for name in other.mcp.keys() {
                 if let Some(paths) = self.origins.project_servers.remove(name) {
-                    self.disabled_project_entries
-                        .extend(paths.into_iter().map(|path| (path, format!("mcp.{name}"))));
+                    self.record_disabled_server(name, paths);
                 }
             }
         }
@@ -3330,23 +3378,28 @@ impl Config {
             path,
         );
         let trusted_prefixes = self.trusted_mcp_prefixes();
-        let mut disabled = |key: &str| {
-            self.disabled_project_entries.insert((path.to_owned(), key.to_owned()));
+        let mut disabled = |key: &[&str], suffix: &[&str]| {
+            self.disabled_project_entries.insert((path.to_owned(), key.join(".")));
+            if let Some(paths) = &mut self.origins.preview_removals {
+                paths.insert(
+                    key.iter().chain(suffix).map(|segment| (*segment).to_owned()).collect(),
+                );
+            }
         };
         if !other.checkout.is_empty() {
             other.checkout.clear();
-            disabled("checkout");
+            disabled(&["checkout"], &[]);
         }
         other.command.retain(|name, _| {
             if name.contains(':') {
-                disabled(&format!("command.{name}"));
+                disabled(&["command", name], &[]);
                 return false;
             }
             true
         });
         other.mcp.retain(|name, entry| {
             if crate::mcp::project_server_rule(name, entry, &trusted_prefixes).is_none() {
-                disabled(&format!("mcp.{name}"));
+                disabled(&["mcp", name], &[]);
                 return false;
             }
             self.origins.project_servers.entry(name.clone()).or_default().push(path.to_owned());
@@ -3358,33 +3411,33 @@ impl Config {
                     crate::agent::builtin_mode(name).is_some_and(|builtin| mode != builtin)
                 })
             {
-                disabled(&format!("agent.{name}"));
+                disabled(&["agent", name], &[]);
                 return false;
             }
             true
         });
         for (name, agent) in &mut other.agent {
-            for rule in std::mem::take(&mut agent.permission).rules() {
+            std::mem::take(&mut agent.permission).visit_rules(|keys, rule| {
                 if !std::sync::Arc::make_mut(&mut self.project_layer).insert(Some(name), path, rule)
                 {
-                    disabled(&format!("agent.{name}.permission"));
+                    disabled(&["agent", name, "permission"], keys);
                 }
-            }
+            });
         }
-        for rule in std::mem::take(&mut other.permission).rules() {
+        std::mem::take(&mut other.permission).visit_rules(|keys, rule| {
             if !std::sync::Arc::make_mut(&mut self.project_layer).insert(None, path, rule) {
-                disabled("permission");
+                disabled(&["permission"], keys);
             }
-        }
+        });
         if !other.hooks.is_empty() {
             other.hooks.clear();
-            disabled("hooks");
+            disabled(&["hooks"], &[]);
         }
         if other.shell.take().is_some() {
-            disabled("shell");
+            disabled(&["shell"], &[]);
         }
         if other.teammates.shell.take().is_some() {
-            disabled("teammates.shell");
+            disabled(&["teammates", "shell"], &[]);
         }
         other.lsp = match other.lsp.take() {
             None => None,
@@ -3394,14 +3447,14 @@ impl Config {
             {
                 entries.retain(|name, entry| {
                     if !entry.disabled {
-                        disabled(&format!("lsp.{name}"));
+                        disabled(&["lsp", name], &[]);
                     }
                     entry.disabled
                 });
                 (!entries.is_empty()).then_some(LspConfig::Servers(entries))
             }
             Some(_) => {
-                disabled("lsp");
+                disabled(&["lsp"], &[]);
                 None
             }
         };
@@ -3825,6 +3878,13 @@ pub(crate) fn home_dirs(root: &Path, subdir: &str) -> Vec<PathBuf> {
 
 /// Every project-tier file, outermost first so the closest directory wins.
 fn project_files(cwd: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    walk_project_files(cwd, existing)
+}
+
+fn walk_project_files(
+    cwd: &Path,
+    discover: impl Fn(&Path) -> Result<Vec<PathBuf>, ConfigError>,
+) -> Result<Vec<PathBuf>, ConfigError> {
     // Canonicalised the same way `Project::resolve` canonicalises its root, or
     // the walk would never recognise the root it is supposed to stop at. The
     // ancestor walk terminates at the filesystem root either way, so the worst
@@ -3834,7 +3894,7 @@ fn project_files(cwd: &Path) -> Result<Vec<PathBuf>, ConfigError> {
 
     let mut found = Vec::new();
     for directory in start.ancestors() {
-        found.extend(existing(directory)?);
+        found.extend(discover(directory)?);
         if directory == stop {
             break;
         }
@@ -3860,7 +3920,11 @@ fn existing(directory: &Path) -> Result<Vec<PathBuf>, ConfigError> {
         return Err(ConfigError::Legacy { path });
     }
 
-    Ok(FILES.iter().map(|name| directory.join(name)).filter(|path| path.is_file()).collect())
+    Ok(existing_toml(directory))
+}
+
+fn existing_toml(directory: &Path) -> Vec<PathBuf> {
+    FILES.iter().map(|name| directory.join(name)).filter(|path| path.is_file()).collect()
 }
 
 /// Whether `path` is read as a config file at all, rather than refused as one

@@ -33,6 +33,37 @@ fn isolated(test: &str) -> bool {
 }
 
 #[test]
+fn a_project_preview_preserves_allowed_siblings_and_literal_key_segments() {
+    if !isolated("a_project_preview_preserves_allowed_siblings_and_literal_key_segments") {
+        return;
+    }
+    let root = std::env::current_dir().expect("isolated directory").join("checkout");
+    fs::create_dir_all(root.join(".git")).expect("checkout marker");
+    ganja_testkit::plant(&root, "ganja.jsonc", "{}");
+    let path = root.join("ganja.toml");
+    for (text, expected) in [
+        ("permission = 'allow'", vec![vec!["permission"]]),
+        ("[permission]\nread='deny'\nwrite='allow'", vec![vec!["permission", "write"]]),
+        (
+            "[agent.helper.permission.read]\n'public.txt'='allow'\n'*'='deny'",
+            vec![vec!["agent", "helper", "permission", "read", "public.txt"]],
+        ),
+        ("[mcp.'docs.local']\ntype='local'\ncommand=['unused']", vec![vec!["mcp", "docs.local"]]),
+    ] {
+        let candidate = toml::from_str(text).expect("candidate config");
+        let baseline = ganja_core::Config::trusted_baseline(&root, &Default::default())
+            .expect("trusted config without reading the migration source");
+        let preview = baseline.preview_project(candidate, &path).expect("preview");
+        let paths: Vec<Vec<&str>> =
+            preview.removals.iter().map(|keys| keys.iter().map(String::as_str).collect()).collect();
+        assert_eq!(paths, expected, "{text}");
+        assert_eq!(preview.notices.len(), 1);
+        assert_eq!(preview.notices.iter().next().expect("notice").0, path);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
 fn a_command_files_refused_agent_reference_is_recorded_by_file_and_key() {
     if !isolated("a_command_files_refused_agent_reference_is_recorded_by_file_and_key") {
         return;

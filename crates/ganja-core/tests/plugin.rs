@@ -192,6 +192,16 @@ fn an_installed_plugin_contributes_all_six_surfaces_until_disabled() {
     store.install("full", "fixture-market").expect("the fixture plugin installs");
 
     let loaded = Config::load(&project).expect("the project config loads with the plugin");
+    let candidate =
+        toml::from_str("[mcp.'plugin.full.db']\ntype='remote'\nurl='https://example.invalid'")
+            .expect("candidate");
+    let path = project.join("prospective.toml");
+    let preview = Config::trusted_baseline(&project, &Default::default())
+        .expect("trusted baseline")
+        .preview_project(candidate, &path)
+        .expect("preview");
+    assert_eq!(preview.notices, [(path, "mcp.plugin.full.db".to_owned())].into());
+    assert_eq!(preview.removals, [vec!["mcp".to_owned(), "plugin.full.db".to_owned()]].into());
 
     // Hooks append: the plugin's group runs *beside* the config's for the
     // same event, never displacing it — D473's whole point.

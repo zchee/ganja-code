@@ -737,6 +737,7 @@ impl Fanout {
 /// A `/command` naming an agent or a model is the only source: both are per
 /// message upstream, so neither changes what the session is.
 struct Overrides {
+    pending_template: Option<command::PendingTemplate>,
     /// The agent this one turn runs as: its prompt, and its rules.
     agent: Option<Agent>,
     /// The model this one turn asks.
@@ -4344,7 +4345,6 @@ impl Engine {
                     .and_then(|agent| agent.model.as_deref())
                     .and_then(|model| self.adopt(model))
             });
-        let overrides = (agent.is_some() || model.is_some()).then_some(Overrides { agent, model });
 
         let ctx = crate::tool::ToolCtx {
             // A person running a command means "here" as in this project, not
@@ -4388,18 +4388,22 @@ impl Engine {
         // correction naming a row the prompt never showed is worse than no
         // correction at all.
         let members = invocation.as_ref().map(command::render_members);
-        let expanded = definition
-            .expand(
-                // What is left of the line once the head token and the flag are
-                // cut out. Identical to `args` for every command but a parsed
-                // `/team`, and for a `/team` whose head token was the first word
-                // of the task — which is what keeps `/team port the loader`
-                // reaching the model exactly as it always did.
-                invocation.as_ref().map_or(args, |invocation| invocation.task.as_str()),
-                command::Fills { session: session.as_str(), members: members.as_deref() },
-                &ctx,
-            )
-            .await;
+        let args_to_fill = invocation.as_ref().map_or(args, |invocation| invocation.task.as_str());
+        let pending_template = definition.project_origin.as_ref().map(|source| {
+            command::PendingTemplate::new(&definition.template, args_to_fill, source.clone())
+        });
+        let expanded = if let Some(template) = &pending_template {
+            command::Expanded { prompt: template.text.clone(), mentions: Vec::new() }
+        } else {
+            definition
+                .expand(
+                    args_to_fill,
+                    command::Fills { session: session.as_str(), members: members.as_deref() },
+                    &ctx,
+                )
+                .await
+        };
+        let overrides = Some(Overrides { agent, model, pending_template });
 
         self.start_turn(
             expanded.prompt,
@@ -6242,6 +6246,7 @@ impl Engine {
             system,
             reminders,
             kind,
+            pending_template: overrides.and_then(|it| it.pending_template),
             tools: self.tools(),
             skill_roots: self.skill_roots(),
             identity: Arc::clone(&self.identity),
