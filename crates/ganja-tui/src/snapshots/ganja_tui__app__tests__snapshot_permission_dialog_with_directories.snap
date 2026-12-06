@@ -11,13 +11,13 @@ expression: screen(&terminal)
   │  /var/www/html                                                           │  
   │  /etc/nginx                                                              │  
   │                                                                          │  
-  │nothing will be remembered, so "always" is not offered                    │  
+  │"always" stores:                                                          │  
+  │  external_directory /var/www/html/*                                      │  
+  │  external_directory /etc/nginx/*                                         │  
+  │  bash cp *                                                               │  
+  │... +4 lines not shown                                                    │  
   │                                                                          │  
-  │{                                                                         │  
-  │  "command": "cp report.md /var/www/html"                                 │  
-  │}                                                                         │  
-  │                                                                          │  
-  │[y] allow once   [n]/[Esc] reject                                         │  
+  │[y] allow once   [a] always allow   [n]/[Esc] reject                      │  
   └──────────────────────────────────────────────────────────────────────────┘  
                                                                                 
 ┌ message ─────────────────────────────────────────────────────────────────────┐

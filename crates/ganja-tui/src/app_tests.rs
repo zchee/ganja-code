@@ -6695,7 +6695,19 @@ async fn snapshot_permission_dialog_with_directories() {
         title: "cp report.md /var/www/html".to_owned(),
         args: serde_json::json!({"command": "cp report.md /var/www/html"}),
         directories: vec!["/var/www/html".to_owned(), "/etc/nginx".to_owned()],
-        learned: Vec::new(),
+        // What the engine sends for this call: a rule per directory, and one
+        // for the command.
+        learned: [
+            ("external_directory", "/var/www/html/*"),
+            ("external_directory", "/etc/nginx/*"),
+            ("bash", "cp *"),
+        ]
+        .into_iter()
+        .map(|(permission, pattern)| ganja_core::protocol::LearnedPermission {
+            permission: permission.to_owned(),
+            pattern: pattern.to_owned(),
+        })
+        .collect(),
         asker: None,
     }))
     .await
