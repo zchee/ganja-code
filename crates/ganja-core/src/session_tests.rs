@@ -209,6 +209,7 @@ fn turn_with(
         lsp: None,
         judge: None,
         snapshots: None,
+        pending_template: None,
         prompt: "run it".to_owned(),
         cancel,
         pending: Arc::default(),
