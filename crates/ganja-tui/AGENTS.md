@@ -60,6 +60,7 @@ CI runs `cargo nextest run --locked --workspace --profile ci` (`.github/workflow
 - No `select!` arm awaits unbounded work. A prompt goes to the engine, which answers on its event stream (`src/app.rs`).
 - Streaming redraws coalesce to one frame per `FRAME` (16 ms); a keystroke redraws immediately (`src/app.rs`).
 - Only assistant text goes through `markdown.rs`. User text, tool output and dialogs render as plain text.
+- The permission dialog says what "always" stores (`component::permission::Always`). The engine's own request lists its `learned` rules, or says nothing will be remembered, drops `[a]` from the keys and ignores the key when there are none. A teammate's forwarded request without rules keeps `[a]` and claims nothing, because the teammate stores its own answer. A spawn dialog never offers `[a]`. The full key line `REPLY_KEYS` must stay byte-identical: pty suites in `ganja-cli` wait on it.
 - Pad and clip table columns with `chat::pad` and `chat::clip`, which measure display width. `format!("{:<n$}")` counts chars and misaligns CJK and emoji (`src/component/chat.rs`).
 - A new terminal mode must be undone on every exit path, including the panic hook in `src/lib.rs`.
 - Porting a theme takes four changes: the verbatim upstream file in `assets/themes/`, an `include_str!` row in `src/theme/registry.rs`, the filename in the root `THIRD_PARTY_NOTICES.md`, and a `snapshot_theme_<name>` test in `src/app_tests.rs` using `styled_screen`. Never reformat the theme JSON; it must stay byte-identical to upstream.
