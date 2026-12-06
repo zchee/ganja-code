@@ -336,3 +336,61 @@ fn every_builtin_and_reserved_word_of_both_shells_is_classified() {
         assert!(missing.is_empty(), "{shell}: {missing:?}");
     }
 }
+
+/// The builtins the view treats as inert are exactly these: a name moved
+/// into the class from any other, among every builtin and reserved word
+/// either shell reports, fails here.
+#[test]
+#[cfg(unix)]
+fn exactly_these_builtins_are_inert() {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    let expected: BTreeSet<&str> = [
+        ":", "[", "caller", "cd", "dirs", "echo", "false", "help", "jobs", "popd", "pushd", "pwd",
+        "test", "times", "true", "type", "whence", "where", "which",
+    ]
+    .into_iter()
+    .collect();
+    for name in &expected {
+        assert_eq!(super::shell_name(name), Some(super::ShellName::Literal), "{name}");
+    }
+
+    let home = tempfile::tempdir().expect("create empty shell home");
+    let bash = ["/bin/bash", "/usr/bin/bash"]
+        .into_iter()
+        .find(|s| std::path::Path::new(s).exists())
+        .expect("bash is required for the shell inventory");
+    let mut literal = BTreeSet::new();
+    for (shell, args) in [
+        (bash, &["--noprofile", "--norc", "-c", "compgen -A builtin; compgen -A keyword"][..]),
+        (
+            "/bin/zsh",
+            &["-f", "-c", "print -rl -- ${(k)builtins} ${(k)dis_builtins} $reswords $dis_reswords"]
+                [..],
+        ),
+    ] {
+        let output = Command::new(shell)
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("ZDOTDIR", home.path())
+            .env("LC_ALL", "C")
+            .output()
+            .expect("enumerate shell names");
+        assert!(output.status.success(), "{shell}: {}", String::from_utf8_lossy(&output.stderr));
+        let names = String::from_utf8(output.stdout).expect("shell names are text");
+        literal.extend(
+            names
+                .lines()
+                .filter(|name| super::shell_name(name) == Some(super::ShellName::Literal))
+                .map(str::to_owned),
+        );
+    }
+    let literal: BTreeSet<&str> = literal.iter().map(String::as_str).collect();
+    assert!(
+        literal.is_subset(&expected),
+        "inert beyond the list: {:?}",
+        literal.difference(&expected)
+    );
+}

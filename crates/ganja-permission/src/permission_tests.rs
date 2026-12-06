@@ -2427,3 +2427,55 @@ fn a_deny_rule_refuses_a_command_inside_a_call_that_does_not_parse() {
     assert_eq!(permissions.gate("shell", &shell("true | printf a &&")).action, Decision::Deny);
     assert_eq!(permissions.gate("shell", &shell("true | true &&")).action, Decision::Ask);
 }
+
+/// Builtins that change the shell, run strings as programs or wrap another
+/// command ask even under a blanket allow, and "always" stores nothing for
+/// them, whatever inert argument they are given.
+#[test]
+fn builtins_that_are_not_inert_ask_under_a_blanket_allow() {
+    let permissions = shell_rules(&[("*", Action::Allow)]);
+    for name in [
+        "eval",
+        "source",
+        ".",
+        "exec",
+        "command",
+        "builtin",
+        "trap",
+        "alias",
+        "export",
+        "unset",
+        "set",
+        "read",
+        "declare",
+        "typeset",
+        "local",
+        "readonly",
+        "hash",
+        "shopt",
+        "setopt",
+        "unsetopt",
+        "emulate",
+        "enable",
+        "disable",
+        "autoload",
+        "zmodload",
+        "functions",
+        "unfunction",
+        "vared",
+        "zparseopts",
+        "mapfile",
+        "readarray",
+        "getopts",
+        "noglob",
+        "nocorrect",
+        "chdir",
+    ] {
+        let command = format!("{name} a");
+        let decision = permissions.gate("shell", &shell(&command));
+
+        assert_eq!(decision.action, Decision::Ask, "{command}");
+        assert!(decision.learned().is_empty(), "{command}: {:?}", decision.learned());
+    }
+    assert_eq!(permissions.gate("shell", &shell("echo a")).action, Decision::Allow);
+}
