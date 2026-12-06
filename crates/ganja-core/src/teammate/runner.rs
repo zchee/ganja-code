@@ -377,7 +377,7 @@ impl Runner {
         }
     }
 
-    /// The lead setting this teammate's permission mode.
+    /// A lead request may tighten the teammate's permission mode, never loosen it.
     ///
     /// Claude's mode vocabulary is not ganja's, and the mapping has a refusal
     /// in it (**D496**): a mode this build has no posture for is dropped by
@@ -396,7 +396,18 @@ impl Runner {
                 return Verdict::Dropped("mode_set_request");
             }
         };
-        if let Err(error) = self.teammate.engine().send(Command::SetPermissionMode { mode }).await {
+        let engine = self.teammate.engine();
+        let current = engine.permission_mode();
+        if current == mode || current.is_loosened_by(mode) {
+            tracing::info!(
+                teammate = self.teammate.name(),
+                kind = "mode_set_request",
+                target = %request.mode,
+                "permission mode unchanged"
+            );
+            return Verdict::Dropped("mode_set_request");
+        }
+        if let Err(error) = engine.send(Command::SetPermissionMode { mode }).await {
             tracing::warn!(
                 teammate = self.teammate.name(),
                 %error,
