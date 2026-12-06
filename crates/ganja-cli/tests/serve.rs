@@ -26,7 +26,7 @@ use served_child::{DEADLINE, Reaped};
 struct Served {
     child: Reaped,
     address: std::net::SocketAddr,
-    _data: TempDir,
+    data: TempDir,
     _config: TempDir,
 }
 
@@ -53,7 +53,12 @@ impl Served {
             config.path(),
             &project.join("script.json"),
         );
-        command.args(["--hostname", host, "--port", &port.to_string()]);
+        command.env("RUST_LOG", "ganja=trace").args([
+            "--hostname",
+            host,
+            "--port",
+            &port.to_string(),
+        ]);
         let mut child = Reaped::new(command.spawn().expect("start test server"));
         let line = child.announcement("the server's address line");
         let address: std::net::SocketAddr = line
@@ -66,7 +71,7 @@ impl Served {
         if port != 0 {
             assert_eq!(address.port(), port);
         }
-        Self { child, address, _data: data, _config: config }
+        Self { child, address, data, _config: config }
     }
 
     /// One `ganja run --attach` against this server, answering its stdout.
@@ -118,7 +123,7 @@ impl Served {
     }
 
     /// Ends the server the way a supervisor would, and answers its stderr.
-    fn stop(mut self) -> String {
+    fn stop(&mut self) -> String {
         let killed = Spawn::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
@@ -212,6 +217,17 @@ fn serve_without_a_password_writes_a_private_token_and_attach_reads_it() {
     let stderr = served.stop();
     assert!(stderr.contains(path.to_str().expect("runtime path is ASCII")));
     assert!(!stderr.contains(token.trim()), "the value must not reach stderr");
+
+    let mut logged_request = false;
+    for entry in std::fs::read_dir(served.data.path().join("ganja/log")).expect("server logs") {
+        let log =
+            std::fs::read_to_string(entry.expect("daily log entry").path()).expect("daily log");
+        assert!(!log.contains(token.trim()), "the launch token reached a server log");
+        logged_request |= log
+            .lines()
+            .any(|line| line.contains("ganja_serve::routes") && line.contains("serving"));
+    }
+    assert!(logged_request, "the server must have logged an attach request");
 }
 
 #[test]
@@ -219,7 +235,7 @@ fn serve_comes_up_answers_health_and_dies_cleanly_on_sigterm() {
     let project = temporary();
     std::fs::write(project.path().join("script.json"), one_word().to_string())
         .expect("the script is writable");
-    let served = Served::in_project(project.path());
+    let mut served = Served::in_project(project.path());
 
     // The reported address answers: one raw HTTP request, closed after.
     let mut socket = TcpStream::connect(("127.0.0.1", served.address.port()))
@@ -259,7 +275,7 @@ fn a_sigterm_sent_the_instant_the_address_line_appears_still_exits_cleanly() {
 fn the_token_file_is_removed_on_orderly_exit() {
     let project = temporary();
     std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
-    let server = Served::in_project(project.path());
+    let mut server = Served::in_project(project.path());
     let path = ganja_tool::socket::directory()
         .join(format!("serve-127.0.0.1-{}.token", server.address.port()));
     let port = server.address.port();
