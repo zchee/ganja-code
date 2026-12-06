@@ -10,6 +10,44 @@ use super::{
     QUARANTINE, Rule, VERSION, covering, matches, name_of, resolve,
 };
 
+#[test]
+fn a_project_layer_ask_stores_nothing_on_always() {
+    let source = Path::new("ganja.toml");
+    let mut layer = super::ProjectLayer::default();
+    let mut set = memory();
+    let mut rule = Rule { permission: "read".into(), pattern: "*".into(), action: Action::Allow };
+    set.set_baseline(vec![rule.clone()]);
+    rule.action = Action::Ask;
+    assert!(layer.insert(None, source, rule));
+    set.set_project_layer(Arc::new(layer), "build");
+
+    let args = json!({"filePath":"example"});
+    let request = set.gate("read", &args);
+    assert_eq!(request.action, Decision::Ask);
+    assert_eq!(request.asker.as_deref(), Some(source));
+    assert!(request.learned.is_empty());
+    set.remember(&request);
+    assert!(set.rules.is_empty());
+    assert_eq!(set.gate("read", &args).action, Decision::Ask);
+}
+
+#[test]
+fn the_session_agents_project_deny_stays_on_delegated_work() {
+    let source = Path::new("build.md");
+    let mut layer = super::ProjectLayer::default();
+    let rule = Rule { permission: "read".into(), pattern: "*".into(), action: Action::Deny };
+    assert!(layer.insert(Some("build"), source, rule));
+    let mut set = memory();
+    set.set_project_layer(Arc::new(layer), "build");
+    let args = json!({"filePath":"example"});
+    assert_eq!(set.derive("general", vec![]).gate("read", &args).action, Decision::Allow);
+    for delegated in
+        [set.derive_subagent("general", vec![]), set.derive_teammate("general", vec![])]
+    {
+        assert_eq!(delegated.gate("read", &args).action, Decision::Deny);
+    }
+}
+
 /// A permission set with nowhere to store anything, which is what every
 /// test that is not about storage wants.
 fn memory() -> Permissions {

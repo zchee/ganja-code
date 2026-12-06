@@ -70,7 +70,7 @@ fn writes() -> Vec<Vec<crate::provider::ProviderEvent>> {
 #[test]
 fn what_the_leads_rules_deny_a_teammates_agent_cannot_allow() {
     let lead = lead(vec![rule("bash", ANY, Action::Deny)]);
-    let teammate = permissions_for(&lead, vec![rule("bash", ANY, Action::Allow)]);
+    let teammate = permissions_for(&lead, "general", vec![rule("bash", ANY, Action::Allow)]);
 
     assert_eq!(
         teammate.gate("bash", &serde_json::json!({ "command": "cargo test" })).action,
@@ -84,7 +84,7 @@ fn what_the_leads_rules_deny_a_teammates_agent_cannot_allow() {
 #[test]
 fn a_teammates_agent_still_decides_what_the_lead_never_refused() {
     let lead = lead(Vec::new());
-    let teammate = permissions_for(&lead, vec![rule("webfetch", ANY, Action::Allow)]);
+    let teammate = permissions_for(&lead, "general", vec![rule("webfetch", ANY, Action::Allow)]);
     let call = serde_json::json!({ "url": "https://example.invalid" });
 
     assert_eq!(
@@ -305,7 +305,7 @@ async fn a_teammates_question_reaches_the_lead_and_its_answer_comes_back() {
     let (_directory, teammate) = teammate(
         provider,
         Arc::new(Registry::new(vec![tool])),
-        permissions_for(&lead(Vec::new()), Vec::new()),
+        permissions_for(&lead(Vec::new()), "general", Vec::new()),
     );
 
     let (sender, mut inbox) = mpsc::channel(4);
@@ -359,7 +359,7 @@ async fn a_teammate_with_nowhere_to_ask_is_refused_rather_than_left_hanging() {
     let (_directory, teammate) = teammate(
         provider,
         Arc::new(Registry::new(vec![tool])),
-        permissions_for(&lead(Vec::new()), Vec::new()),
+        permissions_for(&lead(Vec::new()), "general", Vec::new()),
     );
 
     let cancel = CancellationToken::new();
@@ -470,7 +470,7 @@ async fn a_teammate_whose_lead_never_reads_is_refused_rather_than_left_waiting()
     let (_directory, teammate) = teammate(
         provider,
         Arc::new(Registry::new(vec![tool])),
-        permissions_for(&lead(Vec::new()), Vec::new()),
+        permissions_for(&lead(Vec::new()), "general", Vec::new()),
     );
 
     // `_held` keeps the receiver alive, so the handover below meets `Full`

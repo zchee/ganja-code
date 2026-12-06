@@ -2326,7 +2326,7 @@ impl Child {
 
         let permissions = {
             let parent = host.permissions.lock().expect("the permission rules are never poisoned");
-            parent.derive_subagent(subagent_rules(agent, &parent))
+            parent.derive_subagent(&agent.name, subagent_rules(agent, &parent))
         };
 
         // The child's own channel. Its events never reach the frontend — see

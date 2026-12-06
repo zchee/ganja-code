@@ -103,7 +103,9 @@
 //! that cannot be written costs the answer its persistence and nothing else.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, fs, io};
 
@@ -649,6 +651,8 @@ impl<'de> Deserialize<'de> for PermissionConfig {
 pub struct CallDecision {
     /// What to do with the call.
     pub action: Decision,
+    /// Project file requiring an explicit answer, if one applies.
+    pub asker: Option<PathBuf>,
     /// The rules with anything to say about the tool, which is what a refusal
     /// hands the model.
     pub rules: Vec<Rule>,
@@ -668,9 +672,86 @@ pub struct CallDecision {
     learned: Vec<Rule>,
 }
 
+/// Rules supplied by checkout files, kept apart from trusted and stored rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectLayer {
+    global: Vec<ProjectRule>,
+    agents: BTreeMap<String, Vec<ProjectRule>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectRule {
+    source: PathBuf,
+    rule: Rule,
+}
+
+impl ProjectLayer {
+    /// Adds a restriction to the checkout or one named agent. Returns false for an allow.
+    pub fn insert(&mut self, agent: Option<&str>, source: &Path, rule: Rule) -> bool {
+        if rule.action == Action::Allow {
+            return false;
+        }
+        let part = match agent {
+            Some(name) => self.agents.entry(name.to_owned()).or_default(),
+            None => &mut self.global,
+        };
+        part.push(ProjectRule { source: source.to_owned(), rule });
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProjectView {
+    layer: Arc<ProjectLayer>,
+    agent: String,
+    inherited: Vec<Vec<ProjectRule>>,
+}
+
+impl ProjectView {
+    fn parts(&self) -> impl Iterator<Item = &[ProjectRule]> {
+        std::iter::once(self.layer.global.as_slice())
+            .chain(self.layer.agents.get(&self.agent).map(Vec::as_slice))
+            .chain(self.inherited.iter().map(Vec::as_slice))
+    }
+
+    fn judge(&self, tool: &str, pattern: &str) -> Option<&ProjectRule> {
+        self.parts()
+            .filter_map(|part| {
+                part.iter().rfind(|entry| {
+                    matches(tool, &entry.rule.permission) && matches(pattern, &entry.rule.pattern)
+                })
+            })
+            .max_by_key(|entry| entry.rule.action.decision())
+    }
+
+    fn for_agent(&self, agent: &str, inherit: bool) -> Self {
+        let mut inherited = Vec::new();
+        if inherit {
+            // Preserve each part's precedence independently, including when
+            // filtering removes a later ask from the same part as a deny.
+            for part in self.parts() {
+                let subset: Vec<_> = part
+                    .iter()
+                    .filter(|entry| {
+                        entry.rule.action == Action::Deny
+                            || entry.rule.permission == EXTERNAL_DIRECTORY
+                    })
+                    .cloned()
+                    .collect();
+                if !subset.is_empty() && !inherited.contains(&subset) {
+                    inherited.push(subset);
+                }
+            }
+        }
+        Self { layer: Arc::clone(&self.layer), agent: agent.to_owned(), inherited }
+    }
+}
+
 /// The project's permission rules, layered over the defaults.
 #[derive(Debug, Default)]
 pub struct Permissions {
+    /// Checkout restrictions travel separately so stored answers cannot lower them.
+    project: ProjectView,
     /// What the build decided, beneath everything a person did: the ruleset of
     /// the agent this session runs as, config rules and all. Empty until
     /// [`Permissions::set_baseline`] installs one, which is what keeps a set
@@ -737,6 +818,24 @@ impl Permissions {
         self.baseline = rules;
     }
 
+    /// Installs the checkout restrictions applicable to the session's current agent.
+    pub fn set_project_layer(&mut self, layer: Arc<ProjectLayer>, agent: &str) {
+        self.project = ProjectView { layer, agent: agent.to_owned(), inherited: Vec::new() };
+    }
+
+    /// Selects the active agent without discarding restrictions inherited at delegation.
+    pub fn select_project_agent(&mut self, agent: &str) {
+        agent.clone_into(&mut self.project.agent);
+    }
+
+    /// Returns the checkout decision for a caller that already computed its own pattern.
+    #[must_use]
+    pub fn project_decision(&self, tool: &str, pattern: &str) -> Decision {
+        self.project
+            .judge(tool, pattern)
+            .map_or(Decision::Allow, |entry| entry.rule.action.decision())
+    }
+
     /// A second ruleset for the same project, judging by `baseline` instead of
     /// this one's.
     ///
@@ -751,14 +850,23 @@ impl Permissions {
     /// dialogs is watching the turn it is used for. Anything unattended wants
     /// [`Permissions::derive_subagent`] instead.
     #[must_use]
-    pub fn derive(&self, baseline: Vec<Rule>) -> Self {
+    pub fn derive(&self, agent: &str, baseline: Vec<Rule>) -> Self {
         Self {
+            project: self.project.for_agent(agent, false),
             baseline,
             rules: self.rules.clone(),
             store: self.store.clone(),
             root: self.root.clone(),
             cwd: self.cwd.clone(),
         }
+    }
+
+    /// Delegates to an attended teammate, keeping stored answers and inherited restrictions.
+    #[must_use]
+    pub fn derive_teammate(&self, agent: &str, baseline: Vec<Rule>) -> Self {
+        let mut set = self.derive_subagent(agent, baseline);
+        set.rules.clone_from(&self.rules);
+        set
     }
 
     /// The same, for work nobody is watching: the answers a person gave stay
@@ -776,8 +884,9 @@ impl Permissions {
     /// answered "always" and outlive the process the same way — what is
     /// dropped is the parent's answers, not the ability to give one.
     #[must_use]
-    pub fn derive_subagent(&self, baseline: Vec<Rule>) -> Self {
+    pub fn derive_subagent(&self, agent: &str, baseline: Vec<Rule>) -> Self {
         Self {
+            project: self.project.for_agent(agent, true),
             baseline,
             rules: Vec::new(),
             store: self.store.clone(),
@@ -924,12 +1033,25 @@ impl Permissions {
         }
         learned.extend(always_rules(tool, args));
 
-        CallDecision {
-            action: located.max(asked),
-            rules: self.relevant(tool),
-            directories,
-            learned,
+        let project = patterns
+            .iter()
+            .filter_map(|pattern| self.project.judge(tool, pattern))
+            .chain(directories.iter().filter_map(|directory| {
+                self.project.judge(EXTERNAL_DIRECTORY, &covering(directory))
+            }))
+            .max_by_key(|entry| entry.rule.action.decision());
+        let action = located
+            .max(asked)
+            .max(project.map_or(Decision::Allow, |entry| entry.rule.action.decision()));
+        let asker = project
+            .filter(|entry| {
+                action == Decision::Ask && entry.rule.action.decision() == Decision::Ask
+            })
+            .map(|entry| entry.source.clone());
+        if asker.is_some() {
+            learned.clear();
         }
+        CallDecision { action, asker, rules: self.relevant(tool), directories, learned }
     }
 
     /// Records the "always allow" answer a person gave to `decision`.
@@ -1007,7 +1129,7 @@ impl Permissions {
         // Where the project is comes from [`Permissions::load`], which is the
         // only caller that knows: opening a ruleset says nothing about which
         // directory the session was started in.
-        Self { baseline: Vec::new(), rules, store, root: None, cwd: None }
+        Self { rules, store, ..Self::default() }
     }
 
     /// Every rule that applies, weakest first — the build's beneath the

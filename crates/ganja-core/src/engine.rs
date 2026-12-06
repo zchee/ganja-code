@@ -3243,7 +3243,7 @@ impl Engine {
                 .unwrap_or_default();
             let held = lead.lock().expect("the permission rules are never poisoned");
 
-            teammate::posture::permissions_for(&held, rules)
+            teammate::posture::permissions_for(&held, &spec.agent_type, rules)
         }
     }
 
@@ -5037,10 +5037,12 @@ impl Engine {
     /// tool set the model is offered so the task tool lists what *this* agent
     /// may delegate to.
     fn install(&self, agent: &Agent, shape: Option<&TeamShape>) {
-        self.permissions
-            .lock()
-            .expect("the permission rules are never poisoned")
-            .set_baseline(self.baseline_for(agent));
+        {
+            let mut permissions =
+                self.permissions.lock().expect("the permission rules are never poisoned");
+            permissions.set_baseline(self.baseline_for(agent));
+            permissions.select_project_agent(&agent.name);
+        }
 
         let Some(agents) = &self.agents else {
             return;
@@ -6097,7 +6099,7 @@ impl Engine {
                     .permissions
                     .lock()
                     .expect("the permission rules are never poisoned")
-                    .derive(self.baseline_for(agent));
+                    .derive(&agent.name, self.baseline_for(agent));
 
                 (Some(agent), Arc::new(std::sync::Mutex::new(derived)))
             }

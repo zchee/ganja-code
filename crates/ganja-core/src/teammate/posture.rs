@@ -164,11 +164,11 @@ pub enum Posture {
 /// keep a checklist nobody reads, and a teammate is neither — it is a root
 /// session with a transcript somebody may open tomorrow (D-8).
 #[must_use]
-pub fn permissions_for(lead: &Permissions, agent_rules: Vec<Rule>) -> Permissions {
+pub fn permissions_for(lead: &Permissions, agent: &str, agent_rules: Vec<Rule>) -> Permissions {
     let mut baseline = agent_rules;
     baseline.extend(lead.inherited_by_subagent());
 
-    lead.derive(baseline)
+    lead.derive_teammate(agent, baseline)
 }
 
 /// What the lead's own rules say about a spawn, before the teammate exists.
@@ -287,7 +287,11 @@ pub fn spawn_gate(
     let directory = outside(project_root, cwd).map(|directory| {
         let pattern = covering(&directory);
 
-        (directory, decide(&rules, EXTERNAL_DIRECTORY, &pattern))
+        (
+            directory,
+            decide(&rules, EXTERNAL_DIRECTORY, &pattern)
+                .max(lead.project_decision(EXTERNAL_DIRECTORY, &pattern)),
+        )
     });
     // Read only for the shims, so P25's three surfaces keep answering exactly
     // what they answered before this clause existed.
@@ -304,8 +308,15 @@ pub fn spawn_gate(
     // Never below `Ask`, though here that floor is belt and braces rather
     // than the mechanism — `inherited_by_subagent` has already dropped any
     // allow that could have lowered it (see [`FOREIGN`]).
-    let foreign = posture_line(backend)
-        .map(|_| (backend, decide(&rules, FOREIGN, backend_name(backend)).max(Decision::Ask)));
+    let foreign = posture_line(backend).map(|_| {
+        let name = backend_name(backend);
+        (
+            backend,
+            decide(&rules, FOREIGN, name)
+                .max(lead.project_decision(FOREIGN, name))
+                .max(Decision::Ask),
+        )
+    });
 
     SpawnGate { directory, foreign }
 }
