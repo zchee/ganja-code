@@ -21,12 +21,15 @@ const SHELL: &str = "bash";
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// What the scripted provider was asked, in order.
+type Requests = Arc<std::sync::Mutex<Vec<ganja_core::provider::ChatRequest>>>;
+
 fn engine(
     command: &str,
     rules: Vec<Rule>,
-) -> (Engine, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+) -> (Engine, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, Requests) {
     let (tool, calls) = RecorderTool::new(SHELL, "a shell call", "it ran");
-    let (provider, _requests) = ScriptedProvider::new(vec![
+    let (provider, requests) = ScriptedProvider::new(vec![
         tool_call(SHELL, json!({ "command": command })),
         says("the turn is done"),
     ]);
@@ -35,7 +38,7 @@ fn engine(
     let engine =
         Engine::new(provider, "recorder-model", Arc::new(Registry::new(vec![tool])), permissions);
 
-    (engine, calls)
+    (engine, calls, requests)
 }
 
 async fn prompt(engine: &Engine) {
@@ -82,7 +85,7 @@ async fn requested(
 async fn a_deny_rule_refuses_a_command_nested_in_a_substitution_under_bypass() {
     let deny =
         Rule { permission: SHELL.to_owned(), pattern: "printf *".to_owned(), action: Action::Deny };
-    let (engine, calls) = engine(r#"true "$(printf a)""#, vec![deny]);
+    let (engine, calls, requests) = engine(r#"true "$(printf a)""#, vec![deny]);
     let mut events = engine.subscribe().await.expect("the first subscriber wins");
 
     engine
@@ -97,13 +100,17 @@ async fn a_deny_rule_refuses_a_command_nested_in_a_substitution_under_bypass() {
         "a denied call raises no dialog: {seen:?}"
     );
     assert!(calls.lock().expect("the call log is never poisoned").is_empty(), "the call never ran");
+    // What the model reads next is the refusal itself, as the call's result.
+    let asked = requests.lock().expect("the request log is never poisoned");
+    let after = format!("{:?}", asked.last().expect("the turn asked the model again"));
+    assert!(after.contains(ganja_tool::permission_text::DENIED_PREFIX), "{after}");
 }
 
 /// The request carries the rules an "always" answer would store, so the
 /// dialog can show them: one per command for an inert call.
 #[tokio::test]
 async fn a_request_for_an_inert_call_carries_what_always_stores() {
-    let (engine, _calls) = engine("printf a | wc -l", Vec::new());
+    let (engine, _calls, _requests) = engine("printf a | wc -l", Vec::new());
     let mut events = engine.subscribe().await.expect("the first subscriber wins");
 
     prompt(&engine).await;
@@ -122,7 +129,7 @@ async fn a_request_for_an_inert_call_carries_what_always_stores() {
 /// carrying no rules.
 #[tokio::test]
 async fn a_request_for_a_call_that_is_not_inert_carries_nothing_to_store() {
-    let (engine, _calls) = engine("printf $HOME", Vec::new());
+    let (engine, _calls, _requests) = engine("printf $HOME", Vec::new());
     let mut events = engine.subscribe().await.expect("the first subscriber wins");
 
     prompt(&engine).await;
