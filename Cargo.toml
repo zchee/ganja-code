@@ -390,6 +390,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Verify the issued router certificate's key, SPIFFE URI and lifetime.
 x509-parser = { version = "0.18.1", default-features = false }
+# Canonical paths can still differ for hard links to the same checkout config.
+same-file = "1.0.6"
 schemars = "1.2.3"
 # Key material is held in `SecretString` so that it is wiped on drop and cannot
 # reach a `Debug` rendering; `serde` is what lets `auth.json` decode into one.
