@@ -3098,6 +3098,14 @@ impl Config {
             }
             true
         });
+        for (name, agent) in &mut other.agent {
+            for rule in std::mem::take(&mut agent.permission).rules() {
+                if !std::sync::Arc::make_mut(&mut self.project_layer).insert(Some(name), path, rule)
+                {
+                    disabled(&format!("agent.{name}.permission"));
+                }
+            }
+        }
         for rule in std::mem::take(&mut other.permission).rules() {
             if !std::sync::Arc::make_mut(&mut self.project_layer).insert(None, path, rule) {
                 disabled("permission");

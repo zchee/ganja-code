@@ -48,6 +48,37 @@ fn a_project_file_cannot_allow_a_tool_unasked() {
 }
 
 #[test]
+fn a_project_agent_table_cannot_allow_a_tool_unasked() {
+    let path = Path::new("ganja.toml");
+    let mut config = Config::default();
+    let project = parse("[agent.helper.permission]\nbash = 'allow'").expect("project agent parses");
+    config.merge_project(project, path).expect("valid project config");
+    assert!(config.agent["helper"].permission.rules().is_empty());
+    assert!(
+        config
+            .disabled_project_entries
+            .contains(&(path.to_owned(), "agent.helper.permission".into()))
+    );
+}
+
+#[test]
+fn a_project_agent_table_restricts_only_its_named_agent() {
+    let path = Path::new("ganja.toml");
+    let mut config = Config::default();
+    let project = parse("[agent.helper.permission]\nread = 'deny'").expect("project agent parses");
+    config.merge_project(project, path).expect("valid project config");
+    let mut parent = Permissions::default();
+    parent.set_project_layer(config.project_layer.clone(), "build");
+    let args = serde_json::json!({"filePath":"example"});
+    assert_eq!(parent.derive_subagent("helper", vec![]).gate("read", &args).action, Decision::Deny);
+    assert_eq!(
+        parent.derive_subagent("general", vec![]).gate("read", &args).action,
+        Decision::Allow
+    );
+    assert!(config.agent["helper"].permission.rules().is_empty());
+}
+
+#[test]
 fn a_project_command_key_in_the_plugin_namespace_is_refused() {
     let path = Path::new("ganja.toml");
     let project = parse("[command.'p:x']\ntemplate = 'project'").expect("project command parses");
