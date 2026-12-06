@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use ganja_client::{Bootstrap, BootstrapAuthor, BootstrapOutcome, Prompt};
-use ganja_protocol::{Event, FinishReason};
+use ganja_protocol::{Event, FinishReason, PermissionReply};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use worker_git::{Checkout, GitOptions, Stage, prepare};
@@ -972,6 +972,44 @@ async fn the_served_worker_does_not_inherit_host_config_overrides() {
     server.close().await;
 }
 
+/// Runs a scripted turn to its end, answering "once" the one permission
+/// request it raises.
+///
+/// The worker's template config allows bash outright, but the scripted
+/// command reads the environment through expansions, so it is not inert and
+/// a served worker asks about it whatever rule would allow it. The request
+/// must be for that bash command and carry nothing an "always" would store;
+/// any other request fails the test.
+async fn finish_turn_answering_once<E: std::fmt::Debug>(
+    client: &ganja_client::Client,
+    events: &mut (impl futures::Stream<Item = Result<Event, E>> + Unpin),
+    command: &str,
+) {
+    let mut answered = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.next().await.expect("stream open").expect("event") {
+                Event::PermissionRequested { id, tool, args, learned, .. } => {
+                    assert!(!answered, "the turn asks once");
+                    assert_eq!(tool, "bash");
+                    assert_eq!(args["command"], command);
+                    assert!(learned.is_empty(), "nothing would be remembered: {learned:?}");
+                    client
+                        .reply_permission(&id, PermissionReply::Once)
+                        .await
+                        .expect("the reply reaches the worker");
+                    answered = true;
+                }
+                Event::MessageFinished { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("scripted turn finishes");
+    assert!(answered, "the call that is not inert asked");
+}
+
 #[tokio::test]
 async fn the_served_worker_loads_template_config_and_runs_its_scripted_provider() {
     let server = GitServer::start(false).await;
@@ -1037,18 +1075,7 @@ async fn the_served_worker_loads_template_config_and_runs_its_scripted_provider(
         .prompt(&health.session_id, &Prompt::new("check template environment"))
         .await
         .expect("prompt");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if matches!(
-                events.next().await.expect("stream open").expect("event"),
-                Event::MessageFinished { .. }
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("scripted turn finishes");
+    finish_turn_answering_once(&worker.client, &mut events, command).await;
     assert_eq!(
         std::fs::read_to_string(worker.work.join("environment.txt"))
             .expect("script ran with clean environment"),
@@ -1127,18 +1154,7 @@ async fn the_served_workers_tools_keep_the_git_policy_and_ca_paths() {
         .prompt(&health.session_id, &Prompt::new("check git environment"))
         .await
         .expect("prompt");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if matches!(
-                events.next().await.expect("stream open").expect("event"),
-                Event::MessageFinished { .. }
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("scripted turn finishes");
+    finish_turn_answering_once(&worker.client, &mut events, command).await;
     assert_eq!(
         std::fs::read_to_string(worker.work.join("git-environment.txt")).expect("git tool output"),
         format!("{}\n{}\nworker-git-policy\n", gitconfig.display(), ca.display()),
