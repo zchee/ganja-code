@@ -1709,6 +1709,20 @@ fn a_fresh_app_wants_its_first_frame() {
     assert!(app.until_next_frame() <= FRAME);
 }
 
+#[test]
+fn a_member_queues_the_request_for_its_lead_with_its_attribution() {
+    let membership = crate::member::membership(Path::new("/nowhere"), None);
+    let mut app = app().with_member(crate::member::Inbox::new(membership));
+    let mut expected = serde_json::to_value(permission_event("perm_1")).expect("event JSON");
+    expected["asker"] = serde_json::json!("ganja.toml");
+    expected["learned"] = serde_json::json!([{"permission": "shell", "pattern": "cargo test"}]);
+
+    app.handle_core(serde_json::from_value(expected.clone()).expect("permission request"));
+
+    let queued = serde_json::to_value(&app.member_asks).expect("queued permission requests");
+    assert_eq!(queued, serde_json::json!([expected]));
+}
+
 fn permission_event(id: &str) -> CoreEvent {
     CoreEvent::PermissionRequested {
         session_id: session(),
