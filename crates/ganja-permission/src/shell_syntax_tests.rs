@@ -38,3 +38,51 @@ fn only_shell_blanks_may_separate_leaf_tokens() {
     }
     assert!(super::ShellView::parse("  first\tsecond\n").inspectable);
 }
+
+#[test]
+fn each_simple_command_retains_its_complete_source_span() {
+    let view = super::ShellView::parse("first 'α' | second 2>&1; > output");
+    let actual: Vec<_> = view.commands.iter().map(|c| (c.text, c.name)).collect();
+    assert_eq!(
+        actual,
+        [("first 'α'", Some("first")), ("second 2>&1", Some("second")), ("> output", None)]
+    );
+}
+
+#[test]
+fn simple_commands_keep_their_own_source_and_name() {
+    type Case<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+    let cases: &[Case<'_>] = &[
+        ("first && second 2>&1", &[("first", Some("first")), ("second 2>&1", Some("second"))]),
+        ("first; second 2>&1", &[("first", Some("first")), ("second 2>&1", Some("second"))]),
+        ("first 2>&1 | second", &[("first 2>&1", Some("first")), ("second", Some("second"))]),
+        (
+            "first | second 2>&1 > out",
+            &[("first", Some("first")), ("second 2>&1 > out", Some("second"))],
+        ),
+        (
+            "first && second | third 2>&1",
+            &[("first", Some("first")), ("second", Some("second")), ("third 2>&1", Some("third"))],
+        ),
+        ("2>/dev/null first a", &[("2>/dev/null first a", Some("first"))]),
+        ("> out | second", &[("> out", None), ("second", Some("second"))]),
+        ("(first) > out", &[("first", Some("first"))]),
+        ("{ first; } > out", &[("first", Some("first"))]),
+        ("first | (second)", &[("first", Some("first")), ("second", Some("second"))]),
+        ("first > out extra", &[("first > out extra", Some("first"))]),
+        (
+            "first <<EOF | second\nliteral\nEOF\n",
+            &[("first <<EOF", Some("first")), ("second", Some("second"))],
+        ),
+        (
+            "export A=b; unset A; [ -n x ]",
+            &[("export A=b", Some("export")), ("unset A", Some("unset")), ("[ -n x ]", Some("["))],
+        ),
+        ("A=b; first", &[("A=b", None), ("first", Some("first"))]),
+    ];
+    for (source, expected) in cases {
+        let view = super::ShellView::parse(source);
+        let actual: Vec<_> = view.commands.iter().map(|cmd| (cmd.text, cmd.name)).collect();
+        assert_eq!(&actual, expected, "{source:?}");
+    }
+}

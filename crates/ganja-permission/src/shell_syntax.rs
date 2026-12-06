@@ -1,5 +1,7 @@
 //! Shell syntax used to describe the commands in a permission request.
 
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Parser, Tree};
 
 #[derive(Debug)]
@@ -21,9 +23,26 @@ impl<'a> ShellView<'a> {
         let root = tree.root_node();
         view.inspectable =
             !root.has_error() && only_shell_blanks_between_tokens(source.as_bytes(), root);
+        // A redirect may be a sibling of an entire list rather than a child of
+        // its last command. Byte offsets distinguish adjacency from punctuation.
+        let mut endings = HashMap::<usize, (usize, usize)>::new();
         let mut cursor = root.walk();
         loop {
             let node = cursor.node();
+            if matches!(node.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect")
+                && node.parent().is_some_and(|p| {
+                    p.kind() == "redirected_statement" && p.child_by_field_name("body").is_some()
+                })
+            {
+                let before = source[..node.start_byte()].trim_end_matches([' ', '\t']).len();
+                if let Some((index, start)) = endings.remove(&before) {
+                    let end = redirect_end(node);
+                    view.commands[index].text = &source[start..end];
+                    endings.insert(end, (index, start));
+                } else {
+                    view.inspectable = false;
+                }
+            }
             let name = match node.kind() {
                 "command" => Some(node.child_by_field_name("name")),
                 "declaration_command" | "unset_command" | "test_command" => Some(node.child(0)),
@@ -46,6 +65,7 @@ impl<'a> ShellView<'a> {
                 _ => None,
             };
             if let Some(name) = name {
+                endings.insert(node.end_byte(), (view.commands.len(), node.start_byte()));
                 view.commands.push(ShellCommand {
                     text: &source[node.byte_range()],
                     name: name.map(|n| &source[n.byte_range()]),
@@ -61,6 +81,27 @@ impl<'a> ShellView<'a> {
             }
         }
     }
+}
+
+fn redirect_end(node: Node<'_>) -> usize {
+    if node.kind() != "heredoc_redirect" {
+        return node.end_byte();
+    }
+    // The delimiter and trailing arguments are on the command line. The body
+    // and any following pipeline stage belong to neither the name nor its text.
+    let mut cursor = node.walk();
+    let mut end = node.start_byte();
+    if cursor.goto_first_child() {
+        loop {
+            if cursor.node().kind() == "heredoc_start" || cursor.field_name() == Some("argument") {
+                end = cursor.node().end_byte();
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    end
 }
 
 fn syntax_tree(source: &str) -> Option<Tree> {
