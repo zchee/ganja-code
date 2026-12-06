@@ -2107,6 +2107,12 @@ impl team::Postbox for Postbox {
     }
 
     async fn deliver(&self, to: Address, body: Body) -> Result<Sent, Undelivered> {
+        match &body {
+            Body::Text { text, .. } => crate::teammate::postbox::check_message(text)?,
+            Body::Frame(document) => {
+                crate::teammate::postbox::check_message(&document.to_string())?
+            }
+        }
         let name = match to {
             Address::Local(name) => name,
             // Validated by the tool, and delivered over the other session's own

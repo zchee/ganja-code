@@ -303,6 +303,8 @@ enum Refused {
     Whitespace,
     /// Rung 6: the structured form, addressed to a socket.
     StructuredOverSocket,
+    /// A decision only the person can send through the harness.
+    ConsentFrame { kind: &'static str },
     /// Rung 7: plain text parsing to one of §5.1's ten agent-sendable frames.
     ProtocolFrame {
         /// The frame the text read as.
@@ -334,6 +336,7 @@ impl Refused {
     #[must_use]
     fn sentence(self, to: &str, lead: Option<&str>) -> String {
         match self {
+            Self::ConsentFrame { kind } => crate::team::consent_frame_refusal(kind),
             Self::NoTeam => NO_TEAM.to_owned(),
             Self::Broadcast => BROADCAST.to_owned(),
             Self::UnsupportedScheme { scheme } => format!("{UNSUPPORTED_SCHEME} {scheme}"),
@@ -549,6 +552,7 @@ fn validate(
             // rung 6 has nothing to say on this branch.
             match postbox.classify(&text) {
                 Reserved::No => {}
+                Reserved::Consent { kind } => return Err(Refused::ConsentFrame { kind }),
                 Reserved::AgentSendable { kind } => return Err(Refused::ProtocolFrame { kind }),
                 Reserved::HarnessOnly { kind } => return Err(Refused::LifecycleFrame { kind }),
             }
@@ -569,6 +573,7 @@ fn validate(
             // list of frame names is kept here.
             let document = serde_json::Value::Object(frame);
             let kind = match postbox.classify(&document.to_string()) {
+                Reserved::Consent { kind } => return Err(Refused::ConsentFrame { kind }),
                 Reserved::No => return Err(Refused::StructuredNotAFrame),
                 // D499's second clause, decided before the recipient is even
                 // looked at: this is what "regardless of recipient" means.

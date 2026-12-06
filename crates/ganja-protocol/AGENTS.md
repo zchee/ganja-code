@@ -41,6 +41,8 @@ cargo depgate check --config depgate.toml     # the leaf and direct rules, from 
 - **The `reasoning` tag prefix (`REASONING_TAG`) is a contract.** A new reasoning variant keeps the prefix; a reader that cannot decode such a part keeps the message and substitutes a stateless `PartBody::Reasoning` (the reader is `crates/ganja-storage/src/storage.rs`).
 - **`LeadFrame` has no serde derives, no `From` and no `Deref`.** `LeadFrame::parse` is its only constructor, because a `Deserialize` impl would be a second constructor that never checked the sender.
 - `Event::PermissionRequested.learned` lists the permission and pattern pairs an “always” reply would store. An empty list offers no persistent approval. `asker` is optional display text identifying the source file, not an identity a client may use to grant permission. Absent fields decode as an empty list and `None`; the reply still carries only the request id and answer.
+- `Frame::outbound_kind` reports the reserved wire kind and whether the message carries a permission decision. A plan approval carries a decision when its top-level `permissionMode` field is present, regardless of value. `reserved_kind` and the wire kind lists are unchanged.
+- `PermissionMode::is_loosened_by` compares the current and requested modes. `RequestedMode` carries the sender and target for a local decision; it is not itself an approval.
 - `PermissionResponse` fields are private; build one with `PermissionResponse::success` or `PermissionResponse::error`, and check a decoded one with `PermissionResponse::is_consistent`.
 - `Command::SetDeadline { until }` is a Unix-epoch timestamp in milliseconds, the same unit as `MessageTime`. No event answers it; what a deadline means lives in the engine.
 

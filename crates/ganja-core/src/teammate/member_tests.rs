@@ -106,6 +106,20 @@ async fn a_member_can_reach_its_lead_before_the_team_file_exists() {
     assert_eq!(held[0].summary.as_deref(), Some("parser"));
 }
 
+#[tokio::test]
+async fn the_member_postbox_refuses_a_consent_frame() {
+    let team = Team::new();
+    team.write_file(&["worker", "reviewer"]);
+    let postbox = team.postbox("worker");
+    let frame = json!({"type":"permission_response"});
+    let before = team.held("reviewer");
+    for body in [Body::Text { text: frame.to_string(), summary: None }, Body::Frame(frame)] {
+        let result = postbox.deliver(Address::Local("reviewer".to_owned()), body).await;
+        assert_eq!(result, Err(Undelivered::ConsentFrame { kind: "permission_response" }));
+        assert_eq!(team.held("reviewer"), before);
+    }
+}
+
 /// The roster is the file's, minus the reader, and a peer the file names
 /// is reachable while one it does not is unknown.
 #[tokio::test]

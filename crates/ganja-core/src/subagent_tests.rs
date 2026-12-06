@@ -839,6 +839,31 @@ async fn a_delivered_message_carries_the_name_the_postbox_was_built_with() {
     assert_eq!(message.summary.as_deref(), Some("the build"));
 }
 
+#[tokio::test]
+async fn a_lead_shutdown_request_still_reaches_the_member() {
+    let team = Team::new().await;
+    let teammates = Teammates::new(Arc::clone(&team.registry), Backends::new());
+    teammates.ask_shutdown("worker").await.expect("the shutdown is delivered");
+    let inbox = team.inbox("worker");
+    assert!(inbox.iter().any(|message| message.from == "team-lead"
+        && matches!(message.frame(), Some(ganja_protocol::team::Frame::ShutdownRequest(_)))));
+}
+
+#[tokio::test]
+async fn a_lead_postbox_checks_the_body_before_selecting_a_transport() {
+    let team = Team::new().await;
+    let lead = Postbox::lead(&team.registry, None);
+    let postbox: &dyn team::Postbox = &lead;
+    let text = serde_json::json!({"type":"team_permission_update"}).to_string();
+    let result = postbox
+        .deliver(
+            Address::Uds { path: team.session_socket_path("01234567") },
+            Body::Text { text, summary: None },
+        )
+        .await;
+    assert_eq!(result, Err(Undelivered::ConsentFrame { kind: "team_permission_update" }));
+}
+
 /// Names are matched the way the team made them unique, and what comes
 /// back is the team's spelling rather than the caller's.
 #[tokio::test]

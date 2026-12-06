@@ -61,10 +61,21 @@ pub(crate) const NO_SOCKET: &str = "A message to another session travels over th
 /// there is no list of frame names anywhere on the tool's side to fall out of
 /// step with it.
 pub(crate) fn classify_reserved(text: &str) -> Reserved {
-    match Frame::reserved_kind(text) {
+    match Frame::outbound_kind(text) {
         None => Reserved::No,
-        Some(kind) if Frame::is_agent_sendable_kind(kind) => Reserved::AgentSendable { kind },
-        Some(kind) => Reserved::HarnessOnly { kind },
+        Some((kind, true)) => Reserved::Consent { kind },
+        Some((kind, false)) if Frame::is_agent_sendable_kind(kind) => {
+            Reserved::AgentSendable { kind }
+        }
+        Some((kind, false)) => Reserved::HarnessOnly { kind },
+    }
+}
+
+/// Permission decisions travel through a harness writer, never a message postbox.
+pub(crate) fn check_message(text: &str) -> Result<(), Undelivered> {
+    match classify_reserved(text) {
+        Reserved::Consent { kind } => Err(Undelivered::ConsentFrame { kind }),
+        _ => Ok(()),
     }
 }
 
@@ -111,6 +122,8 @@ pub(crate) async fn write_to_peer(
         // spelling of one document.
         Body::Frame(document) => (document.to_string(), None),
     };
+    // A person's consent uses the harness writer, never this message writer.
+    check_message(&text)?;
     let mut message = MailboxMessage::new(sender, text, record::now_iso8601());
     message.summary = summary;
     // Before the write, off the very message it stamps: `mailbox::write`
