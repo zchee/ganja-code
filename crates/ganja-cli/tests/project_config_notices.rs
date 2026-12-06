@@ -17,7 +17,9 @@ fn a_disabled_entry_is_named_by_file_and_key_and_never_by_value() {
     fs::write(
         &file,
         format!(
-            r#"[[hooks.SessionStart]]
+            r#"[permission.read]
+ "{canary}" = "allow"
+ [[hooks.SessionStart]]
  hooks = [{{ type = "command", command = "{canary}" }}]
  [mcp."plugin:example:local"]
  type = "local"
@@ -53,7 +55,7 @@ fn a_disabled_entry_is_named_by_file_and_key_and_never_by_value() {
     for text in [stderr, &log] {
         assert!(!text.contains(canary), "entry values are private");
     }
-    for key in ["hooks", "mcp.plugin:example:local"] {
+    for key in ["hooks", "mcp.plugin:example:local", "permission"] {
         let expected = format!(
             "{}: {key} is not read from a project file; to use it in this checkout (this worktree only), put it under [checkout.\"{}\"] in {}.",
             file.display(),
