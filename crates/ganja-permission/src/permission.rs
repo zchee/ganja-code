@@ -1032,7 +1032,7 @@ impl Permissions {
         // question the caller's computation was about.
         let located = directories
             .iter()
-            .map(|directory| self.decide(EXTERNAL_DIRECTORY, &covering(directory), None))
+            .map(|directory| self.decide(EXTERNAL_DIRECTORY, &covering(directory), &[], None))
             .max()
             .unwrap_or(Decision::Allow);
 
@@ -1041,11 +1041,18 @@ impl Permissions {
         // relative path the scan above could not place, because a move before
         // it left the directory it resolves from unknown.
         let opaque = unplaced || view.as_ref().is_some_and(|view| !view.inspectable);
-        let patterns = match &view {
-            Some(view) => commands(view).into_iter().map(str::to_owned).collect(),
-            None => self.patterns(tool, args),
+        // Each command's text, beside the other spellings of it that only a
+        // refusing rule is consulted on.
+        let judged: Vec<(String, Vec<String>)> = match &view {
+            Some(view) => commands(view)
+                .into_iter()
+                .map(|(text, readings)| (text.to_owned(), readings))
+                .collect(),
+            None => self.patterns(tool, args).into_iter().map(|p| (p, Vec::new())).collect(),
         };
-        let readings = view.as_ref().map(restrictive_readings).unwrap_or_default();
+        let patterns: Vec<&str> = judged.iter().map(|(text, _)| text.as_str()).collect();
+        let readings: Vec<&str> =
+            judged.iter().flat_map(|(_, readings)| readings).map(String::as_str).collect();
 
         // Nothing to judge means the call is nothing but directory moves,
         // which [`moves_only`] has already proven cannot run anything else.
@@ -1056,14 +1063,9 @@ impl Permissions {
         // Upstream asks unless every pattern the call produces is allowed, so
         // one unfamiliar command in a chain is enough to stop the whole chain
         // — and one denied command refuses it, whatever the rest said.
-        //
-        // The readings after quote removal and behind a wrapper are consulted
-        // for refusals only: over-matching there can only stop a call, and
-        // sending them through the defaults would ask about every call.
-        let asked = patterns
+        let asked = judged
             .iter()
-            .map(|pattern| self.decide(tool, pattern, unmatched))
-            .chain(readings.iter().filter_map(|reading| self.refuses(tool, reading)))
+            .map(|(text, readings)| self.decide(tool, text, readings, unmatched))
             .max()
             .unwrap_or(Decision::Allow);
         // After the empty-patterns default, so a call whose parse found no
@@ -1392,11 +1394,27 @@ impl Permissions {
 
     /// What the rules say about one pattern, or — when they say nothing —
     /// what the caller handed in, or the static defaults beneath that.
-    fn decide(&self, tool: &str, pattern: &str, unmatched: Option<Decision>) -> Decision {
-        let matched = self
-            .ordered()
-            .rev()
-            .find(|rule| matches(tool, &rule.permission) && matches(pattern, &rule.pattern));
+    ///
+    /// `readings` are other spellings of the same command (see [`commands`]).
+    /// A rule that asks or refuses is consulted on them as well as on
+    /// `pattern`, at its own place in the order, so a later rule allowing the
+    /// command's text still outranks it and an earlier one does not. A
+    /// reading never earns an allow or a default of its own: over-matching
+    /// there can only stop a call, and sending readings through the defaults
+    /// would ask about every call.
+    fn decide(
+        &self,
+        tool: &str,
+        pattern: &str,
+        readings: &[String],
+        unmatched: Option<Decision>,
+    ) -> Decision {
+        let matched = self.ordered().rev().find(|rule| {
+            matches(tool, &rule.permission)
+                && (matches(pattern, &rule.pattern)
+                    || (rule.action.decision() > Decision::Allow
+                        && readings.iter().any(|reading| matches(reading, &rule.pattern))))
+        });
 
         match (matched, unmatched) {
             (Some(rule), _) => rule.action.decision(),
@@ -1410,19 +1428,6 @@ impl Permissions {
             (None, None) if tool.starts_with(MCP_PREFIX) => Decision::Ask,
             (None, None) => Decision::Allow,
         }
-    }
-
-    /// What a rule that matches `reading` says, when it asks or refuses.
-    ///
-    /// [`None`] where no rule matches or the matching one allows: a reading
-    /// is another spelling of a command already judged by its text, so it
-    /// may only add a refusal, never an answer of its own or a default.
-    fn refuses(&self, tool: &str, reading: &str) -> Option<Decision> {
-        self.ordered()
-            .rev()
-            .find(|rule| matches(tool, &rule.permission) && matches(reading, &rule.pattern))
-            .map(|rule| rule.action.decision())
-            .filter(|decision| *decision > Decision::Allow)
     }
 }
 
@@ -1819,24 +1824,26 @@ fn always_rules(tool: &str, view: Option<&ShellView<'_>>) -> Vec<Rule> {
 /// The path scan reads every command, moves included
 /// ([`Permissions::outside_dirs`]): a move is what decides where the commands
 /// after it work.
-fn commands<'a>(view: &ShellView<'a>) -> Vec<&'a str> {
-    view.commands.iter().map(|command| command.text).filter(|text| !moves_only(text)).collect()
-}
-
-/// The other spellings of a parsed call's commands, for refusing rules only.
 ///
-/// Each command's words after quote removal, joined by single spaces — both
+/// Beside each text are the other spellings of that command, for refusing
+/// rules only: its words after quote removal joined by single spaces — both
 /// readings where the two shells read a word differently — and, behind a
 /// wrapper, every suffix that starts at the command it runs. None of these
 /// may allow anything or be remembered: they only let a deny or an ask rule
 /// written against a plain name reach the spellings that run it.
-fn restrictive_readings(view: &ShellView<'_>) -> Vec<String> {
+fn commands<'a>(view: &ShellView<'a>) -> Vec<(&'a str, Vec<String>)> {
     view.commands
         .iter()
         .filter(|command| !moves_only(command.text))
-        .flat_map(|command| command.deny_word_candidates().chain(command.wrapper_suffixes()))
-        .filter(|words| !words.is_empty())
-        .map(|words| words.join(" "))
+        .map(|command| {
+            let readings = command
+                .deny_word_candidates()
+                .chain(command.wrapper_suffixes())
+                .filter(|words| !words.is_empty())
+                .map(|words| words.join(" "))
+                .collect();
+            (command.text, readings)
+        })
         .collect()
 }
 

@@ -1907,7 +1907,7 @@ fn inert_commands_keep_the_texts_and_names_they_had() {
     ] {
         let view = crate::shell_syntax::ShellView::parse(command);
         assert!(view.inspectable, "{command} is inert");
-        let judged = super::commands(&view);
+        let judged: Vec<&str> = super::commands(&view).into_iter().map(|(text, _)| text).collect();
         assert_eq!(judged, texts, "the texts judged for {command}");
         let named: Vec<String> = judged.iter().map(|text| name_of(text)).collect();
         assert_eq!(named, names, "the names remembered for {command}");
@@ -2177,4 +2177,18 @@ fn an_absolute_or_climbing_argument_of_any_verb_is_gated() {
 
     let climbing = permissions.gate("shell", &shell("grep x ../notes"));
     assert_eq!(climbing.directories, [parent]);
+}
+
+/// The other spellings of a command take their place in the rules' order
+/// like its text does: an allow written for the whole command after a
+/// blanket deny still allows it, and a deny after a blanket allow still
+/// reaches a quoted spelling.
+#[test]
+fn readings_keep_the_order_the_rules_were_written_in() {
+    let allow_list = shell_rules(&[("*", Action::Deny), ("printf 'a b' >> notes", Action::Allow)]);
+    assert_eq!(allow_list.gate("shell", &shell("printf 'a b' >> notes")).action, Decision::Allow);
+    assert_eq!(allow_list.gate("shell", &shell("printf 'a c' >> notes")).action, Decision::Deny);
+
+    let deny_list = shell_rules(&[("*", Action::Allow), ("printf *", Action::Deny)]);
+    assert_eq!(deny_list.gate("shell", &shell("'printf' a")).action, Decision::Deny);
 }
