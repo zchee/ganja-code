@@ -25,7 +25,7 @@ use served_child::{DEADLINE, Reaped};
 /// A real `ganja serve` child, listening on a port the kernel picked.
 struct Served {
     child: Reaped,
-    port: u16,
+    address: std::net::SocketAddr,
     _data: TempDir,
     _config: TempDir,
 }
@@ -40,31 +40,33 @@ impl Served {
     /// unsecured warning read below is only worth reading if nothing on this
     /// machine could have secured it.
     fn in_project(project: &Path) -> Self {
+        Self::on(project, "127.0.0.1", 0)
+    }
+
+    fn on(project: &Path, host: &str, port: u16) -> Self {
         let data = temporary();
         let config = temporary();
-
-        let mut child = served_child::spawn(
+        let mut command = served_child::serve_command(
             project,
             data.path(),
             config.path(),
             config.path(),
             &project.join("script.json"),
         );
-
+        command.args(["--hostname", host, "--port", &port.to_string()]);
+        let mut child = Reaped::new(command.spawn().expect("start test server"));
         let line = child.announcement("the server's address line");
-        let line = line.trim();
-        assert!(
-            line.starts_with("ganja server listening on http://127.0.0.1:"),
-            "upstream's address line under this build's name: {line:?}"
-        );
-        let port = line
-            .rsplit(':')
-            .next()
-            .expect("the line ends with the port")
+        let address: std::net::SocketAddr = line
+            .trim()
+            .strip_prefix("ganja server listening on http://")
+            .expect("announced HTTP listener")
             .parse()
-            .expect("the port is a number");
-
-        Self { child, port, _data: data, _config: config }
+            .expect("bound socket address");
+        assert_eq!(address.ip(), host.parse::<std::net::IpAddr>().expect("test IP"));
+        if port != 0 {
+            assert_eq!(address.port(), port);
+        }
+        Self { child, address, _data: data, _config: config }
     }
 
     /// One `ganja run --attach` against this server, answering its stdout.
@@ -80,7 +82,7 @@ impl Served {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ganja"));
         command
-            .args(["run", "--attach", &format!("http://127.0.0.1:{}", self.port)])
+            .args(["run", "--attach", &format!("http://{}", self.address)])
             .args(arguments)
             .current_dir(elsewhere.path())
             .env("XDG_DATA_HOME", data.path())
@@ -136,6 +138,68 @@ fn one_word() -> serde_json::Value {
 }
 
 #[test]
+fn a_non_loopback_serve_without_a_password_is_still_refused() {
+    let project = temporary();
+    let data = temporary();
+    let config = temporary();
+    let mut command = served_child::serve_command(
+        project.path(),
+        data.path(),
+        config.path(),
+        config.path(),
+        &project.path().join("script.json"),
+    );
+    command.args(["--hostname", "0.0.0.0", "--port", "0"]);
+    let mut child = Reaped::new(command.spawn().expect("start CLI"));
+    assert!(!child.wait_for_exit("credential refusal").success());
+    let message = child.diagnostics();
+    assert!(
+        message.contains("GANJA_SERVER_PASSWORD") && message.contains("long random"),
+        "{message}"
+    );
+    assert!(!message.contains("Server credential file:"));
+}
+
+#[test]
+fn serve_refuses_a_runtime_directory_it_does_not_own() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = temporary();
+    let directory = parent.path().join("runtime");
+    std::fs::create_dir(&directory).expect("create fixture directory");
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777))
+        .expect("set fixture mode independently of the umask");
+    let refused = ganja_tool::socket::prepare_directory(&directory);
+    assert!(refused.is_err(), "the existing directory is not private");
+    assert_eq!(std::fs::read_dir(&directory).expect("read fixture").count(), 0);
+}
+
+#[test]
+fn serve_without_a_password_writes_a_private_token_and_attach_reads_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = temporary();
+    std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
+    let mut served = Served::in_project(project.path());
+    let directory = ganja_tool::socket::directory();
+    let path = directory.join(format!("serve-127.0.0.1-{}.token", served.address.port()));
+    assert_eq!(
+        std::fs::metadata(&directory).expect("runtime directory").permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&path).expect("token file").permissions().mode() & 0o777,
+        0o600
+    );
+    let token = std::fs::read_to_string(&path).expect("read this server's token");
+    assert!(!token.trim().is_empty());
+    assert!(served.attached_run(&["hi"]).contains("script-finished-zarquon"));
+    let stderr = served.stop();
+    assert!(stderr.contains(path.to_str().expect("runtime path is ASCII")));
+    assert!(!stderr.contains(token.trim()), "the value must not reach stderr");
+}
+
+#[test]
 fn serve_comes_up_answers_health_and_dies_cleanly_on_sigterm() {
     let project = temporary();
     std::fs::write(project.path().join("script.json"), one_word().to_string())
@@ -143,25 +207,17 @@ fn serve_comes_up_answers_health_and_dies_cleanly_on_sigterm() {
     let served = Served::in_project(project.path());
 
     // The reported address answers: one raw HTTP request, closed after.
-    let mut socket =
-        TcpStream::connect(("127.0.0.1", served.port)).expect("the reported address accepts");
+    let mut socket = TcpStream::connect(("127.0.0.1", served.address.port()))
+        .expect("the reported address accepts");
     socket.set_read_timeout(Some(DEADLINE)).expect("a read timeout installs");
     socket
         .write_all(b"GET /global/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .expect("the request writes");
     let mut answer = String::new();
     socket.read_to_string(&mut answer).expect("the response reads");
-    assert!(answer.starts_with("HTTP/1.1 200"), "health answers 200: {answer:?}");
-    assert!(answer.contains("\"healthy\":true"), "health says so: {answer:?}");
-
-    // A supervisor's SIGTERM ends it cleanly — exit 0, not a kill — and the
-    // diagnostics went to stderr: the unsecured warning names the variable
-    // that would have secured it.
-    let stderr = served.stop();
-    assert!(
-        stderr.contains("GANJA_SERVER_PASSWORD is not set; server is unsecured."),
-        "the unsecured warning is on stderr: {stderr:?}"
-    );
+    assert!(answer.starts_with("HTTP/1.1 401"), "health requires a credential: {answer:?}");
+    assert!(answer.to_ascii_lowercase().contains("www-authenticate: basic"));
+    assert!(served.stop().contains("Server credential file:"));
 }
 
 /// A supervisor may signal the moment it reads the address line, and the
@@ -182,6 +238,78 @@ fn a_sigterm_sent_the_instant_the_address_line_appears_still_exits_cleanly() {
         .expect("the script is writable");
 
     Served::in_project(project.path()).stop();
+}
+
+#[test]
+fn the_token_file_is_removed_on_orderly_exit() {
+    let project = temporary();
+    std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
+    let server = Served::in_project(project.path());
+    let path = ganja_tool::socket::directory()
+        .join(format!("serve-127.0.0.1-{}.token", server.address.port()));
+    let port = server.address.port();
+    let published = path.is_file();
+    server.stop();
+    assert!(published, "the token file must exist when the address is announced");
+    assert!(!path.try_exists().expect("check after shutdown"));
+
+    // A read-only stdout makes the announcement fail after the token is published.
+    let data = temporary();
+    let config = temporary();
+    let mut command = served_child::serve_command(
+        project.path(),
+        data.path(),
+        config.path(),
+        config.path(),
+        &project.path().join("script.json"),
+    );
+    command
+        .args(["--port", &port.to_string()])
+        .stdout(std::fs::File::open("/dev/null").expect("open read-only stdout"));
+    let mut child = Reaped::new(command.spawn().expect("start fixture"));
+    assert!(!child.wait_for_exit("announcement failure").success());
+    let stderr = child.diagnostics();
+    assert!(
+        stderr.contains(path.to_str().expect("ASCII path"))
+            && stderr.contains("failed to write the address line")
+    );
+    assert!(!path.try_exists().expect("check after error"));
+}
+
+#[test]
+fn two_loopback_servers_on_one_port_keep_separate_tokens() {
+    let project = temporary();
+    std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
+    let mut v4 = Served::on(project.path(), "127.0.0.1", 0);
+    let port = v4.address.port();
+    let mut v6 = Served::on(project.path(), "::1", port);
+    let directory = ganja_tool::socket::directory();
+    let first =
+        std::fs::read(directory.join(format!("serve-127.0.0.1-{port}.token"))).expect("IPv4 token");
+    let second =
+        std::fs::read(directory.join(format!("serve-__1-{port}.token"))).expect("IPv6 token");
+    assert!(first != second, "independent launches must not share a token");
+    assert!(v4.attached_run(&["hi"]).contains("script-finished-zarquon"));
+    assert!(v6.attached_run(&["hi"]).contains("script-finished-zarquon"));
+    v4.stop();
+    v6.stop();
+}
+
+#[test]
+fn a_token_file_left_by_a_killed_server_is_replaced_on_the_next_bind() {
+    let project = temporary();
+    std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
+    let first = Served::in_project(project.path());
+    let port = first.address.port();
+    let path = ganja_tool::socket::directory().join(format!("serve-127.0.0.1-{port}.token"));
+    let original = std::fs::read(&path).expect("first launch token");
+    drop(first); // Reaped kills and waits for the child.
+    assert!(path.is_file(), "abrupt exit leaves the file behind");
+    let mut next = Served::on(project.path(), "127.0.0.1", port);
+    assert!(std::fs::read(&path).expect("second launch token") != original, "token did not rotate");
+    assert!(next.attached_run(&["hi"]).contains("script-finished-zarquon"));
+    next.stop();
+    assert!(!path.try_exists().expect("check retired token"));
 }
 
 /// What the prompt offers, a call over the socket can load.

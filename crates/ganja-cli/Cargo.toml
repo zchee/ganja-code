@@ -155,6 +155,8 @@ tokio = { workspace = true, features = ["test-util"] }
 shlex.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+# Per-launch HTTP credentials come from the operating system's random source.
+getrandom.workspace = true
 # Bootstrap cancellation signals every process in git's isolated group.
 libc.workspace = true
 # Only the retained worker listener crosses exec; preserve other descriptor flags.

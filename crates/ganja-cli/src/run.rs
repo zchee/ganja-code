@@ -728,10 +728,10 @@ struct Attached {
 async fn attached(run: Attached) -> Result<()> {
     // The credential the *server* configured, read through the server's own
     // resolver so the two cannot disagree about which variables mean what.
-    let credentials = ganja_serve::Credentials::from_env().map(|configured| {
-        ganja_client::Credentials::new(configured.username, configured.password.expose_secret())
-    });
-    let client = ganja_client::Client::new(&run.address, credentials)?;
+    let configured = crate::serve::attach_credentials(&run.address)?;
+    let credentials =
+        ganja_client::Credentials::new(configured.username, configured.password.expose_secret());
+    let client = ganja_client::Client::new(&run.address, Some(credentials))?;
 
     // Nothing is prompted before something answers: a mistyped address, a
     // server that is not running and a password that is wrong are one sentence

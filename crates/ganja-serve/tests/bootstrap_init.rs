@@ -367,8 +367,7 @@ fn a_retained_init_listener_accepts_connections_after_handoff() {
         stream.write_all(request.as_bytes()).await?;
         retained.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(retained)?;
-        let mut config = support::loopback_config();
-        config.credentials = Some(credentials());
+        let config = support::loopback_config();
         let epoch = config.journal.epoch().to_owned();
         server = Some(ganja_serve::serve_on_tcp(support::engine(), config, listener).await?);
         if server.as_ref().expect("engine server exists").address().tcp() != Some(address) {

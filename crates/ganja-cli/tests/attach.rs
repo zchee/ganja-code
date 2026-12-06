@@ -346,8 +346,8 @@ fn a_turn_over_a_socket_reads_exactly_the_way_the_same_turn_reads_in_process() {
         "an attached run has no provider of its own to announce: {attached_err:?}"
     );
     assert!(
-        served.contains("GANJA_SERVER_PASSWORD is not set"),
-        "the server was the unsecured loopback one: {served:?}"
+        served.contains("Server credential file:"),
+        "the server announces the per-launch credential path"
     );
 }
 

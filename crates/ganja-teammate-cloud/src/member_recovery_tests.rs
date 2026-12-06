@@ -2,7 +2,7 @@ use futures::StreamExt as _;
 use ganja_core::provider::ProviderEvent;
 use ganja_core::{Engine, Storage};
 use ganja_protocol::Command;
-use ganja_serve::{EventJournal, Handle, Listen, ServeConfig};
+use ganja_serve::{EventJournal, Handle, ServeConfig};
 
 use super::*;
 
@@ -99,12 +99,18 @@ impl Running {
         engine.resume(&session).await.expect("resume seeded session");
         let blocker =
             if block { Some(engine.subscribe().await.expect("blocking subscriber")) } else { None };
-        let mut config = ServeConfig::in_directory(fixture._home.path().to_owned());
-        config.listen = Listen::loopback();
+        let mut config = ServeConfig::in_directory(
+            fixture._home.path().to_owned(),
+            ganja_testkit::provisioner::worker_listen("ganja", "test-password"),
+        );
         config.storage = Some(storage.clone());
         let journal = config.journal.clone();
         let server = ganja_serve::serve(engine.clone(), config).await.expect("real serve");
-        let client = Client::new(&format!("http://{}", server.address()), None).expect("client");
+        let client = Client::new(
+            &format!("http://{}", server.address()),
+            Some(ganja_client::Credentials::new("ganja", "test-password")),
+        )
+        .expect("client");
         let source = Arc::new(GapSource {
             inner: ClientSource::new(client.clone(), fixture.member.gate.clone()),
             gap: AtomicBool::new(false),
@@ -125,14 +131,19 @@ impl Running {
     async fn restart(mut self) -> Self {
         self.source.hold().await;
         self.server.shutdown().await.expect("stop old incarnation");
-        let mut config = ServeConfig::in_directory(self.fixture._home.path().to_owned());
-        config.listen = Listen::loopback();
+        let mut config = ServeConfig::in_directory(
+            self.fixture._home.path().to_owned(),
+            ganja_testkit::provisioner::worker_listen("ganja", "test-password"),
+        );
         config.storage = Some(self.storage.clone());
         self.journal = config.journal.clone();
         self.server =
             ganja_serve::serve(self.engine.clone(), config).await.expect("new incarnation");
-        let client =
-            Client::new(&format!("http://{}", self.server.address()), None).expect("client");
+        let client = Client::new(
+            &format!("http://{}", self.server.address()),
+            Some(ganja_client::Credentials::new("ganja", "test-password")),
+        )
+        .expect("client");
         self.source = Arc::new(GapSource {
             inner: ClientSource::new(client.clone(), self.fixture.member.gate.clone()),
             gap: AtomicBool::new(true),

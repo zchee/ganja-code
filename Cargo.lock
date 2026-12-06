@@ -1468,6 +1468,7 @@ dependencies = [
  "ganja-testkit",
  "ganja-tool",
  "ganja-tui",
+ "getrandom 0.4.3",
  "jiff 1.0.3",
  "jsonc-parser",
  "libc",

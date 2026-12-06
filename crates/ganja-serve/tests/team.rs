@@ -25,9 +25,7 @@ use ganja_protocol::PolicySource;
 use ganja_protocol::team::TeamView;
 use ganja_serve::Listen;
 use ganja_testkit::{ScriptedProvider, says};
-use support::{
-    SOCKET_URL, base_url, basic, credentials, loopback_config, socket_client, with_listen,
-};
+use support::{SOCKET_URL, base_url, basic, loopback_config, socket_client, with_listen};
 
 /// The session every team here is led by. A fixed id, so the team's name —
 /// a function of it — is a fixed thing the assertions can spell.
@@ -130,7 +128,7 @@ async fn get_team_answers_identically_on_tcp_and_socket() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
+    let over_tcp = support::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
     assert_eq!(over_tcp.status(), 200);
     let over_tcp = over_tcp.text().await.expect("a body");
 
@@ -174,7 +172,7 @@ async fn post_team_message_is_not_registered_on_tcp() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::Client::new()
+    let over_tcp = support::tcp_client()
         .post(format!("{}/team/team-lead/message", base_url(&tcp)))
         .json(&body)
         .send()
@@ -226,10 +224,8 @@ async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
     let (engine, registry) = led_engine(home.path());
     let path = socket_path(&home, "s.sock");
 
-    let mut tcp_config = loopback_config();
-    tcp_config.credentials = Some(credentials());
-    let mut socket_config = with_listen(Listen::Unix { path: path.clone() });
-    socket_config.credentials = Some(credentials());
+    let tcp_config = loopback_config();
+    let socket_config = with_listen(Listen::Unix { path: path.clone() });
 
     let tcp =
         ganja_serve::serve(Arc::clone(&engine), tcp_config).await.expect("the TCP server comes up");
@@ -377,10 +373,8 @@ async fn the_socket_serves_four_routes_and_tcp_serves_the_rest_behind_its_creden
     let home = ganja_testkit::temp_dir();
     let (engine, _registry) = led_engine(home.path());
     let path = socket_path(&home, "s.sock");
-    let mut tcp_config = loopback_config();
-    tcp_config.credentials = Some(credentials());
-    let mut socket_config = with_listen(Listen::Unix { path: path.clone() });
-    socket_config.credentials = Some(credentials());
+    let tcp_config = loopback_config();
+    let socket_config = with_listen(Listen::Unix { path: path.clone() });
     let tcp =
         ganja_serve::serve(Arc::clone(&engine), tcp_config).await.expect("the TCP server comes up");
     let socket = ganja_serve::serve(Arc::clone(&engine), socket_config)
@@ -564,7 +558,7 @@ async fn a_session_leading_no_team_answers_not_found_on_both_routes() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
+    let over_tcp = support::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
     assert_eq!(over_tcp.status(), 404);
     let client = socket_client(&path);
     let over_socket =
@@ -608,7 +602,7 @@ async fn post_peer_receipt_is_not_registered_on_tcp() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::Client::new()
+    let over_tcp = support::tcp_client()
         .post(format!("{}/peer/receipt", base_url(&tcp)))
         .json(&body)
         .send()

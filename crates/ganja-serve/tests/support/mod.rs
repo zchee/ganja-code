@@ -71,8 +71,7 @@ pub fn engine() -> Arc<Engine> {
 /// parallel suites cannot collide, heartbeating fast.
 pub fn loopback_config() -> ServeConfig {
     let directory = std::env::current_dir().expect("the working directory resolves");
-    let mut config = ServeConfig::in_directory(directory);
-    config.listen = tcp(Some(0));
+    let mut config = ServeConfig::in_directory(directory, tcp(Some(0)));
     config.heartbeat = FAST_HEARTBEAT;
 
     config
@@ -81,7 +80,12 @@ pub fn loopback_config() -> ServeConfig {
 /// A loopback TCP ask on `port` — the shape every suite here but the socket
 /// one binds.
 pub fn tcp(port: Option<u16>) -> Listen {
-    Listen::Tcp { hostname: DEFAULT_HOSTNAME.to_owned(), port }
+    Listen::Tcp {
+        hostname: DEFAULT_HOSTNAME.to_owned(),
+        port,
+        credentials: credentials(),
+        host_check: ganja_serve::HostCheck::Off,
+    }
 }
 
 /// The loopback fixture with its listen swapped for `listen` — the same
