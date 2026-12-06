@@ -2255,3 +2255,34 @@ fn a_project_deny_reaches_a_quoted_spelling() {
         assert_eq!(set.gate("shell", &shell(command)).action, Decision::Deny, "{command}");
     }
 }
+
+/// The stored shell answers a load reports as never applying are handed
+/// back too, so a caller that loads the store before anything takes the
+/// terminal can print them: one line per answer, naming the store and the
+/// pattern, and nothing from the next load of the same store.
+#[test]
+fn unmatchable_answers_are_written_as_one_line_each_once_per_store() {
+    let directory = temporary();
+    write_store(
+        &directory,
+        &json!({
+            "version": VERSION,
+            "rules": [
+                { "permission": "bash", "pattern": "nohup *", "action": "allow" },
+                { "permission": "bash", "pattern": "git status *", "action": "allow" },
+            ],
+        }),
+    );
+
+    let mut first = Vec::new();
+    stored(&directory).write_unmatchable(&mut first).expect("the lines write");
+    let first = String::from_utf8(first).expect("the lines are text");
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines.len(), 1, "{first}");
+    assert!(lines[0].contains("nohup *"), "{first}");
+    assert!(lines[0].contains(&path_of(&directory).display().to_string()), "{first}");
+
+    let mut second = Vec::new();
+    stored(&directory).write_unmatchable(&mut second).expect("the lines write");
+    assert!(second.is_empty(), "{}", String::from_utf8_lossy(&second));
+}

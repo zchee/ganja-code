@@ -131,6 +131,10 @@ const QUARANTINE: &str = "permissions.json.corrupt";
 /// never apply have been reported, so they are reported once.
 const VIEW_REPORTED: &str = "permissions.json.view-reported";
 
+/// What the report of a stored shell answer that never applies says.
+const UNMATCHABLE: &str =
+    "a stored shell answer names a command that now always asks, so it no longer allows anything";
+
 /// The pattern that covers everything, and the only pattern non-shell rules
 /// use.
 const ANY: &str = "*";
@@ -827,6 +831,9 @@ pub struct Permissions {
     /// together with the root above, so there is no set to reason about that
     /// knows one and not the other.
     cwd: Option<PathBuf>,
+    /// The stored shell answers this load reported as never applying, by
+    /// pattern. Only the set the store was loaded into carries them.
+    unmatchable: Vec<String>,
 }
 
 impl Permissions {
@@ -853,6 +860,28 @@ impl Permissions {
         permissions.cwd = Some(resolve(cwd));
 
         permissions
+    }
+
+    /// Writes one line per stored shell answer this load reported as never
+    /// applying, naming the store and the pattern, as the warning does.
+    ///
+    /// For a caller that loads the store before anything takes the
+    /// terminal, where a line on stderr is seen and a log event may not be.
+    /// Writes nothing for a set derived from the loaded one, or when the
+    /// store has reported before.
+    ///
+    /// # Errors
+    ///
+    /// Whatever writing to `out` fails with.
+    pub fn write_unmatchable(&self, out: &mut impl io::Write) -> io::Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        for pattern in &self.unmatchable {
+            writeln!(out, "ganja: {UNMATCHABLE}: {}: {pattern}", store.path.display())?;
+        }
+
+        Ok(())
     }
 
     /// Replaces the rules beneath the stored ones — the agent's ruleset.
@@ -904,6 +933,7 @@ impl Permissions {
             store: self.store.clone(),
             root: self.root.clone(),
             cwd: self.cwd.clone(),
+            unmatchable: Vec::new(),
         }
     }
 
@@ -938,6 +968,7 @@ impl Permissions {
             store: self.store.clone(),
             root: self.root.clone(),
             cwd: self.cwd.clone(),
+            unmatchable: Vec::new(),
         }
     }
 
@@ -1192,9 +1223,10 @@ impl Permissions {
     /// session may write there.
     fn open(path: PathBuf) -> Self {
         let store = Store { path };
+        let mut unmatchable = Vec::new();
         let (rules, store) = match store.read() {
             Ok(document) => {
-                store.report_unmatchable(&document.rules);
+                unmatchable = store.report_unmatchable(&document.rules);
                 (document.rules, Some(store))
             }
             Err(StoreError::Missing) => (Vec::new(), Some(store)),
@@ -1227,7 +1259,7 @@ impl Permissions {
         // Where the project is comes from [`Permissions::load`], which is the
         // only caller that knows: opening a ruleset says nothing about which
         // directory the session was started in.
-        Self { rules, store, ..Self::default() }
+        Self { rules, store, unmatchable, ..Self::default() }
     }
 
     /// Every rule that applies, weakest first — the build's beneath the
@@ -1573,31 +1605,33 @@ impl Store {
     /// whatever rule would allow it. The answer stays stored, so the report is
     /// the only place the person learns it no longer does anything. The
     /// marker beside the store records that the report ran.
-    fn report_unmatchable(&self, rules: &[Rule]) {
+    ///
+    /// Returns the reported patterns, so a caller that loads the store before
+    /// anything takes the terminal can print them too.
+    fn report_unmatchable(&self, rules: &[Rule]) -> Vec<String> {
         let marker = self.path.with_file_name(VIEW_REPORTED);
         if marker.exists() {
-            return;
+            return Vec::new();
         }
-        let mut reported = false;
+        let mut reported = Vec::new();
         for rule in rules.iter().filter(|rule| never_applies(rule)) {
-            tracing::warn!(
-                path = %self.path.display(),
-                pattern = %rule.pattern,
-                "a stored shell answer names a command that now always asks, \
-                 so it no longer allows anything"
-            );
-            reported = true;
+            tracing::warn!(path = %self.path.display(), pattern = %rule.pattern, "{UNMATCHABLE}");
+            reported.push(rule.pattern.clone());
         }
         // Only a store that had something to report gets a marker: no answer
         // stored from here on can be one of these, so a store with none is
         // left as the only file beside it.
-        if reported && let Err(error) = fs::write(&marker, b"") {
+        if !reported.is_empty()
+            && let Err(error) = fs::write(&marker, b"")
+        {
             tracing::debug!(
                 path = %marker.display(),
                 %error,
                 "the report of unmatchable answers could not be marked as done"
             );
         }
+
+        reported
     }
 
     fn quarantine(&self) {
