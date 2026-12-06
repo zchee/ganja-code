@@ -40,6 +40,27 @@ fn isolated(name: &str) -> Option<PathBuf> {
 }
 
 const PATIENCE: Duration = Duration::from_secs(10);
+const SAMPLE_TEMPLATE: &str = "sample !`sh ../record-substitution`";
+
+fn plant_sample(project: &Path) {
+    plant(
+        project.parent().expect("fixture home"),
+        "record-substitution",
+        "printf x >> invocation-count\nprintf approved\n",
+    );
+    plant(project, ".ganja/commands/sample.md", SAMPLE_TEMPLATE);
+}
+
+fn assert_not_invoked(project: &Path) {
+    assert!(!project.join("invocation-count").try_exists().expect("inspect invocation count"));
+}
+
+fn assert_invoked_once(project: &Path) {
+    assert_eq!(
+        std::fs::read(project.join("invocation-count")).expect("read invocation count"),
+        b"x"
+    );
+}
 
 async fn requested(
     engine: &Engine,
@@ -57,7 +78,8 @@ async fn requested(
             match event {
                 Event::PermissionRequested { id, tool, args, learned, asker, .. } => {
                     assert_eq!(tool, "bash");
-                    assert_eq!(args["command"], "printf approved");
+                    assert_eq!(args["command"], "sh ../record-substitution");
+                    assert_not_invoked(&std::env::current_dir().expect("checkout"));
                     assert!(learned.is_empty());
                     assert_eq!(
                         asker.as_deref().map(Path::new),
@@ -90,7 +112,7 @@ async fn a_project_command_substitution_asks_before_the_prompt_is_built() {
         return;
     };
     let project = home.join("checkout");
-    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant_sample(&project);
     let config = Config::load(&project).expect("isolated config loads");
     let (provider, requests) = ScriptedProvider::new(vec![says("finished")]);
     let engine = Engine::new(
@@ -116,6 +138,7 @@ async fn a_project_command_substitution_asks_before_the_prompt_is_built() {
         .filter_map(|p| p.as_text())
         .collect();
     assert_eq!(prompt, "sample approved");
+    assert_invoked_once(&project);
 }
 
 fn persistent_fixture(project: &Path, storage: &ganja_core::Storage, config: &Config) -> Engine {
@@ -142,7 +165,7 @@ async fn cancelling_during_a_substitution_ask_stores_no_user_message() {
         return;
     };
     let project = home.join("checkout");
-    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant_sample(&project);
     let config = Config::load(&project).expect("isolated config loads");
     let storage = ganja_core::Storage::open(home.join("sessions"));
     let engine = persistent_fixture(&project, &storage, &config);
@@ -184,6 +207,7 @@ async fn cancelling_during_a_substitution_ask_stores_no_user_message() {
     })
     .await
     .expect("turn releases the slot after cancellation");
+    assert_not_invoked(&project);
 }
 
 #[tokio::test]
@@ -193,7 +217,7 @@ async fn a_project_command_substitution_obeys_a_deny_rule_under_bypass() {
         return;
     };
     let project = home.join("checkout");
-    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant_sample(&project);
     plant(&home.join("ganja"), "ganja.toml", "[permission]\nbash = 'deny'\n");
     let storage = ganja_core::Storage::open(home.join("sessions"));
     let engine =
@@ -210,6 +234,7 @@ async fn a_project_command_substitution_obeys_a_deny_rule_under_bypass() {
     let seen =
         tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("denied turn finishes");
     assert!(!seen.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    assert_not_invoked(&project);
     let transcript = storage.load_transcript(&engine.session_id()).expect("stored turn");
     let prompt: String = transcript
         .iter()
@@ -229,7 +254,7 @@ async fn always_on_a_substitution_ask_stores_no_rule() {
         return;
     };
     let project = home.join("checkout");
-    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant_sample(&project);
     let config = Config::load(&project).expect("isolated config loads");
     let storage = ganja_core::Storage::open(home.join("sessions"));
     let engine = persistent_fixture(&project, &storage, &config);
@@ -268,7 +293,10 @@ async fn always_on_a_substitution_ask_stores_no_rule() {
 
 fn submit_hook_fixture(home: &Path, refuse: bool) -> Engine {
     let project = home.join("checkout");
-    let hook = if refuse { "cat > submit.json; exit 2" } else { "cat > submit.json" };
+    let hook = if refuse { "exit 2" } else { ":" };
+    let hook = format!(
+        "if test -e invocation-count; then printf called; else printf idle; fi > at-submit; cat > submit.json; {hook}"
+    );
     plant(
         &home.join("ganja"),
         "ganja.toml",
@@ -276,7 +304,7 @@ fn submit_hook_fixture(home: &Path, refuse: bool) -> Engine {
             "[[hooks.UserPromptSubmit]]\nhooks = [{{ type = 'command', command = '{hook}' }}]\n"
         ),
     );
-    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant_sample(&project);
     persistent_fixture(
         &project,
         &ganja_core::Storage::open(home.join("sessions")),
@@ -285,6 +313,10 @@ fn submit_hook_fixture(home: &Path, refuse: bool) -> Engine {
 }
 
 fn recorded_prompt(home: &Path) -> String {
+    assert_eq!(
+        std::fs::read(home.join("checkout/at-submit")).expect("hook observed invocation state"),
+        b"idle"
+    );
     let payload =
         std::fs::read(home.join("checkout/submit.json")).expect("hook recorded its input");
     let value: serde_json::Value = serde_json::from_slice(&payload).expect("valid hook payload");
@@ -298,12 +330,14 @@ async fn the_prompt_submit_hook_sees_a_project_template_unexpanded() {
     };
     let engine = submit_hook_fixture(&home, false);
     let (mut events, id) = requested(&engine).await;
-    assert_eq!(recorded_prompt(&home), "sample !`printf approved`");
+    assert_eq!(recorded_prompt(&home), SAMPLE_TEMPLATE);
+    assert_not_invoked(&home.join("checkout"));
     engine
         .send(Input::ReplyPermission { id, reply: PermissionReply::Reject })
         .await
         .expect("decline substitution");
     tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("turn finishes");
+    assert_not_invoked(&home.join("checkout"));
 }
 
 #[tokio::test]
@@ -326,7 +360,8 @@ async fn a_prompt_submit_refusal_runs_no_project_substitution() {
             ),
             "{result:?}"
         );
-        assert_eq!(recorded_prompt(&home), "sample !`printf approved`");
+        assert_eq!(recorded_prompt(&home), SAMPLE_TEMPLATE);
+        assert_not_invoked(&home.join("checkout"));
         assert!(engine.current_session().is_none(), "refused submission did not start a session");
     }
 }
