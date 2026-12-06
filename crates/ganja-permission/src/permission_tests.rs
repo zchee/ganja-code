@@ -1254,7 +1254,7 @@ fn an_argument_carrying_a_substitution_is_left_to_the_pattern_gate() {
     assert_eq!(
         permissions.gate("shell", &shell("rm -rf /etc/passwd")).action,
         Decision::Ask,
-        "and the pattern that answer stored still reaches nothing outside"
+        "and the answer, which stored nothing, allows nothing outside"
     );
 }
 

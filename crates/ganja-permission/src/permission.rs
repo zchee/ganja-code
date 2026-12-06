@@ -1086,7 +1086,9 @@ impl Permissions {
             judged.iter().flat_map(|(_, readings)| readings).map(String::as_str).collect();
 
         // Nothing to judge means the call is nothing but directory moves,
-        // which [`moves_only`] has already proven cannot run anything else.
+        // which [`moves_only`] has already proven cannot run anything else,
+        // and which the location gate above still judges — or that the parse
+        // found no command at all, which the floor below turns into an ask.
         // Spelled out rather than left to `max` over an empty set, because
         // "produced no patterns" and "every pattern is allowed" are different
         // facts and only one of them is safe to answer with silence.
@@ -1867,8 +1869,9 @@ fn always_rules(tool: &str, view: Option<&ShellView<'_>>) -> Vec<Rule> {
 ///
 /// Beside each text are the other spellings of that command, for refusing
 /// rules only: its words after quote removal joined by single spaces — both
-/// readings where the two shells read a word differently — and, behind a
-/// wrapper, every suffix that starts at the command it runs. None of these
+/// readings where the two shells read a word differently — and, after a
+/// listed wrapper, every suffix that starts at a word that is neither an
+/// option nor an assignment, the command it runs among them. None of these
 /// may allow anything or be remembered: they only let a deny or an ask rule
 /// written against a plain name reach the spellings that run it.
 fn commands<'a>(view: &ShellView<'a>) -> Vec<(&'a str, Vec<String>)> {
@@ -2048,9 +2051,10 @@ struct Located {
 /// The words of one parsed command that name a place.
 ///
 /// A command known to name files ([`names_files`]) offers what [`path_args`]
-/// keeps; any other command offers only what is absolute, home-led or climbs
-/// with `..`, which leaves the project whatever the command does with it.
-/// Either way the value of an `--option=value` word is offered too.
+/// keeps and the value of each `--option=value` word; any other command
+/// offers only those of its words and option values that are absolute,
+/// home-led or climb with `..`, which leave the project whatever the command
+/// does with them.
 fn located_args(words: &[String]) -> Vec<&str> {
     let Some(verb) = words.first() else {
         return Vec::new();
