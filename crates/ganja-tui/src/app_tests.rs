@@ -13433,3 +13433,39 @@ async fn the_person_door_refuses_a_consent_frame_with_a_person_sentence() {
     );
     assert_eq!(fs::read(&inbox).expect("fixture inbox still exists"), before);
 }
+
+#[tokio::test]
+async fn a_confirmation_key_cannot_change_the_mode_until_the_request_is_visible() {
+    use ganja_protocol::PermissionMode::{Ask, Bypass};
+    use ganja_protocol::team::RequestedMode;
+
+    let directory = temporary();
+    let (mut app, mut events) = membered(&directory).await;
+    app.receive_member_mode(
+        RequestedMode { sender: "team-lead".into(), target: Bypass },
+        Instant::now(),
+    )
+    .await;
+    for rendered in [false, true] {
+        if rendered {
+            let mut wide = terminal(80, 24);
+            app.draw(&mut wide).expect("draw the full request");
+            assert!(screen(&wide).contains("requests Bypass mode"));
+            let mut narrow = terminal(16, 24);
+            app.draw(&mut narrow).expect("redraw after shrinking the pane");
+            assert!(!screen(&narrow).contains("Bypass"));
+        }
+        app.handle(key(KeyCode::Char('y'), KeyModifiers::NONE))
+            .await
+            .expect("handle the confirmation key");
+        assert_eq!(app.engine.permission_mode(), Ask, "rendered={rendered}");
+        assert!(
+            drained(&mut events).is_empty(),
+            "no command emitted an event, rendered={rendered}"
+        );
+        assert!(
+            matches!(app.permission, Some(PendingDialog::Mode { .. })),
+            "the same request is still waiting"
+        );
+    }
+}
