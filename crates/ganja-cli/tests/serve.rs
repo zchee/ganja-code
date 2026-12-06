@@ -149,7 +149,13 @@ fn a_non_loopback_serve_without_a_password_is_still_refused() {
         config.path(),
         &project.path().join("script.json"),
     );
-    command.args(["--hostname", "0.0.0.0", "--port", "0"]);
+    let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("reserve a fixture port");
+    let port = reservation.local_addr().expect("reserved port").port();
+    let token = ganja_tool::socket::directory().join(format!("serve-0.0.0.0-{port}.token"));
+    assert!(!token.try_exists().expect("check token before launch"));
+    drop(reservation);
+    command.args(["--hostname", "0.0.0.0", "--port", &port.to_string()]);
     let mut child = Reaped::new(command.spawn().expect("start CLI"));
     assert!(!child.wait_for_exit("credential refusal").success());
     let message = child.diagnostics();
@@ -158,6 +164,7 @@ fn a_non_loopback_serve_without_a_password_is_still_refused() {
         "{message}"
     );
     assert!(!message.contains("Server credential file:"));
+    assert!(!token.try_exists().expect("check token after refusal"));
 }
 
 #[test]
