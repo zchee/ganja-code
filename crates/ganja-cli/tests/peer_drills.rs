@@ -184,9 +184,11 @@ fn receiving_engine(
 /// `engine`'s own session socket, bound under `directory` — `Listen::Session`,
 /// the per-session door, so the name is the one the scheme gives it.
 async fn serve_session(engine: &Arc<Engine>, directory: &Path) -> Handle {
-    let mut config =
-        ServeConfig::in_directory(env::current_dir().expect("the working directory resolves"));
-    config.listen = Listen::Session { id: engine.session_id(), directory: directory.to_path_buf() };
+    let listen = Listen::Session { id: engine.session_id(), directory: directory.to_path_buf() };
+    let config = ServeConfig::in_directory(
+        env::current_dir().expect("the working directory resolves"),
+        listen,
+    );
 
     ganja_serve::serve(Arc::clone(engine), config)
         .await

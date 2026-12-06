@@ -25,9 +25,7 @@ use ganja_protocol::PolicySource;
 use ganja_protocol::team::TeamView;
 use ganja_serve::Listen;
 use ganja_testkit::{ScriptedProvider, says};
-use support::{
-    SOCKET_URL, base_url, basic, credentials, loopback_config, socket_client, with_listen,
-};
+use support::{SOCKET_URL, base_url, basic, loopback_config, socket_client, with_listen};
 
 /// The session every team here is led by. A fixed id, so the team's name —
 /// a function of it — is a fixed thing the assertions can spell.
@@ -130,7 +128,7 @@ async fn get_team_answers_identically_on_tcp_and_socket() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
+    let over_tcp = support::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
     assert_eq!(over_tcp.status(), 200);
     let over_tcp = over_tcp.text().await.expect("a body");
 
@@ -174,7 +172,7 @@ async fn post_team_message_is_not_registered_on_tcp() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::Client::new()
+    let over_tcp = support::tcp_client()
         .post(format!("{}/team/team-lead/message", base_url(&tcp)))
         .json(&body)
         .send()
@@ -216,20 +214,14 @@ async fn post_team_message_is_not_registered_on_tcp() {
 // AC-26
 // ---------------------------------------------------------------------------
 
-/// The guard's invariant, both ways, with the same credential configured on
-/// both servers: TCP refuses a request without it and serves one with it;
-/// the socket serves without it — for the read route and the write route
-/// alike.
 #[tokio::test]
-async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
+async fn the_socket_still_serves_its_four_routes_without_a_credential() {
     let home = ganja_testkit::temp_dir();
     let (engine, registry) = led_engine(home.path());
-    let path = socket_path(&home, "s.sock");
-
-    let mut tcp_config = loopback_config();
-    tcp_config.credentials = Some(credentials());
-    let mut socket_config = with_listen(Listen::Unix { path: path.clone() });
-    socket_config.credentials = Some(credentials());
+    let listen = Listen::Session { id: engine.session_id(), directory: home.path().join("run") };
+    let socket_config = ganja_serve::ServeConfig::in_directory(home.path().to_owned(), listen);
+    let tcp_config =
+        ganja_serve::ServeConfig::in_directory(home.path().to_owned(), support::tcp(Some(0)));
 
     let tcp =
         ganja_serve::serve(Arc::clone(&engine), tcp_config).await.expect("the TCP server comes up");
@@ -250,8 +242,10 @@ async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
         .expect("TCP answers");
     assert_eq!(with.status(), 200, "and serves the credentialed request");
 
-    // The socket: no credential presented, and everything served.
-    let client = socket_client(&path);
+    let client = socket_client(socket.address().path().expect("bound session socket"));
+    let health =
+        client.get(format!("{SOCKET_URL}/global/health")).send().await.expect("socket health");
+    assert_eq!(health.status(), 200);
     let read = client.get(format!("{SOCKET_URL}/team")).send().await.expect("the socket answers");
     assert_eq!(read.status(), 200, "the socket asks for no password");
     let write = client
@@ -265,6 +259,33 @@ async fn a_uds_request_needs_no_password_while_a_tcp_request_still_does() {
         .expect("the socket answers");
     assert_eq!(write.status(), 200, "on the write route too");
     assert_eq!(lead_inbox(&registry).len(), 1);
+    let receipt = client
+        .post(format!("{SOCKET_URL}/peer/receipt"))
+        .json(&receipt_body("01998ad0-0000-7000-8000-000000000001", "delivered"))
+        .send()
+        .await
+        .expect("socket receipt");
+    assert_eq!(receipt.status(), 204);
+    let session = engine.session_id();
+    for (method, route) in support::tcp_routes() {
+        if matches!(
+            (&method, route),
+            (&reqwest::Method::GET, "/global/health" | "/team")
+                | (&reqwest::Method::POST, "/team/{name}/message" | "/peer/receipt")
+        ) {
+            continue;
+        }
+        let path = route.replace("{id}", session.as_str());
+        assert!(!path.contains(['{', '}']), "supply a concrete path for {route}");
+        let absent = client
+            .request(method.clone(), format!("{SOCKET_URL}{path}"))
+            .timeout(support::DEADLINE)
+            .send()
+            .await
+            .expect("socket response");
+        assert_eq!(absent.status(), 404, "{method} {route}");
+        assert!(absent.bytes().await.expect("socket response body").is_empty(), "{method} {route}");
+    }
 
     tcp.shutdown().await.expect("the TCP server stops");
     socket.shutdown().await.expect("the socket server stops");
@@ -377,10 +398,8 @@ async fn the_socket_serves_four_routes_and_tcp_serves_the_rest_behind_its_creden
     let home = ganja_testkit::temp_dir();
     let (engine, _registry) = led_engine(home.path());
     let path = socket_path(&home, "s.sock");
-    let mut tcp_config = loopback_config();
-    tcp_config.credentials = Some(credentials());
-    let mut socket_config = with_listen(Listen::Unix { path: path.clone() });
-    socket_config.credentials = Some(credentials());
+    let tcp_config = loopback_config();
+    let socket_config = with_listen(Listen::Unix { path: path.clone() });
     let tcp =
         ganja_serve::serve(Arc::clone(&engine), tcp_config).await.expect("the TCP server comes up");
     let socket = ganja_serve::serve(Arc::clone(&engine), socket_config)
@@ -564,7 +583,7 @@ async fn a_session_leading_no_team_answers_not_found_on_both_routes() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
+    let over_tcp = support::get(format!("{}/team", base_url(&tcp))).await.expect("TCP answers");
     assert_eq!(over_tcp.status(), 404);
     let client = socket_client(&path);
     let over_socket =
@@ -608,7 +627,7 @@ async fn post_peer_receipt_is_not_registered_on_tcp() {
             .await
             .expect("the socket server comes up");
 
-    let over_tcp = reqwest::Client::new()
+    let over_tcp = support::tcp_client()
         .post(format!("{}/peer/receipt", base_url(&tcp)))
         .json(&body)
         .send()

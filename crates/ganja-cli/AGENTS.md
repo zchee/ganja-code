@@ -24,7 +24,7 @@ Clap definitions: `src/main.rs`, plus `RunArgs` (`src/run.rs`), `ServeArgs` (`sr
 | `models [PROVIDER]` | The model catalog. | `--refresh`. |
 | `plugin` | `list`, `marketplace add\|list\|remove\|update`, `install`, `enable`, `disable`, `remove`, `details`. | Positional names only. |
 | `run [MESSAGE]` | One headless turn, then exit. | `--command`, `-c/--continue`, `-s/--session`, `--fork` (always refused), `--model`, `--agent`, `--effort`, `--deadline DURATION\|HH:MM`, `--json-schema FILE\|JSON`, `--config`, `--attach <URL>`, `--format default\|json`, `--auto`. |
-| `serve` | The engine over HTTP + SSE until SIGINT or SIGTERM. | `--port` (absent: 4096, else any free port), `--hostname` (default `127.0.0.1`; a non-loopback host requires `GANJA_SERVER_PASSWORD`). |
+| `serve` | Prints the bound IP URL on stdout. Without a configured password, a Unix loopback listener prints its private token file path on stderr; `run --attach` reads that file for the printed loopback IP and port. | `--port` (absent: try 4096, then any free port), `--hostname` (default `127.0.0.1`). Non-loopback listeners and non-Unix platforms require `GANJA_SERVER_PASSWORD`. |
 | `worker init` | Bootstrap listener; retains its socket and execs `serve` after checkout. | `--port` (default 8080; the engine keeps the actual bound port, including one selected by the OS for `--port 0`); requires `GANJA_SERVER_PASSWORD`, `GIT_CONFIG_GLOBAL`, and `GIT_SSL_CAINFO`. |
 | `sessions` | Stored root sessions of this project. | `--live`: sessions answering on a socket now, every project. Hidden `--socket-dir`. |
 | `skills` | The skill roster a session can load. | None. |

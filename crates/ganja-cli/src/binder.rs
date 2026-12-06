@@ -58,7 +58,6 @@ impl Binder for SocketBinder {
         };
         let config = ganja_serve::ServeConfig {
             listen,
-            credentials: None,
             directory: served.directory,
             root: served.root,
             data: served.data,

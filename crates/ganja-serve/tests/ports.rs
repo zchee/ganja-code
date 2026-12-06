@@ -13,7 +13,7 @@ fn port(handle: &ganja_serve::Handle) -> u16 {
 }
 
 async fn healthy(handle: &ganja_serve::Handle) {
-    let health = reqwest::get(format!("{}/global/health", base_url(handle)))
+    let health = support::get(format!("{}/global/health", base_url(handle)))
         .await
         .expect("the reported address answers")
         .json::<serde_json::Value>()

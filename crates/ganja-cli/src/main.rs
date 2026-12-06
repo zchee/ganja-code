@@ -401,9 +401,10 @@ enum Command {
     Run(run::RunArgs),
     /// Serve the engine over HTTP until SIGINT or SIGTERM.
     ///
-    /// The same engine the UI drives, behind REST routes and an SSE event
-    /// stream instead of a screen. Loopback by default; binding anything
-    /// else requires GANJA_SERVER_PASSWORD, and every route then asks for it.
+    /// On Unix, any loopback listener creates a private token file unless
+    /// GANJA_SERVER_PASSWORD is set. Non-loopback listeners and non-Unix
+    /// platforms require GANJA_SERVER_PASSWORD. Only GET /readyz is exempt
+    /// from authentication.
     Serve(serve::ServeArgs),
     /// Prepare a hosted worker before starting its engine.
     #[cfg(unix)]

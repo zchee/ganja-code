@@ -19,8 +19,7 @@ use support::{DEADLINE, base_url, loopback_config};
 
 #[tokio::test]
 async fn readiness_is_empty_get_only_and_the_only_unguarded_tcp_route() {
-    let mut config = loopback_config();
-    config.credentials = Some(support::credentials());
+    let config = loopback_config();
     let handle = ganja_serve::serve(support::engine(), config).await.expect("serve");
     let base = base_url(&handle);
     let client = reqwest::Client::new();
@@ -70,8 +69,7 @@ async fn readiness_is_empty_get_only_and_the_only_unguarded_tcp_route() {
 
 #[tokio::test]
 async fn readiness_directory_refusals_do_not_disclose_the_served_directory() {
-    let mut config = loopback_config();
-    config.credentials = Some(support::credentials());
+    let config = loopback_config();
     let handle = ganja_serve::serve(support::engine(), config).await.expect("serve");
     let base = base_url(&handle);
     let client = reqwest::Client::new();
@@ -91,8 +89,7 @@ async fn readiness_directory_refusals_do_not_disclose_the_served_directory() {
 
 #[tokio::test]
 async fn every_tcp_response_identifies_the_same_journal_epoch() {
-    let mut config = loopback_config();
-    config.credentials = Some(support::credentials());
+    let config = loopback_config();
     let epoch = config.journal.epoch().to_owned();
     assert!(ganja_protocol::is_uuidv7(&epoch));
     let handle = ganja_serve::serve(support::engine(), config).await.expect("serve");
@@ -201,7 +198,7 @@ async fn history_fixture() -> Fixture {
 async fn a_message_read_without_a_bound_preserves_the_raw_history_body() {
     let fixture = history_fixture().await;
     let response =
-        reqwest::get(url(&fixture, &format!("/session/{}/message", fixture.seeded.as_str())))
+        support::get(url(&fixture, &format!("/session/{}/message", fixture.seeded.as_str())))
             .await
             .expect("history response");
     assert_eq!(response.status(), 200);
@@ -233,7 +230,7 @@ async fn a_message_bound_returns_only_ids_that_sort_after_it() {
         ("", 0),
         ("%zz", 0),
     ] {
-        let response = reqwest::get(url(&fixture, &format!("{path}?after={after}")))
+        let response = support::get(url(&fixture, &format!("{path}?after={after}")))
             .await
             .expect("bounded history response");
         assert_eq!(response.status(), 200, "after={after}");
@@ -314,9 +311,9 @@ async fn an_invalid_query_key_before_the_message_bound_prevents_filtering() {
 async fn a_message_bound_does_not_change_the_missing_session_refusal() {
     let fixture = history_fixture().await;
     let path = "/session/not-a-stored-session/message";
-    let unbounded = reqwest::get(url(&fixture, path)).await.expect("unbounded refusal");
+    let unbounded = support::get(url(&fixture, path)).await.expect("unbounded refusal");
     let bounded =
-        reqwest::get(url(&fixture, &format!("{path}?after=msg-c"))).await.expect("bounded refusal");
+        support::get(url(&fixture, &format!("{path}?after=msg-c"))).await.expect("bounded refusal");
     assert_eq!(unbounded.status(), 404);
     assert_eq!(bounded.status(), 404);
     assert_eq!(bounded.bytes().await.expect("body"), unbounded.bytes().await.expect("body"));
@@ -329,7 +326,7 @@ fn url(fixture: &Fixture, path: &str) -> String {
 }
 
 async fn get_json(fixture: &Fixture, path: &str) -> (reqwest::StatusCode, serde_json::Value) {
-    let response = reqwest::get(url(fixture, path)).await.expect("the route answers");
+    let response = support::get(url(fixture, path)).await.expect("the route answers");
     let status = response.status();
     let value = response.json::<serde_json::Value>().await.unwrap_or(serde_json::Value::Null);
 
@@ -341,7 +338,7 @@ async fn post_json(
     path: &str,
     body: &str,
 ) -> (reqwest::StatusCode, serde_json::Value) {
-    let response = reqwest::Client::new()
+    let response = support::tcp_client()
         .post(url(fixture, path))
         .header("content-type", "application/json")
         .body(body.to_owned())

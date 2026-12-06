@@ -508,8 +508,10 @@ impl Hosted {
             storage.clone(),
         ));
         engine.resume(&session).await.expect("seeded session resumes");
-        let mut config =
-            ganja_testkit::provisioner::ServeConfig::in_directory(home.path().to_owned());
+        let mut config = ganja_testkit::provisioner::ServeConfig::in_directory(
+            home.path().to_owned(),
+            ganja_testkit::provisioner::worker_listen("ganja", "test-password"),
+        );
         config.storage = Some(storage.clone());
         config.journal = journal;
         let (provisioner, server) =

@@ -20,6 +20,8 @@ mod served_child;
 
 use served_child::{DEADLINE, Reaped};
 
+const RELAY_TEST_PASSWORD: &str = "relay-restart-test-password";
+
 struct Server {
     project: TempDir,
     data: TempDir,
@@ -53,7 +55,11 @@ impl Server {
             self.config.path(),
             self.data.path(),
             &self.project.path().join("script.json"),
-            &[("GANJA_DISABLE_MODELS_FETCH", "1"), ("GANJA_PROVIDER", "fake")],
+            &[
+                ("GANJA_DISABLE_MODELS_FETCH", "1"),
+                ("GANJA_PROVIDER", "fake"),
+                ("GANJA_SERVER_PASSWORD", RELAY_TEST_PASSWORD),
+            ],
         );
         let line = child.announcement("the server address");
         let port: u16 =
@@ -152,7 +158,11 @@ impl Relay {
     }
 
     fn client(&self) -> Client {
-        Client::new(&format!("http://{}", self.address), None).expect("relay client")
+        Client::new(
+            &format!("http://{}", self.address),
+            Some(ganja_client::Credentials::new("ganja", RELAY_TEST_PASSWORD)),
+        )
+        .expect("relay client")
     }
 
     fn sever(&self) {

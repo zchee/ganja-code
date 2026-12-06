@@ -68,12 +68,11 @@ fn replay_keeps_the_attributed_request_while_it_is_pending() {
     let initial = journal.head();
     let pending = serde_json::json!({
         "session_id": "ses_1", "id": "perm_1", "call_id": "call_1", "tool": "read",
-        "title": "read notes", "args": {"path": "notes"}, "directories": ["/books"]
+        "title": "read notes", "args": {"path": "notes"}, "directories": ["/books"],
+        "learned": [{"permission": "read", "pattern": "notes"}], "asker": "ganja.toml"
     });
     let mut request = pending.clone();
     request["type"] = serde_json::json!("permission_requested");
-    request["learned"] = serde_json::json!([{"permission": "read", "pattern": "notes"}]);
-    request["asker"] = serde_json::json!("ganja.toml");
     journal.append(serde_json::from_value(request.clone()).expect("permission request"));
 
     let replay = journal.register(Some(&initial));
@@ -83,6 +82,16 @@ fn replay_keeps_the_attributed_request_while_it_is_pending() {
     assert_eq!(replayed, request);
     let listed = serde_json::to_value(journal.pending().list()).expect("pending requests");
     assert_eq!(listed, serde_json::json!([pending]));
+}
+
+#[test]
+fn a_pending_request_without_attribution_keeps_its_wire_bytes() {
+    let journal = EventJournal::new();
+    journal.append(serde_json::from_str(r#"{"type":"permission_requested","session_id":"s","id":"p","call_id":"c","tool":"read","title":"read notes","args":{}}"#).expect("permission request"));
+    assert_eq!(
+        serde_json::to_vec(&journal.pending().list()).expect("pending list"),
+        br#"[{"session_id":"s","id":"p","call_id":"c","tool":"read","title":"read notes","args":{}}]"#
+    );
 }
 
 #[test]

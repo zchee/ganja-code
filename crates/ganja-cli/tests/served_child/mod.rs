@@ -97,9 +97,22 @@ pub fn spawn_with(
     script: &Path,
     env: &[(&str, &str)],
 ) -> Reaped {
+    let mut command = serve_command(project, data, config, home, script);
+    command.args(["--port", "0"]).envs(env.iter().copied());
+    Reaped::new(command.spawn().expect("the binary starts"))
+}
+
+/// Builds an isolated server command so tests may choose the listener and output handles.
+pub fn serve_command(
+    project: &Path,
+    data: &Path,
+    config: &Path,
+    home: &Path,
+    script: &Path,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ganja"));
     command
-        .args(["serve", "--port", "0"])
+        .arg("serve")
         .current_dir(project)
         .env("XDG_DATA_HOME", data)
         .env("XDG_CONFIG_HOME", config)
@@ -111,9 +124,7 @@ pub fn spawn_with(
     for name in UNINHERITED {
         command.env_remove(name);
     }
-    command.envs(env.iter().copied());
-
-    Reaped::new(command.spawn().expect("the binary starts"))
+    command
 }
 
 /// How often a wait for the child's exit looks again.

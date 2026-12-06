@@ -11,6 +11,18 @@ use ganja_core::tool::Registry;
 use ganja_permission::Permissions;
 use ganja_protocol::{Event, PartBody, ToolState};
 
+fn tcp_listen(password: &str) -> ganja_serve::Listen {
+    ganja_serve::Listen::Tcp {
+        hostname: "127.0.0.1".to_owned(),
+        port: Some(0),
+        credentials: ganja_serve::Credentials {
+            username: "ganja".into(),
+            password: password.to_owned().into(),
+        },
+        host_check: ganja_serve::HostCheck::Off,
+    }
+}
+
 #[tokio::test]
 async fn client_owned_headers_override_fixed_headers_for_fresh_and_resumed_connections() {
     let directory = ganja_testkit::temp_dir();
@@ -20,12 +32,10 @@ async fn client_owned_headers_override_fixed_headers_for_fresh_and_resumed_conne
         Arc::new(Registry::new(Vec::new())),
         Permissions::default(),
     ));
-    let mut config = ganja_serve::ServeConfig::in_directory(directory.path().to_path_buf());
-    config.credentials = Some(ganja_serve::Credentials {
-        username: "ganja".into(),
-        password: "header-precedence-test".into(),
-    });
-    config.listen = ganja_serve::Listen::Tcp { hostname: "127.0.0.1".into(), port: Some(0) };
+    let config = ganja_serve::ServeConfig::in_directory(
+        directory.path().to_path_buf(),
+        tcp_listen("header-precedence-test"),
+    );
     let handle = ganja_serve::serve(engine, config).await.expect("serve");
     let mut headers = ganja_client::HeaderMap::new();
     headers.append("authorization", ganja_client::HeaderValue::from_static("Basic stale"));
@@ -61,13 +71,17 @@ async fn typed_routes_read_the_real_abort_shell_messages_and_bootstrap_shapes() 
         Permissions::default(),
         storage.clone(),
     ));
-    let mut config = ganja_serve::ServeConfig::in_directory(directory.path().to_path_buf());
+    let mut config = ganja_serve::ServeConfig::in_directory(
+        directory.path().to_path_buf(),
+        tcp_listen("test-password"),
+    );
     config.storage = Some(storage);
-    config.listen = ganja_serve::Listen::Tcp { hostname: "127.0.0.1".to_owned(), port: Some(0) };
     let handle = ganja_serve::serve(engine, config).await.expect("server starts");
-    let client =
-        Client::new(&format!("http://{}", handle.address().tcp().expect("tcp address")), None)
-            .expect("client");
+    let client = Client::new(
+        &format!("http://{}", handle.address().tcp().expect("tcp address")),
+        Some(ganja_client::Credentials::new("ganja", "test-password")),
+    )
+    .expect("client");
     let session = client.health().await.expect("health").session_id;
     assert!(client.abort(&session).await.expect("200 boolean acknowledgement"));
     assert_eq!(

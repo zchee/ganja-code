@@ -185,6 +185,27 @@ async fn the_pending_dialogs_are_read_whole() {
     assert_eq!(pending[0].args["command"], "rm -rf /");
     // Serve omits the field when nothing outside the project is touched.
     assert!(pending[0].directories.is_empty());
+    assert!(pending[0].learned.is_empty());
+    assert_eq!(pending[0].asker, None);
+    assert_eq!(stub.only_request().path, "/permission");
+}
+
+#[tokio::test]
+async fn a_new_client_reads_the_attribution_of_an_already_pending_dialog() {
+    let stub = Stub::always(Reply::ok(
+        r#"[{"session_id":"ses_attached","id":"per_1","call_id":"c","tool":"read",
+             "title":"read notes","args":{"path":"notes"},"asker":"ganja.toml",
+             "learned":[{"permission":"read","pattern":"notes"}]}]"#,
+    ))
+    .await;
+
+    let pending = stub.client().permissions().await.expect("an attributed pending dialog");
+    let [request] = pending.as_slice() else { panic!("expected one pending dialog") };
+    assert_eq!(request.asker.as_deref(), Some("ganja.toml"));
+    assert_eq!(
+        request.learned,
+        [ganja_protocol::LearnedPermission { permission: "read".into(), pattern: "notes".into() }]
+    );
     assert_eq!(stub.only_request().path, "/permission");
 }
 
@@ -255,7 +276,7 @@ async fn fixed_headers_do_not_override_json_or_stream_protocol_headers() {
 }
 
 #[tokio::test]
-async fn a_configured_credential_travels_as_basic_auth_on_every_route() {
+async fn http_to_a_loopback_ip_literal_still_carries_the_credential() {
     let stub = Stub::always(Reply::ok(HEALTHY)).await;
     let client = Client::new(stub.address(), Some(Credentials::new("ganja", "hunter2")))
         .expect("the stub's address is usable");
