@@ -1709,6 +1709,20 @@ fn a_fresh_app_wants_its_first_frame() {
     assert!(app.until_next_frame() <= FRAME);
 }
 
+#[test]
+fn a_member_queues_the_request_for_its_lead_with_its_attribution() {
+    let membership = crate::member::membership(Path::new("/nowhere"), None);
+    let mut app = app().with_member(crate::member::Inbox::new(membership));
+    let mut expected = serde_json::to_value(permission_event("perm_1")).expect("event JSON");
+    expected["asker"] = serde_json::json!("ganja.toml");
+    expected["learned"] = serde_json::json!([{"permission": "shell", "pattern": "cargo test"}]);
+
+    app.handle_core(serde_json::from_value(expected.clone()).expect("permission request"));
+
+    let queued = serde_json::to_value(&app.member_asks).expect("queued permission requests");
+    assert_eq!(queued, serde_json::json!([expected]));
+}
+
 fn permission_event(id: &str) -> CoreEvent {
     CoreEvent::PermissionRequested {
         session_id: session(),
@@ -1718,6 +1732,8 @@ fn permission_event(id: &str) -> CoreEvent {
         title: "cargo test".to_owned(),
         args: serde_json::json!({"command": "cargo test"}),
         directories: Vec::new(),
+        learned: Vec::new(),
+        asker: None,
     }
 }
 
@@ -6679,6 +6695,8 @@ async fn snapshot_permission_dialog_with_directories() {
         title: "cp report.md /var/www/html".to_owned(),
         args: serde_json::json!({"command": "cp report.md /var/www/html"}),
         directories: vec!["/var/www/html".to_owned(), "/etc/nginx".to_owned()],
+        learned: Vec::new(),
+        asker: None,
     }))
     .await
     .expect("a permission request is handled");
@@ -9695,6 +9713,26 @@ async fn closing_the_dialog_mid_clone_leaves_no_panic_and_no_half_add() {
     assert!(leftovers.is_empty(), "and left no staging directory behind: {leftovers:?}");
 }
 
+#[test]
+fn only_a_disabled_permission_notice_explains_the_checkout_rule() {
+    let sentence = "A trusted table cannot lower an ask or deny rule declared in the project file.";
+    for (key, explains_rule) in [
+        ("permission", true),
+        ("agent.review.permission", true),
+        ("mcp.permission", false),
+        ("hooks", false),
+    ] {
+        let notice = crate::disabled_project_entry_notice(
+            Path::new("repo/ganja.toml"),
+            key,
+            Path::new("repo"),
+            Some(Path::new("home")),
+        );
+        assert_eq!(notice.ends_with(sentence), explains_rule, "{key}: {notice}");
+        assert_eq!(notice.lines().count(), 1);
+    }
+}
+
 /// **D474 pinned**: the reload notice names exactly what rebuilt
 /// in-session and what needs a restart — the honest split, verbatim.
 #[test]
@@ -10152,6 +10190,8 @@ async fn a_teammates_permission_dialog_is_shown_and_answered_on_its_own_channel(
             title: "rm -rf build".to_owned(),
             args: serde_json::json!({"command": "rm -rf build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply,
     });
@@ -10198,6 +10238,8 @@ async fn a_yolo_lead_answers_its_teammates_dialogs_without_drawing_one() {
             title: "cargo build".to_owned(),
             args: serde_json::json!({"command": "cargo build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply,
     });
@@ -11711,6 +11753,8 @@ async fn answering_a_dialog_whose_teammate_stopped_waiting_still_advances_the_qu
             title: "rm -rf build".to_owned(),
             args: serde_json::json!({"command": "rm -rf build"}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         },
         reply: tokio::sync::oneshot::channel().0,
     };

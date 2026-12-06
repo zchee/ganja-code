@@ -206,6 +206,7 @@ async fn template_expansion_runs_shells_and_attaches_only_files_that_exist() {
         model: None,
         argument_hint: None,
         source: None,
+        project_origin: None,
         builtin: false,
     };
 

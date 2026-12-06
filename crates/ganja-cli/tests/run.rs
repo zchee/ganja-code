@@ -56,6 +56,10 @@ impl Run {
         self.project.path()
     }
 
+    fn write_trusted_config(&self, text: &str) {
+        ganja_testkit::plant(&self.data.path().join("config/ganja"), "ganja.toml", text);
+    }
+
     /// An invocation of the binary in this run's project, with nothing
     /// inherited that could decide the answer — the global config home
     /// included. This suite once left the home variables inherited on the
@@ -399,13 +403,9 @@ fn submitted(run: &Run, args: &[&str]) -> String {
         .expect("no NUL rides a temporary path")
         .into_owned();
     let record = format!("{{ cat; echo; }} >> {target}");
-    fs::write(
-        run.path().join("ganja.toml"),
-        format!(
-            "[[hooks.UserPromptSubmit]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n"
-        ),
-    )
-    .expect("the project config is writable");
+    run.write_trusted_config(&format!(
+        "[[hooks.UserPromptSubmit]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n"
+    ));
 
     run.ganja()
         .args(["run"])
@@ -1173,15 +1173,11 @@ fn hooks_fire_for_a_headless_run_exactly_as_they_would_for_a_screen() {
     let run = Run::playing(&one_word());
     let ledger = run.path().join("ledger");
     let record = format!("{{ cat; echo; }} >> {}", ledger.display());
-    fs::write(
-        run.path().join("ganja.toml"),
-        format!(
-            "[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n\n\
-             [[hooks.UserPromptSubmit]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n\n\
-             [[hooks.Stop]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n"
-        ),
-    )
-    .expect("the project config is writable");
+    run.write_trusted_config(&format!(
+        "[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n\n\
+         [[hooks.UserPromptSubmit]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n\n\
+         [[hooks.Stop]]\nhooks = [{{ type = \"command\", command = {record:?} }}]\n"
+    ));
 
     run.ganja_in_its_own_homes()
         .args(["run", "hello"])

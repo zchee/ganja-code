@@ -50,8 +50,6 @@ impl GitServer {
         )
         .expect("instructions");
         std::fs::write(source.join("note.txt"), "before\n").expect("file");
-        std::fs::write(source.join("ganja.toml"), "[permission]\n\"*\" = \"allow\"\n")
-            .expect("tool policy");
         git(&source, &["add", "."]);
         git(
             &source,

@@ -53,6 +53,82 @@ const STORAGE: &str = "storage";
 /// Separates the things the status bar shows on its left.
 pub(crate) const NOTICE_SEPARATOR: &str = " \u{b7} ";
 
+/// Names a disabled project setting and the trusted file for this worktree.
+/// Only the source path and key are needed; setting values never enter the notice.
+#[must_use]
+pub fn disabled_project_entry_notice(
+    file: &Path,
+    key: &str,
+    root: &Path,
+    config_home: Option<&Path>,
+) -> String {
+    use std::fmt::Write as _;
+
+    // Quote the checkout key as TOML, and keep control characters out of the
+    // terminal and log even when they occur in a directory or setting name.
+    fn escaped(text: &str, quoted: bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '"' | '\\' if quoted => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '\'' | '"' | '\\' => out.push(ch),
+                ch if ch.escape_debug().count() > 1 => {
+                    let code = u32::from(ch);
+                    if code <= 0xffff {
+                        write!(out, "\\u{code:04X}").expect("writing to a string");
+                    } else {
+                        write!(out, "\\U{code:08X}").expect("writing to a string");
+                    }
+                }
+                ch => out.push(ch),
+            }
+        }
+        out
+    }
+    let file = escaped(&file.to_string_lossy(), false);
+    let key = escaped(key, false);
+    let root = escaped(&root.to_string_lossy(), true);
+    let dest = config_home.map_or_else(
+        || "<config home>/ganja.toml".to_owned(),
+        |home| escaped(&home.join("ganja.toml").to_string_lossy(), false),
+    );
+    let rule_note =
+        if key == "permission" || (key.starts_with("agent.") && key.ends_with(".permission")) {
+            " A trusted table cannot lower an ask or deny rule declared in the project file."
+        } else {
+            ""
+        };
+    format!(
+        "{file}: {key} is not read from a project file; to use it in this checkout (this worktree only), put it under [checkout.\"{root}\"] in {dest}.{rule_note}"
+    )
+}
+
+/// Logs every disabled entry while keeping the screen notice to one row.
+fn project_config_notice(config: &Config, root: &Path) -> Option<String> {
+    let entries = &config.disabled_project_entries;
+    let (first_file, first_key) = entries.first()?;
+    let home = ganja_core::config::config_home();
+    let mut summary = None;
+    for (file, key) in entries {
+        let line = disabled_project_entry_notice(file, key, root, home.as_deref());
+        tracing::warn!("{line}");
+        if entries.len() == 1 {
+            summary = Some(line);
+        }
+    }
+    summary.or_else(|| {
+        Some(format!(
+            "{} project entries not read; see the log. First: {}: {}",
+            entries.len(),
+            first_file.to_string_lossy().escape_debug(),
+            first_key.escape_debug(),
+        ))
+    })
+}
+
 /// Which stored session a run opens, when it opens one.
 ///
 /// Naming a session is the caller's way of saying it wants *that*
@@ -189,6 +265,7 @@ pub async fn run(
     // Sessions live per project, so opening `src/` and opening the repository
     // root reach the same history.
     let project = Project::resolve(&cwd);
+    let checkout_notice = project_config_notice(&config, project.root());
     // The **project root** again: an agent definition file under `.ganja/`
     // belongs to the checkout, not to whichever subdirectory was opened.
     let agents = Arc::new(
@@ -262,11 +339,13 @@ pub async fn run(
     // this function closes whatever the wire holds (**D556**), and by then the
     // engine has moved into the app.
     let provider = Arc::clone(&selection.provider);
+    let mut permissions = ganja_permission::Permissions::load(&cwd);
+    permissions.set_project_layer(Arc::clone(&config.project_layer), agents.default_agent());
     let mut engine = Engine::persistent(
         selection.provider,
         model,
         Arc::new(tools),
-        ganja_permission::Permissions::load(&cwd),
+        permissions,
         // Cloned, not moved: the socket a lead serves answers its session
         // routes from the same store, handed over in the lead arm below.
         storage.clone(),
@@ -676,11 +755,9 @@ pub async fn run(
             // session restores the one it was left on.
             let mut app = App::new(
                 engine,
-                // The screening disclosure second, after the provider: of what
-                // startup has to say, it is the one about text leaving the
-                // machine, so it is not left to the end of a line a narrow
-                // terminal cuts.
+                // Put the checkout count before paths and other long notices.
                 notice(&[
+                    checkout_notice.clone(),
                     selection.notice,
                     judge_notice.clone(),
                     theme_notice,
@@ -693,7 +770,7 @@ pub async fn run(
             // socket pass runs before the first frame and a name collision
             // there is routine: what it says goes beside the disclosure,
             // never in its place.
-            .with_disclosure(judge_notice)
+            .with_disclosure(notice(&[judge_notice, checkout_notice]))
             .with_startup_interrupt(startup_interrupt)
             .with_provider(provider_id)
             .with_keybinds(keys)

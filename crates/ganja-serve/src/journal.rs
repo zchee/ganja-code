@@ -142,6 +142,9 @@ impl EventJournal {
                 title,
                 args,
                 directories,
+                // The pending list does not carry the request's attribution yet.
+                learned: _,
+                asker: _,
             } => {
                 self.0.pending.insert(PendingPermission {
                     session_id,

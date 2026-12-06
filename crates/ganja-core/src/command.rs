@@ -939,6 +939,8 @@ pub struct Definition {
     /// command that quietly is not there
     /// ([`Registry::refusing_unknown_agents`]).
     pub source: Option<PathBuf>,
+    /// Checkout file whose template requires the running turn's permission rules.
+    pub project_origin: Option<PathBuf>,
     /// Whether this definition is one this build ships, rather than one a
     /// config table or a Markdown file declared.
     ///
@@ -984,93 +986,95 @@ impl Definition {
         ctx: &crate::tool::ToolCtx,
     ) -> Expanded {
         let filled = fill_template(&self.template, arguments);
-        // The scan follows filling, so a command that arrived through
-        // `$ARGUMENTS` runs too. The person who typed those arguments is the
-        // person the shell answers to, which is upstream's own ordering and
-        // the same trust statement as a command written into the template.
         let substitutions = shell_substitutions(&filled);
         let shell = crate::tool::shell::ShellTool::new();
-        let mut prompt = String::with_capacity(filled.len());
-        let mut copied = 0;
-
-        // Upstream fires these concurrently and substitutes their results in
-        // match order. One at a time produces the same text and gives commands
-        // that touch the same files the order their author wrote down.
-        for substitution in substitutions {
-            let ShellSubstitution { span, command } = substitution;
-            prompt.push_str(&filled[copied..span.start]);
-
-            // This is deviation-free: no permission question belongs here. A
-            // template declared by the user's own config is the user typing,
-            // exactly like the ungated `!` passthrough (D13), and upstream
-            // gates neither surface.
-            let result =
-                shell.run_reporting(serde_json::json!({ "command": command }), ctx, None).await;
-            let output = match result {
-                Ok(output) => {
-                    // A non-zero exit still lands here with whatever it wrote,
-                    // matching upstream's `nothrow: true`. Unlike upstream's
-                    // stdout-only answer, the shared shell path interleaves
-                    // stderr too: the transcript and a template should not give
-                    // two shapes to the same command
-                    // (deviation: template-shell-merges-stderr).
-                    output.output
-                }
-                Err(error) => {
-                    // Upstream throws when the command could not run at all.
-                    // This engine makes tool failures information rather than
-                    // control flow, so a prompt saying why is more useful than
-                    // a turn that never starts
-                    // (deviation: template-shell-reports-its-own-failure).
-                    error.to_string()
-                }
-            };
-            prompt.push_str(&output);
-            copied = span.end;
+        let mut outputs = Vec::with_capacity(substitutions.len());
+        for substitution in &substitutions {
+            outputs.push(if self.project_origin.is_some() {
+                ganja_tool::permission_text::REJECTED.to_owned()
+            } else {
+                run_substitution(&shell, &substitution.command, ctx).await
+            });
         }
-        prompt.push_str(&filled[copied..]);
-
-        // Upstream trims after the shell has answered, not before it.
-        let prompt = prompt.trim().to_owned();
-        // `SessionPrompt.command` then gives that final, trimmed template to
-        // `resolvePromptParts` (`packages/opencode/src/session/prompt.ts:1432`;
-        // `packages/opencode/src/session/prompt.ts:157-190`), which pushes a
-        // file part only for a name that stats.
-        let mentions = mentions(&prompt)
-            .into_iter()
-            // Upstream's stat rule is the TUI's attachable filter too
-            // (D113/R15(a)): `@alice` stays the person named in the sentence
-            // rather than becoming an attachment-error block.
-            .filter(|mention| ctx.cwd.join(&mention.path).is_file())
-            .collect();
-
-        // The session id goes in **last**, and the ordering is the safety
-        // property rather than a taste: every pass that reads this text for
-        // something to *run* or to *attach* has already run, so nothing an id
-        // happens to spell can become a shell command this template executes or
-        // a file it reads. A plain replace, so the id arrives as the bytes it
-        // is and its own text is never looked at again. The price is that a
-        // person who types the placeholder after the command name gets it
-        // filled too — which tells them their own session's id and nothing
-        // else, where the other order risks running their id as a command.
-        // `${members}` below is filled on the same terms and knowingly: a
-        // person who types it into a `/team` task gets this run's roster where
-        // they wrote it, which is text they can read rather than anything that
-        // runs, and the alternative — filling it into the template ahead of the
-        // arguments — is the order R7 forbids.
-        let prompt = prompt.replace(SESSION_PLACEHOLDER, fills.session);
-        // The roster goes in beside it, in the same step and for a safety
-        // argument of its own ([`render_members`]) rather than by inheriting
-        // this one: what makes it safe here is that every token in it came out
-        // of a closed vocabulary this crate validated, not that nothing reads
-        // it again.
-        let prompt = match fills.members {
-            Some(members) => prompt.replace(MEMBERS_PLACEHOLDER, members),
-            None => prompt,
-        };
-
-        Expanded { prompt, mentions }
+        settle(&filled, &substitutions, outputs, fills, &ctx.cwd)
     }
+}
+
+/// Bytes and spans fixed before the submit hook sees the prompt.
+#[derive(Debug)]
+pub(crate) struct PendingTemplate {
+    pub(crate) text: String,
+    pub(crate) spans: Vec<ShellSubstitution>,
+    pub(crate) asker: PathBuf,
+}
+
+impl PendingTemplate {
+    pub(crate) fn new(template: &str, arguments: &str, asker: PathBuf) -> Self {
+        let text = fill_template(template, arguments);
+        let spans = shell_substitutions(&text);
+        Self { text, spans, asker }
+    }
+}
+
+pub(crate) async fn run_substitution(
+    shell: &crate::tool::shell::ShellTool,
+    command: &str,
+    ctx: &crate::tool::ToolCtx,
+) -> String {
+    match shell.run_reporting(serde_json::json!({ "command": command }), ctx, None).await {
+        Ok(output) => output.output,
+        Err(error) => error.to_string(),
+    }
+}
+
+pub(crate) fn settle(
+    filled: &str,
+    substitutions: &[ShellSubstitution],
+    outputs: Vec<String>,
+    fills: Fills<'_>,
+    cwd: &Path,
+) -> Expanded {
+    let mut prompt = String::with_capacity(filled.len());
+    let mut copied = 0;
+
+    // Upstream fires these concurrently and substitutes their results in
+    // match order. One at a time produces the same text and gives commands
+    // that touch the same files the order their author wrote down.
+    for (substitution, output) in substitutions.iter().zip(outputs) {
+        let span = &substitution.span;
+        prompt.push_str(&filled[copied..span.start]);
+        prompt.push_str(&output);
+        copied = span.end;
+    }
+    prompt.push_str(&filled[copied..]);
+
+    // Upstream trims after the shell has answered, not before it.
+    let prompt = prompt.trim().to_owned();
+    // `SessionPrompt.command` then gives that final, trimmed template to
+    // `resolvePromptParts` (`packages/opencode/src/session/prompt.ts:1432`;
+    // `packages/opencode/src/session/prompt.ts:157-190`), which pushes a
+    // file part only for a name that stats.
+    let mentions = mentions(&prompt)
+        .into_iter()
+        // Upstream's stat rule is the TUI's attachable filter too
+        // so `@alice` stays the person named in the sentence
+        // rather than becoming an attachment-error block.
+        .filter(|mention| cwd.join(&mention.path).is_file())
+        .collect();
+
+    // Session and roster values are literal text, not commands or mentions.
+    let prompt = prompt.replace(SESSION_PLACEHOLDER, fills.session);
+    // The roster goes in beside it, in the same step and for a safety
+    // argument of its own ([`render_members`]) rather than by inheriting
+    // this one: what makes it safe here is that every token in it came out
+    // of a closed vocabulary this crate validated, not that nothing reads
+    // it again.
+    let prompt = match fills.members {
+        Some(members) => prompt.replace(MEMBERS_PLACEHOLDER, members),
+        None => prompt,
+    };
+
+    Expanded { prompt, mentions }
 }
 
 /// Every command a session can run, sorted by name.
@@ -1112,7 +1116,12 @@ impl Registry {
         }
 
         for (tier, dir) in command_dirs(worktree) {
-            for command in file_commands(&dir) {
+            for mut command in file_commands(&dir) {
+                if tier == Tier::ProjectFile {
+                    command.project_origin.clone_from(&command.source);
+                    command.agent =
+                        command.agent.filter(|name| config.project_agent_reference_allowed(name));
+                }
                 if matches!(commands.get(&command.name), Some((Tier::Builtin, _))) {
                     tracing::warn!(
                         command = %command.name,
@@ -1126,7 +1135,9 @@ impl Registry {
         }
 
         for (name, definition) in &config.command {
-            insert(&mut commands, Tier::Config, configured(name, definition));
+            let mut command = configured(name, definition);
+            command.project_origin = config.project_command_source(name).map(Path::to_owned);
+            insert(&mut commands, Tier::Config, command);
         }
 
         Self { commands: commands.into_values().map(|(_, definition)| definition).collect() }
@@ -1469,6 +1480,7 @@ fn parse_command(name: &str, text: &str) -> Option<Definition> {
         // The caller knows which file this text came from; a parser given a
         // string does not.
         source: None,
+        project_origin: None,
         builtin: false,
     })
 }
@@ -1579,6 +1591,7 @@ fn builtins(worktree: &Path) -> Vec<Definition> {
             model: None,
             argument_hint: None,
             source: None,
+            project_origin: None,
             builtin: true,
         },
         Definition {
@@ -1601,6 +1614,7 @@ fn builtins(worktree: &Path) -> Vec<Definition> {
             model: None,
             argument_hint: Some(TEAM_ARGUMENT_HINT.to_owned()),
             source: None,
+            project_origin: None,
             // What `run_command`'s two gates are really asking about: this is
             // the `/team` whose template redirects a roster line and whose
             // grammar D549 reads, so it is the one that may answer three
@@ -1627,6 +1641,7 @@ fn configured(name: &str, definition: &CommandConfig) -> Definition {
         // so it answers to the config's loud dispatch-time refusal rather than
         // to the file tier's quiet one.
         source: None,
+        project_origin: None,
         // The tier that is allowed to take a builtin's name over, which is why
         // this flag exists at all: a `[command.team]` entry is the project's
         // own `/team` from the moment it is loaded, and nothing here may keep
@@ -1637,11 +1652,11 @@ fn configured(name: &str, definition: &CommandConfig) -> Definition {
 
 /// One shell substitution in a filled template.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ShellSubstitution {
+pub(crate) struct ShellSubstitution {
     /// The whole ``!`command` `` expression, including its delimiters.
     span: Range<usize>,
     /// The text between the backticks.
-    command: String,
+    pub(crate) command: String,
 }
 
 /// Every complete, non-empty ``!`command` `` in `text`, in match order.

@@ -203,6 +203,8 @@ fn ask(id: &str, directories: &[&str]) -> Event {
         title: "rm -rf build".to_owned(),
         args: json!({"command": "rm -rf build"}),
         directories: directories.iter().map(|d| (*d).to_owned()).collect(),
+        learned: Vec::new(),
+        asker: None,
     }
 }
 

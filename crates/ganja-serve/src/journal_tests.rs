@@ -63,6 +63,29 @@ fn malformed_sequences_cannot_extend_or_replace_the_uuid_prefix() {
 }
 
 #[test]
+fn replay_keeps_the_attributed_request_while_it_is_pending() {
+    let journal = EventJournal::new();
+    let initial = journal.head();
+    let pending = serde_json::json!({
+        "session_id": "ses_1", "id": "perm_1", "call_id": "call_1", "tool": "read",
+        "title": "read notes", "args": {"path": "notes"}, "directories": ["/books"]
+    });
+    let mut request = pending.clone();
+    request["type"] = serde_json::json!("permission_requested");
+    request["learned"] = serde_json::json!([{"permission": "read", "pattern": "notes"}]);
+    request["asker"] = serde_json::json!("ganja.toml");
+    journal.append(serde_json::from_value(request.clone()).expect("permission request"));
+
+    let replay = journal.register(Some(&initial));
+    let frames = journal.after(replay.seq).expect("retained frames");
+    let [frame] = frames.as_slice() else { panic!("expected one replay frame") };
+    let replayed: serde_json::Value = serde_json::from_str(&frame.data).expect("event JSON");
+    assert_eq!(replayed, request);
+    let listed = serde_json::to_value(journal.pending().list()).expect("pending requests");
+    assert_eq!(listed, serde_json::json!([pending]));
+}
+
+#[test]
 fn permission_projection_is_complete_before_the_head_is_observable() {
     let journal = EventJournal::new();
     let id = ganja_protocol::PermissionId::ascending();
@@ -79,6 +102,8 @@ fn permission_projection_is_complete_before_the_head_is_observable() {
             title: "read a file".into(),
             args: serde_json::json!({}),
             directories: Vec::new(),
+            learned: Vec::new(),
+            asker: None,
         })
     });
     barrier.wait();
