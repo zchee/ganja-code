@@ -1,5 +1,5 @@
 //! `ganja serve` end to end: the real binary comes up, says where it
-//! listens on stdout and that it is unsecured on stderr, answers a real
+//! listens on stdout, reports its per-launch token path on stderr, answers a real
 //! socket, and a SIGTERM ends it cleanly — and the engine behind that socket
 //! is assembled the way the other two frontends assemble theirs.
 //!
@@ -34,12 +34,8 @@ struct Served {
 impl Served {
     /// Spawns the server in `project` and waits for it to announce itself.
     ///
-    /// `HOME` is the config directory here — `served_child::spawn`'s own doc
-    /// says why the two callers may disagree about which of their own two it
-    /// is — and everything the server must not inherit, the provider and the
-    /// password among it, is `served_child::UNINHERITED`'s one list: the
-    /// unsecured warning read below is only worth reading if nothing on this
-    /// machine could have secured it.
+    /// The child sets its own home and never inherits the developer's password,
+    /// so this exercises the per-launch credential by default.
     fn in_project(project: &Path) -> Self {
         Self::on(project, "127.0.0.1", 0)
     }
@@ -89,6 +85,10 @@ impl Served {
     /// registry, so anything the turn reflects came off the server's side of
     /// the socket rather than this process's.
     fn attached_run(&mut self, arguments: &[&str]) -> String {
+        String::from_utf8(self.attached_output(arguments).stdout).expect("the output is text")
+    }
+
+    fn attached_output(&mut self, arguments: &[&str]) -> std::process::Output {
         let elsewhere = temporary();
         let config = temporary();
 
@@ -127,7 +127,7 @@ impl Served {
             String::from_utf8_lossy(&output.stderr),
         );
 
-        String::from_utf8(output.stdout).expect("the output is text")
+        output
     }
 
     /// Ends the server the way a supervisor would, and answers its stderr.
@@ -244,13 +244,19 @@ fn serve_without_a_password_writes_a_private_token_and_attach_reads_it() {
     );
     let token = std::fs::read_to_string(&path).expect("read this server's token");
     assert!(!token.trim().is_empty());
-    assert!(served.attached_run(&["hi"]).contains("script-finished-zarquon"));
-    let stderr = served.stop();
-    assert!(stderr.contains(path.to_str().expect("runtime path is ASCII")));
-    assert!(!stderr.contains(token.trim()), "the value must not reach stderr");
-
+    let attached = served.attached_output(&["hi"]);
+    assert!(String::from_utf8_lossy(&attached.stdout).contains("script-finished-zarquon"));
+    let server_stderr = served.stop();
+    assert!(server_stderr.contains(path.to_str().expect("runtime path is ASCII")));
+    let attach_stderr = String::from_utf8_lossy(&attached.stderr);
     let encoded =
         base64::engine::general_purpose::STANDARD.encode(format!("ganja:{}", token.trim()));
+    for (process, stderr) in
+        [("server", server_stderr.as_str()), ("attach", attach_stderr.as_ref())]
+    {
+        assert!(!stderr.contains(token.trim()), "the launch token reached {process} stderr");
+        assert!(!stderr.contains(&encoded), "the Basic credential reached {process} stderr");
+    }
     for (process, data) in [("server", &served.data), ("attach", &served.attach_data)] {
         let mut logged = false;
         let mut logged_request = false;
