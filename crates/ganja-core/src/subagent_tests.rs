@@ -793,6 +793,59 @@ async fn a_cancelled_turn_closes_the_task_doors_open_dialog() {
     );
 }
 
+#[tokio::test]
+async fn the_lead_model_cannot_send_a_consent_frame_in_either_form() {
+    use crate::tool::send_message::SendMessageTool;
+
+    #[derive(Debug)]
+    struct ValidationOnly;
+
+    #[async_trait]
+    impl team::Postbox for ValidationOnly {
+        fn classify(&self, text: &str) -> Reserved {
+            crate::teammate::postbox::classify_reserved(text)
+        }
+
+        async fn deliver(&self, _: Address, _: Body) -> Result<Sent, Undelivered> {
+            panic!("a refused message must never reach delivery")
+        }
+
+        fn roster(&self) -> Vec<team::Peer> {
+            Vec::new()
+        }
+    }
+
+    let (spawner, _) = ganja_testkit::ScriptedSubagents::new(Vec::new());
+    let mut ctx = ganja_testkit::tool_ctx(spawner);
+    ctx.postbox = Some(Arc::new(ValidationOnly));
+    let tool = SendMessageTool::new(&[]);
+    for kind in [
+        "mode_set_request",
+        "permission_response",
+        "sandbox_permission_response",
+        "team_permission_update",
+        "plan_approval_response",
+    ] {
+        let mut frame = serde_json::json!({"type":kind});
+        if kind == "plan_approval_response" {
+            frame["permissionMode"] = serde_json::Value::Null;
+        }
+        for message in [serde_json::json!(frame.to_string()), frame] {
+            let result =
+                tool.run(serde_json::json!({"to":"worker", "message":message}), &ctx).await;
+            let Err(crate::tool::ToolError::Failed(reason)) = result else {
+                panic!("expected a refusal for {kind}")
+            };
+            assert_eq!(
+                reason,
+                format!(
+                    "This frame carries a permission or mode decision, which the person makes through the harness; it is not sent. The frame is {kind}."
+                )
+            );
+        }
+    }
+}
+
 /// The frame vocabulary is read here and nowhere else, by one parse: the
 /// tool cannot name `ganja-protocol`, so this is what stands between a
 /// reserved frame and a `send_message` that would deliver it as prose.
@@ -854,14 +907,12 @@ async fn a_lead_postbox_checks_the_body_before_selecting_a_transport() {
     let team = Team::new().await;
     let lead = Postbox::lead(&team.registry, None);
     let postbox: &dyn team::Postbox = &lead;
-    let text = serde_json::json!({"type":"team_permission_update"}).to_string();
-    let result = postbox
-        .deliver(
-            Address::Uds { path: team.session_socket_path("01234567") },
-            Body::Text { text, summary: None },
-        )
-        .await;
-    assert_eq!(result, Err(Undelivered::ConsentFrame { kind: "team_permission_update" }));
+    let frame = serde_json::json!({"type":"team_permission_update"});
+    let address = Address::Uds { path: team.session_socket_path("01234567") };
+    for body in [Body::Text { text: frame.to_string(), summary: None }, Body::Frame(frame)] {
+        let result = postbox.deliver(address.clone(), body).await;
+        assert_eq!(result, Err(Undelivered::ConsentFrame { kind: "team_permission_update" }));
+    }
 }
 
 /// Names are matched the way the team made them unique, and what comes
