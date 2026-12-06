@@ -176,8 +176,16 @@ fn serve_refuses_a_runtime_directory_it_does_not_own() {
     std::fs::create_dir(&directory).expect("create fixture directory");
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777))
         .expect("set fixture mode independently of the umask");
-    let refused = ganja_tool::socket::prepare_directory(&directory);
-    assert!(refused.is_err(), "the existing directory is not private");
+    let refusal = ganja_serve::socket::prepare_directory(&directory)
+        .expect_err("the existing directory is not private");
+    assert!(refusal.to_string().contains(directory.to_str().expect("temporary path")));
+    assert!(matches!(
+        refusal,
+        ganja_serve::ServeError::UnsafeSocketDirectory {
+            path,
+            reason: ganja_serve::socket::DirectoryRefusal::Permissions { mode: 0o777 },
+        } if path == directory
+    ));
     assert_eq!(std::fs::read_dir(&directory).expect("read fixture").count(), 0);
 }
 

@@ -193,9 +193,8 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
 #[cfg(unix)]
 fn launch_credential() -> Result<ganja_serve::Credentials> {
     let directory = ganja_tool::socket::directory();
-    ganja_tool::socket::prepare_directory(&directory).with_context(|| {
-        format!("cannot prepare {}; set GANJA_SERVER_PASSWORD instead", directory.display())
-    })?;
+    ganja_serve::socket::prepare_directory(&directory)
+        .context("cannot prepare the credential directory; set GANJA_SERVER_PASSWORD instead")?;
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow::anyhow!("could not generate the server credential: {error}"))?;
