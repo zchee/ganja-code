@@ -15,18 +15,26 @@ pub(crate) struct ShellCommand<'a> {
     pub(crate) text: &'a str,
     pub(crate) name: Option<&'a str>,
     pub(crate) words: Vec<String>,
+    alternate_words: Option<Vec<String>>,
 }
 
 impl ShellCommand<'_> {
     /// Additional deny/ask candidates, never a basis for allowing the wrapper.
     pub(crate) fn wrapper_suffixes(&self) -> impl Iterator<Item = &[String]> {
-        let wrapped =
-            self.words.first().and_then(|word| word.rsplit('/').next()).and_then(shell_name)
-                == Some(ShellName::Wrapper);
-        (1..self.words.len()).take_while(move |_| wrapped).filter_map(|i| {
-            let word = &self.words[i];
-            (!word.starts_with('-') && assignment_value(word).is_none()).then(|| &self.words[i..])
+        self.deny_word_candidates().flat_map(|words| {
+            let wrapped =
+                words.first().and_then(|word| word.rsplit('/').next()).and_then(shell_name)
+                    == Some(ShellName::Wrapper);
+            (1..words.len()).take_while(move |_| wrapped).filter_map(move |i| {
+                let word = &words[i];
+                (!word.starts_with('-') && assignment_value(word).is_none()).then(|| &words[i..])
+            })
         })
+    }
+
+    /// Whole-command readings for restrictive rules; each keeps the shell's word boundaries.
+    pub(crate) fn deny_word_candidates(&self) -> impl Iterator<Item = &[String]> {
+        std::iter::once(self.words.as_slice()).chain(self.alternate_words.as_deref())
     }
 }
 
@@ -56,7 +64,7 @@ impl<'a> ShellView<'a> {
             if node.kind() == "file_redirect"
                 && let Some(target) = node.child_by_field_name("destination")
             {
-                view.inspectable &= dequote(&source[target.byte_range()]).1;
+                view.inspectable &= dequote(&source[target.byte_range()], false).1;
             }
             if matches!(node.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect")
                 && node.parent().is_some_and(|p| {
@@ -95,13 +103,17 @@ impl<'a> ShellView<'a> {
             };
             if let Some(name) = name {
                 endings.insert(node.end_byte(), (view.commands.len(), node.start_byte()));
-                let (words, literal) =
-                    if name.is_some() { command_words(node, source) } else { (Vec::new(), false) };
+                let (words, alternate_words, literal) = if name.is_some() {
+                    command_words(node, source)
+                } else {
+                    (Vec::new(), None, false)
+                };
                 view.inspectable &= literal;
                 view.commands.push(ShellCommand {
                     text: &source[node.byte_range()],
                     name: name.map(|n| &source[n.byte_range()]),
                     words,
+                    alternate_words,
                 });
             }
             if cursor.goto_first_child() {
@@ -155,8 +167,8 @@ fn shell_name(name: &str) -> Option<ShellName> {
     })
 }
 
-fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, bool) {
-    let mut words = Vec::new();
+fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, Option<Vec<String>>, bool) {
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut literal = true;
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
@@ -165,9 +177,14 @@ fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, bool) {
             if matches!(cursor.field_name(), Some("name" | "argument"))
                 || matches!(node.kind(), "declaration_command" | "unset_command" | "test_command")
             {
-                let (word, plain) = dequote(&source[child.byte_range()]);
-                literal &= plain;
-                words.push(word);
+                let range = child.byte_range();
+                if let Some(prev) = spans.last_mut()
+                    && source.as_bytes()[prev.end..range.start].chunks(2).all(|c| c == b"\\\n")
+                {
+                    prev.end = range.end;
+                } else {
+                    spans.push(range);
+                }
             } else if child.kind() == "variable_assignment" {
                 literal = false;
             }
@@ -176,8 +193,24 @@ fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, bool) {
             }
         }
     }
+    let mut words = Vec::with_capacity(spans.len());
+    let mut alternate: Option<Vec<String>> = None;
+    for span in spans {
+        let raw = &source[span];
+        let (word, plain) = dequote(raw, false);
+        literal &= plain;
+        if raw.contains("$\"") {
+            let other = dequote(raw, true).0;
+            if other != word || alternate.is_some() {
+                alternate.get_or_insert_with(|| words.clone()).push(other);
+            }
+        } else if let Some(other) = &mut alternate {
+            other.push(word.clone());
+        }
+        words.push(word);
+    }
     if words.is_empty() {
-        return (words, false);
+        return (words, alternate, false);
     }
     let name = words[0].rsplit('/').next().unwrap_or_default();
     let args = &words[1..];
@@ -203,12 +236,12 @@ fn command_words(node: Node<'_>, source: &str) -> (Vec<String>, bool) {
             ) || !args.iter().any(|a| a.starts_with('-'))
         }
     };
-    (words, literal)
+    (words, alternate, literal)
 }
 
 // Shell-quoting libraries generate escaped text or split POSIX command lines;
 // here the grammar has already identified one word and no expansion may run.
-fn dequote(raw: &str) -> (String, bool) {
+fn dequote(raw: &str, keep_locale_dollar: bool) -> (String, bool) {
     let mut chars = raw.chars().peekable();
     let mut bytes = Vec::with_capacity(raw.len());
     let mut quote = None;
@@ -223,6 +256,9 @@ fn dequote(raw: &str) -> (String, bool) {
         if quote.is_none() && c == '$' && matches!(chars.peek(), Some('\'' | '"')) {
             literal = false;
             quote = chars.next();
+            if keep_locale_dollar && quote == Some('"') {
+                bytes.push(b'$');
+            }
             ansi = quote == Some('\'');
             continue;
         }

@@ -1,5 +1,24 @@
 use super::ShellView;
 
+#[path = "../tests/shell_differential/cases.rs"]
+mod cases;
+
+#[test]
+fn the_view_keeps_the_argument_bytes_checked_by_the_real_shells() {
+    for &(word, bash, zsh) in cases::WORDS {
+        let source = format!("printf '%s\\0' {word}");
+        let view = ShellView::parse(&source);
+        assert_eq!(view.commands.len(), 1, "{word:?}");
+        let actual: Vec<_> = view.commands[0].deny_word_candidates().collect();
+        let mut expected = vec![vec!["printf", "%s\\0", bash]];
+        if bash != zsh {
+            assert!(!view.inspectable, "{word:?}");
+            expected.push(vec!["printf", "%s\\0", zsh]);
+        }
+        assert_eq!(actual, expected, "{word:?}");
+    }
+}
+
 #[test]
 fn incomplete_input_keeps_the_commands_available_for_denials() {
     let view = ShellView::parse("first | second &&");
