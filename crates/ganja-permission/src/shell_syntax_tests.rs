@@ -98,3 +98,102 @@ fn simple_commands_keep_their_own_source_and_name() {
         assert_eq!(&actual, expected, "{source:?}");
     }
 }
+
+#[test]
+fn wrappers_shell_modifiers_and_state_changes_require_inspection() {
+    use super::{ShellName, shell_name};
+    for name in [
+        "env",
+        "sudo",
+        "doas",
+        "nohup",
+        "nice",
+        "ionice",
+        "time",
+        "timeout",
+        "stdbuf",
+        "xargs",
+        "command",
+        "builtin",
+        "exec",
+        "noglob",
+        "nocorrect",
+        "-",
+    ] {
+        assert_eq!(shell_name(name), Some(ShellName::Wrapper), "{name}");
+    }
+    for name in [
+        "alias",
+        "unalias",
+        "hash",
+        "set",
+        "setopt",
+        "unsetopt",
+        "shopt",
+        "enable",
+        "disable",
+        "emulate",
+        "zmodload",
+        "autoload",
+        "functions",
+        "unfunction",
+        "export",
+        "typeset",
+        "declare",
+        "local",
+        "readonly",
+        "read",
+        "mapfile",
+        "readarray",
+        "getopts",
+        "vared",
+        "zparseopts",
+        "trap",
+    ] {
+        assert_eq!(shell_name(name), Some(ShellName::ChangesState), "{name}");
+    }
+    for name in ["foreach", "repeat", "always", "end"] {
+        assert_eq!(shell_name(name), Some(ShellName::Reserved), "{name}");
+    }
+    for name in ["print", "printf"] {
+        assert_eq!(shell_name(name), Some(ShellName::Output), "{name}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn every_builtin_and_reserved_word_of_both_shells_is_classified() {
+    use std::process::Command;
+
+    let home = tempfile::tempdir().expect("create empty shell home");
+    let bash = ["/bin/bash", "/usr/bin/bash"]
+        .into_iter()
+        .find(|s| std::path::Path::new(s).exists())
+        .expect("bash is required for the shell inventory");
+    for (shell, args) in [
+        (bash, &["--noprofile", "--norc", "-c", "compgen -A builtin; compgen -A keyword"][..]),
+        (
+            "/bin/zsh",
+            &["-f", "-c", "print -rl -- ${(k)builtins} ${(k)dis_builtins} $reswords $dis_reswords"]
+                [..],
+        ),
+    ] {
+        let output = Command::new(shell)
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("ZDOTDIR", home.path())
+            .env("LC_ALL", "C")
+            .output()
+            .expect("enumerate shell names");
+        assert!(output.status.success(), "{shell}: {}", String::from_utf8_lossy(&output.stderr));
+        let names = String::from_utf8(output.stdout).expect("shell names are text");
+        assert!(names.lines().any(|name| name == "true"), "{shell} returned no builtin inventory");
+        assert!(names.lines().any(|name| name == "then"), "{shell} returned no reserved words");
+        let missing: Vec<_> = names
+            .lines()
+            .filter(|name| !name.is_empty() && super::shell_name(name).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{shell}: {missing:?}");
+    }
+}
