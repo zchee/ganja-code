@@ -216,9 +216,9 @@ fn agy_raises_the_foreign_gate_because_it_now_spawns() {
 #[test]
 fn a_spawn_onto_a_foreign_cli_always_asks_and_only_a_deny_can_change_that() {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let shims = [MemberBackend::Codex, MemberBackend::Agy, MemberBackend::Grok];
-
-    for backend in shims {
+    for backend in
+        [MemberBackend::Claude, MemberBackend::Codex, MemberBackend::Agy, MemberBackend::Grok]
+    {
         let name = backend_name(backend);
 
         // No stored rule at all: the spawn is asked about, and being asked
@@ -269,10 +269,7 @@ fn a_spawn_onto_a_foreign_cli_always_asks_and_only_a_deny_can_change_that() {
         assert_eq!(other.action(), expected, "{name}");
     }
 
-    // P25's three surfaces are untouched by any of it: an in-project
-    // spawn still raises nothing at all, which is `posture.rs`'s own
-    // `Allow` default and the thing this clause must not have moved.
-    for backend in [MemberBackend::InProcess, MemberBackend::Ganja, MemberBackend::Claude] {
+    for backend in [MemberBackend::InProcess, MemberBackend::Ganja, MemberBackend::Cloud] {
         let gate = spawn_gate(
             // Even with a deny stored for every backend name there is:
             // the clause is not read for these surfaces at all.
@@ -286,6 +283,15 @@ fn a_spawn_onto_a_foreign_cli_always_asks_and_only_a_deny_can_change_that() {
         assert_eq!(gate.action(), Decision::Allow);
         assert_eq!(gate.refusal(), None);
     }
+}
+
+#[test]
+fn a_claude_spawn_inside_the_project_asks() {
+    let project = tempfile::tempdir().expect("a project directory");
+    let gate = spawn_gate(&lead(Vec::new()), project.path(), project.path(), MemberBackend::Claude);
+    assert_eq!(gate.directory, None);
+    assert_eq!(gate.foreign, Some((MemberBackend::Claude, Decision::Ask)));
+    assert_eq!(gate.action(), Decision::Ask);
 }
 
 /// Nothing asked, nothing to answer.
