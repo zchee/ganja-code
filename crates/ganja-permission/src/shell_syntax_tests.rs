@@ -145,18 +145,57 @@ fn a_quoted_argument_with_punctuation_is_inert() {
 
 #[test]
 fn a_name_produced_by_an_expansion_asks() {
-    for source in [
-        "$name value",
-        "first *",
-        "first =value",
-        "first ~name",
-        "first x=~name",
-        "first $(second)",
-        "A=b first",
-        "A=b; first",
-        "sh -c 'true'",
-        "first > $target",
-    ] {
+    assert!(!ShellView::parse("$name value").inspectable);
+}
+
+#[test]
+fn expanded_arguments_and_redirect_targets_are_not_inert() {
+    for source in ["first $(second)", "first $((1 + 1))", "first <(true)", "first > $target"] {
+        assert!(!ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
+fn unquoted_glob_characters_are_not_inert() {
+    for source in ["first *", "first ?", "first [ab]"] {
+        assert!(!ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
+fn a_word_starting_with_equals_is_not_inert() {
+    assert!(!ShellView::parse("first =value").inspectable);
+}
+
+#[test]
+fn a_named_home_is_not_inert() {
+    for source in ["first ~name", "first x=~name", "first x=dir:~name"] {
+        assert!(!ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
+fn a_leading_assignment_is_not_inert() {
+    for source in ["A=b first", "A=b; first"] {
+        assert!(!ShellView::parse(source).inspectable, "{source}");
+    }
+}
+
+#[test]
+fn a_function_definition_keeps_later_commands_visible_but_not_inert() {
+    let view = ShellView::parse("sample() { true; }; printf ok");
+    assert!(!view.inspectable);
+    assert!(view.commands.iter().any(|command| command.words == ["printf", "ok"]));
+}
+
+#[test]
+fn a_shell_given_an_inline_program_is_not_inert() {
+    assert!(!ShellView::parse("sh -c 'true'").inspectable);
+}
+
+#[test]
+fn escape_decoding_quotes_are_not_inert() {
+    for source in ["first $'value'", "first $\"value\""] {
         assert!(!ShellView::parse(source).inspectable, "{source}");
     }
 }
