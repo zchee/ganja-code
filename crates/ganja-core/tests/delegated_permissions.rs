@@ -50,12 +50,13 @@ fn lead_permissions(config: &Config) -> Permissions {
 }
 
 async fn assert_task_bash(config: &Config, lead: Permissions, expected: Decision) {
+    assert_task_bash_as(config, lead, "general", expected).await;
+}
+
+async fn assert_task_bash_as(config: &Config, lead: Permissions, target: &str, expected: Decision) {
     let (bash, calls) = RecorderTool::new("bash", "record", "recorded");
     let (provider, requests) = ScriptedProvider::new(vec![
-        tool_call(
-            "task",
-            json!({"description":"check", "prompt":"check", "subagent_type":"general"}),
-        ),
+        tool_call("task", json!({"description":"check", "prompt":"check", "subagent_type":target})),
         tool_call("bash", json!({"command":"true"})),
         says("child finished"),
         says("parent finished"),
@@ -173,6 +174,22 @@ async fn the_session_agents_project_deny_stays_on_delegated_work() {
     let restricted = Config::load(&checkout).expect("load the session agent file");
     assert_task_bash(&restricted, lead_permissions(&restricted), Decision::Deny).await;
     assert_teammate_bash(&restricted, lead_permissions(&restricted), Decision::Deny).await;
+}
+
+#[tokio::test]
+async fn a_project_agent_rule_binds_a_child_running_as_that_agent() {
+    let Some((_config, _lead)) = isolated(
+        "a_project_agent_rule_binds_a_child_running_as_that_agent",
+        "[permission]\nbash='allow'",
+        "",
+    ) else {
+        return;
+    };
+    let checkout = std::env::current_dir().expect("fixture checkout");
+    plant(&checkout, ".ganja/agents/explore.md", "---\ntools: read\n---\nRead the project.");
+    let config = Config::load(&checkout).expect("load the child agent file");
+    assert_task_bash_as(&config, lead_permissions(&config), "explore", Decision::Deny).await;
+    assert_task_bash_as(&config, lead_permissions(&config), "general", Decision::Allow).await;
 }
 
 async fn assert_teammate_bash(config: &Config, lead: Permissions, expected: Decision) {
