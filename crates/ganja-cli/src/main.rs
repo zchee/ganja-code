@@ -401,8 +401,8 @@ enum Command {
     Run(run::RunArgs),
     /// Serve the engine over HTTP until SIGINT or SIGTERM.
     ///
-    /// On Unix, the default loopback listener creates a private token file
-    /// unless GANJA_SERVER_PASSWORD is set. Other addresses and non-Unix
+    /// On Unix, any loopback listener creates a private token file unless
+    /// GANJA_SERVER_PASSWORD is set. Non-loopback listeners and non-Unix
     /// platforms require GANJA_SERVER_PASSWORD. Only GET /readyz is exempt
     /// from authentication.
     Serve(serve::ServeArgs),
