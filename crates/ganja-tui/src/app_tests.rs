@@ -9713,6 +9713,26 @@ async fn closing_the_dialog_mid_clone_leaves_no_panic_and_no_half_add() {
     assert!(leftovers.is_empty(), "and left no staging directory behind: {leftovers:?}");
 }
 
+#[test]
+fn only_a_disabled_permission_notice_explains_the_checkout_rule() {
+    let sentence = "A trusted table cannot lower an ask or deny rule declared in the project file.";
+    for (key, explains_rule) in [
+        ("permission", true),
+        ("agent.review.permission", true),
+        ("mcp.permission", false),
+        ("hooks", false),
+    ] {
+        let notice = crate::disabled_project_entry_notice(
+            Path::new("repo/ganja.toml"),
+            key,
+            Path::new("repo"),
+            Some(Path::new("home")),
+        );
+        assert_eq!(notice.ends_with(sentence), explains_rule, "{key}: {notice}");
+        assert_eq!(notice.lines().count(), 1);
+    }
+}
+
 /// **D474 pinned**: the reload notice names exactly what rebuilt
 /// in-session and what needs a restart — the honest split, verbatim.
 #[test]

@@ -88,6 +88,19 @@ pub(crate) async fn assemble(
         eprintln!("note: {notice}");
     }
     let project = Project::resolve(cwd);
+    if !config.disabled_project_entries.is_empty() {
+        let home = ganja_core::config::config_home();
+        for (file, key) in &config.disabled_project_entries {
+            let notice = ganja_tui::disabled_project_entry_notice(
+                file,
+                key,
+                project.root(),
+                home.as_deref(),
+            );
+            eprintln!("{notice}");
+            tracing::warn!("{notice}");
+        }
+    }
     // The project root, like every other roster resolved here: an agent
     // definition file under `.ganja/` belongs to the checkout rather than to
     // whichever subdirectory this process was started in.
