@@ -37,7 +37,7 @@ The `frames`, `client_routes`, `attach_resume`, and `attach` tests live in `ganj
 - Never share a socket-bound `Client` across paths. `reqwest`'s `unix_socket` routes every request of that client through one path, so each socket path gets its own `Client::on_socket` (`src/lib.rs`).
 - The frame vocabulary serve writes is declared in `src/sse.rs` as `FRAMES` = `connected`, `message`, `heartbeat`, `evicted`. Changing it on either side needs the pin in `ganja-cli/tests/frames.rs` updated.
 - Every shape this crate cannot read (unknown event `type`, undeclared body field, frame outside `FRAMES`) becomes one `ClientError::Skew`, and a stream that hits one ends. Do not add unknown-variant tolerance (pinned by `tests/wire.rs`).
-- `PendingPermission` and `Health` are declared whole with `deny_unknown_fields`. `SessionRow` is deliberately partial and must not copy `ganja-core`'s `SessionInfo`.
+- `PendingPermission` and `Health` reject unknown fields. After attaching, `Client::permissions()` returns each pending request's `asker` (the project file) and `learned` (the rules an always reply would remember). When omitted, they decode as `None` and an empty list. `SessionRow` is deliberately partial and must not copy `ganja-core`'s `SessionInfo`.
 - Error messages name the address, route or variable that would fix the problem.
 - `Credentials`, `Client`, and `Bootstrap` implement `Debug` by hand; passwords and bootstrap repository URLs are never rendered (pinned by `no_rendering_of_a_client_or_its_credential_shows_the_password` in `src/lib_tests.rs` and `bootstrap_debug_never_prints_repository_userinfo` in `src/bootstrap_tests.rs`).
 

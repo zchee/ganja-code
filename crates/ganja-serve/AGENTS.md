@@ -72,7 +72,7 @@ cargo depgate check --config depgate.toml         # the boundary rules above
 - Error mapping (`src/error.rs`), body `{"type", "message"}`: `SessionNotFound` is `404 not_found`; `Busy` is `409 conflict`; `HookRefused`, `MisdirectedCommand`, `TeamSpec`, `ProviderToolReach` and unparseable payloads are `400 invalid_request`; everything else is `500 unknown`.
 - `POST /team/{name}/message` accepts only the lead's name. Past the engine's shape checks it answers `200` with identical bytes for accept, refuse and drop; only a hold is announced (pinned by `tests/inbound_admission.rs`). `POST /peer/receipt` answers the same bytes whether or not the id is outstanding.
 - Socket files: directory `/tmp/ganja-<uid>/` at `0700` (refused otherwise, `UnsafeSocketDirectory`), socket `0600`, a live name is `SocketInUse`, a stale socket file is unlinked and reused. The `.lock` sibling is never removed; `NameLock::unlink_stale` requires the lock to be held (`src/socket.rs`).
-- `GET /permission` is projected by the journal's single ordered lossless consumer before advancing head, under the same lock as fresh stream registration. There is no separate permission tracker. The stored transcript remains debounced and is not synchronized to that head.
+- The journal updates `GET /permission` before advancing its head, under the same lock as fresh stream registration. Each pending row retains the event's `asker` and `learned` fields; absent `asker` and empty `learned` are omitted from the response. There is no separate permission tracker. The stored transcript remains debounced and is not synchronized to that head.
 
 ## Tests
 
