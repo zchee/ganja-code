@@ -27,8 +27,8 @@
 //!    [`Inbox::approve_shutdown`] once the turn has ended, and the app then
 //!    quits through the exit path it always had, so the MCP servers, the jobs
 //!    and the terminal are torn down in the order they always were.
-//!    `mode_set_request` maps onto `Command::SetPermissionMode` (D-15,
-//!    AC-19); `plan_approval_response` is stale by definition here, since
+//!    A `mode_set_request` carries its sender to the pane so a change to a
+//!    looser mode can be confirmed there. A `plan_approval_response` is stale by definition here, since
 //!    nothing in this build raises the request it would answer.
 //!
 //! # What is deliberately not here

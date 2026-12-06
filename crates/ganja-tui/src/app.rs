@@ -2435,6 +2435,7 @@ impl App {
         self.dirty = true;
     }
 
+    /// Applies a tighter posture or queues a local decision with its receipt deadline.
     async fn receive_member_mode(
         &mut self,
         request: ganja_protocol::team::RequestedMode,
@@ -2457,6 +2458,7 @@ impl App {
         }
     }
 
+    /// Removes obsolete mode confirmations without disturbing unrelated dialogs.
     fn retire_member_modes(&mut self, retire: impl Fn(Option<Instant>) -> bool) {
         let remove = |dialog: &PendingDialog| matches!(dialog, PendingDialog::Mode { expires, .. } if retire(*expires));
         let queued = self.queued_permissions.len();
@@ -2483,7 +2485,7 @@ impl App {
     /// ([`member::POLL`], half the lead's, because this is the side that has
     /// to notice a shutdown promptly). The pass reads the file and rules on
     /// every entry; what comes back is acted on here in §6.1's order — a
-    /// shutdown ahead of everything, the lead's modes sent to the engine, and
+    /// shutdown ahead of everything, the lead's mode requests considered in order, and
     /// the plain messages handed to the very lane a peer's message takes on
     /// the lead's side, which is what makes the seeded task the first turn
     /// with no mechanism of its own (§10.3-2).
