@@ -2390,3 +2390,29 @@ fn loads_started_together_report_unmatchable_answers_once() {
         assert_eq!(reported, 1, "one load reports, the rest stay quiet");
     }
 }
+
+/// After a literal `pushd`, a later relative path is placed from both the
+/// directory it moves to and the one it may fail to leave: a path inside
+/// from both is allowed, and one that leaves from either asks and names
+/// where it goes.
+#[test]
+fn a_path_after_a_pushd_is_placed_from_both_the_old_and_the_new_directory() {
+    let (_store, project, _elsewhere, mut permissions) = beside_a_project();
+    fs::create_dir(project.path().join("sub")).expect("the subdirectory is creatable");
+    permissions.rules.push(Rule {
+        permission: "shell".to_owned(),
+        pattern: "cat *".to_owned(),
+        action: Action::Allow,
+    });
+    let parent = resolve(project.path()).parent().expect("a project has a parent").to_owned();
+
+    let inside = permissions.gate("shell", &shell("pushd sub && cat notes"));
+    assert_eq!(inside.action, Decision::Allow, "{:?}", inside.directories);
+
+    for command in ["pushd sub && cat ../../notes", "pushd sub && cat ../notes"] {
+        let decision = permissions.gate("shell", &shell(command));
+
+        assert_eq!(decision.action, Decision::Ask, "{command}");
+        assert!(decision.directories.contains(&parent), "{command}: {:?}", decision.directories);
+    }
+}
