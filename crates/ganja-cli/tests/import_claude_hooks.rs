@@ -283,6 +283,12 @@ fn a_global_import_reads_claudes_home_and_writes_ganjas() {
     let written =
         fs::read_to_string(config_home(&home).join("ganja.toml")).expect("it was written");
     assert!(written.contains("./guard.sh"), "{written}");
+    let parsed: serde_json::Value = toml_edit::de::from_str(&written).expect("valid global config");
+    assert_eq!(
+        parsed["hooks"]["Stop"],
+        serde_json::json!([{ "hooks": [{ "type": "command", "command": "./done.sh" }] }]),
+        "only the supported command from the mixed group is written"
+    );
     assert!(!written.contains("./project.sh"), "{written}");
     assert!(!project.path().join("ganja.toml").exists(), "the project tier was not the target");
 }
