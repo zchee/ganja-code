@@ -91,6 +91,18 @@ fn a_deny_rule_reaches_through_a_wrapper() {
 }
 
 #[test]
+fn a_zsh_modifier_is_not_inert() {
+    let view = ShellView::parse("noglob true");
+    assert!(!view.inspectable);
+    assert!(view.commands[0].wrapper_suffixes().any(|words| words == ["true"]));
+}
+
+#[test]
+fn a_zsh_reserved_word_is_not_inert() {
+    assert!(!ShellView::parse("repeat 1 true").inspectable);
+}
+
+#[test]
 fn a_deny_rule_matches_a_quoted_or_escaped_name() {
     for source in [
         r#"'fi'rst 'two words'"#,
