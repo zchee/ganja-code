@@ -76,6 +76,19 @@ impl Home {
         self.config_home().join("ganja.toml")
     }
 
+    fn checkout_key(&self) -> String {
+        self.project()
+            .canonicalize()
+            .expect("checkout exists")
+            .to_str()
+            .expect("UTF-8 checkout path")
+            .to_owned()
+    }
+
+    fn scoped(&self, text: &str) -> String {
+        text.replace("[mcp.", &format!("[checkout.{}.mcp.", json!(self.checkout_key())))
+    }
+
     /// An invocation that runs in the project and sees only these homes.
     fn ganja(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ganja"));
@@ -125,6 +138,50 @@ fn plant(path: &Path, text: &str) {
         fs::create_dir_all(parent).expect("the fixture tree is creatable");
     }
     fs::write(path, text).expect("the fixture file is writable");
+}
+
+#[test]
+fn a_project_local_mcp_server_is_not_started() {
+    let home = Home::new();
+    plant(&home.project_config(), "[mcp.x]\ntype = 'local'\ncommand = ['./absent-program']\n");
+    let output = home.ganja().args(["mcp", "list"]).assert().success().get_output().stdout.clone();
+    let listing = String::from_utf8(output).expect("UTF-8 listing");
+    assert!(
+        listing.lines().any(|line| line.split_whitespace().take(2).eq(["x", "disabled"])),
+        "{listing}"
+    );
+    assert!(!listing.contains("absent-program"), "a disabled row shows no entry values");
+}
+
+#[test]
+fn a_listing_of_only_omitted_servers_shows_their_source_instead_of_an_address() {
+    let home = Home::new();
+    plant(&home.project_config(), "[mcp.'plugin:p:s']\ntype='local'\ncommand=['./absent-program']");
+    home.ganja()
+        .args(["mcp", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("plugin:p:s"))
+        .stdout(predicate::str::contains("disabled"))
+        .stdout(predicate::str::contains(home.project_config().display().to_string()))
+        .stdout(predicate::str::contains("absent-program").not());
+}
+
+#[test]
+fn adding_a_local_server_scopes_it_to_the_checkout_in_the_config_home() {
+    let home = Home::new();
+    home.ganja()
+        .args(["mcp", "add", "x", "--", "true"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(home.global_config().display().to_string()));
+    let root = home.project().canonicalize().expect("checkout exists");
+    let written = read(&home.global_config());
+    assert_eq!(
+        written["checkout"][root.to_str().expect("UTF-8 root")]["mcp"]["x"]["command"],
+        json!(["true"])
+    );
+    assert!(!home.project_config().exists());
 }
 
 /// The field sequence that motivated `--oauth`: an entry added without the
@@ -187,7 +244,7 @@ fn a_local_server_round_trips_through_the_loader_that_will_read_it() {
         .stdout(predicate::str::contains("Reconnect"));
 
     assert_eq!(
-        read(&home.project_config()),
+        read(&home.global_config())["checkout"][home.checkout_key().as_str()],
         json!({
             "mcp": {
                 "docs": {
@@ -212,7 +269,8 @@ fn a_local_server_round_trips_through_the_loader_that_will_read_it() {
         .stdout(predicate::str::contains("type         local"))
         .stdout(predicate::str::contains("bun server.ts"))
         .stdout(predicate::str::contains("timeout      9000"))
-        .stdout(predicate::str::contains(home.project_config().display().to_string()));
+        .stdout(predicate::str::contains(home.global_config().display().to_string()))
+        .stdout(predicate::str::contains("checkout table"));
 }
 
 #[test]
@@ -233,7 +291,10 @@ fn a_remote_server_round_trips_and_get_withholds_the_header_values() {
             "--disabled",
         ])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains(home.project_config().display().to_string()))
+        .stdout(predicate::str::contains("calls to this server will ask"))
+        .stdout(predicate::str::contains("swordfish").not());
 
     assert_eq!(
         read(&home.project_config())["mcp"]["hosted"],
@@ -259,12 +320,43 @@ fn a_remote_server_round_trips_and_get_withholds_the_header_values() {
         .stdout(predicate::str::contains("swordfish").not());
 }
 
+/// Assert both the persisted entry and the bytes surrounding it after each operation.
+fn check_scoped_edit_preserves_files(home: &Home, trusted: &str) {
+    let project = "# Maintained by the checkout.\ntheme = 'ganja'\n";
+    plant(&home.global_config(), trusted);
+    plant(&home.project_config(), project);
+    let before = read(&home.global_config());
+    home.ganja().args(["mcp", "add", "docs", "--", "bun", "server.ts"]).assert().success();
+    let added = fs::read_to_string(home.global_config()).expect("edited config home");
+    let appended = added.strip_prefix(trusted).expect("unrelated bytes stay in order");
+    let entry: Value = toml_edit::de::from_str(appended).expect("appended checkout table");
+    assert_eq!(
+        entry,
+        json!({"checkout": {(home.checkout_key()): {"mcp": {"docs": {"type": "local", "command": ["bun", "server.ts"]}}}}})
+    );
+    assert_eq!(fs::read_to_string(home.project_config()).expect("project after add"), project);
+    home.ganja()
+        .args(["mcp", "remove", "docs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("removed mcp server \"docs\""));
+    assert_eq!(
+        fs::read_to_string(home.global_config()).expect("trusted config after remove"),
+        trusted
+    );
+    assert_eq!(fs::read_to_string(home.project_config()).expect("project after remove"), project);
+    let after = read(&home.global_config());
+    assert_eq!(key_set(&after), key_set(&before));
+    assert_eq!(after, before);
+}
+
 #[test]
 fn an_edit_leaves_every_unrelated_key_exactly_as_it_found_it() {
     let home = Home::new();
-    plant(
-        &home.project_config(),
-        r#"model = "anthropic/claude-sonnet-4-5"
+    check_scoped_edit_preserves_files(
+        &home,
+        r#"# Keep the session defaults in this order.
+model = "anthropic/claude-sonnet-4-5"
 theme = "ganja"
 instructions = ["./NOTES.md"]
 
@@ -276,18 +368,6 @@ command = ["cat"]
 type = "local"
 "#,
     );
-    let before = read(&home.project_config());
-
-    home.ganja().args(["mcp", "add", "docs", "--", "bun", "server.ts"]).assert().success();
-    home.ganja()
-        .args(["mcp", "remove", "docs"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("removed mcp server \"docs\""));
-
-    let after = read(&home.project_config());
-    assert_eq!(after, before, "an add and its removal leave the file as it was");
-    assert_eq!(key_set(&after), key_set(&before), "no key was dropped, and none was invented");
 
     // And the loader still reads what is left — the entry the edit was never
     // about included.
@@ -306,9 +386,10 @@ fn a_key_this_build_does_not_have_survives_the_edit_it_cannot_be_loaded_through(
     // `config.rs`'s standing "unknown keys are refused by name" — but the
     // writer is not entitled to drop it, which is exactly why the file is
     // edited as a document and never as a typed `Config`.
-    plant(
-        &home.project_config(),
-        r#"theme = "ganja"
+    check_scoped_edit_preserves_files(
+        &home,
+        r#"# Preserve settings written by a newer build.
+theme = "ganja"
 
 [experimental]
 from = "a newer build"
@@ -319,14 +400,6 @@ command = ["cat"]
 type = "local"
 "#,
     );
-    let before = read(&home.project_config());
-
-    home.ganja().args(["mcp", "add", "docs", "--", "bun"]).assert().success();
-    home.ganja().args(["mcp", "remove", "docs"]).assert().success();
-
-    let after = read(&home.project_config());
-    assert_eq!(after, before, "the key nobody here understands is still there");
-    assert_eq!(key_set(&after), key_set(&before));
 
     // And the refusal is the loader's, by name, unchanged by any of this.
     home.ganja()
@@ -364,28 +437,29 @@ fn comment_lines(text: &str) -> Vec<String> {
 #[test]
 fn adding_to_a_commented_config_edits_it_and_keeps_every_comment_in_it() {
     let home = Home::new();
-    plant(&home.project_config(), COMMENTED);
+    let original = home.scoped(COMMENTED);
+    plant(&home.global_config(), &original);
 
     home.ganja()
         .args(["mcp", "add", "docs", "--", "bun", "server.ts"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(home.project_config().display().to_string()));
+        .stdout(predicate::str::contains(home.global_config().display().to_string()));
 
-    let after = fs::read_to_string(home.project_config()).expect("the fixture survives");
+    let after = fs::read_to_string(home.global_config()).expect("the fixture survives");
     assert_eq!(
         comment_lines(&after),
-        comment_lines(COMMENTED),
+        comment_lines(&original),
         "every comment line is still there, byte for byte"
     );
     // And every line that was not the inserted entry is untouched — which
     // catches reindentation and reordering that the comment check alone would
     // not.
-    let kept: Vec<&str> = COMMENTED.lines().collect();
+    let kept: Vec<&str> = original.lines().collect();
     let inserted: Vec<&str> = after.lines().filter(|line| !kept.contains(line)).collect();
     assert_eq!(
         inserted,
-        vec!["[mcp.docs]", "command = [\"bun\", \"server.ts\"]"],
+        vec![home.scoped("[mcp.docs]"), "command = [\"bun\", \"server.ts\"]".to_owned()],
         "the entry's own lines are the only new ones — `type = \"local\"` is \
          not among them because the entry it replaces nothing spells it too"
     );
@@ -396,7 +470,7 @@ fn adding_to_a_commented_config_edits_it_and_keeps_every_comment_in_it() {
         .assert()
         .success()
         .stdout(predicate::str::contains("bun server.ts"))
-        .stdout(predicate::str::contains(home.project_config().display().to_string()));
+        .stdout(predicate::str::contains(home.global_config().display().to_string()));
     home.ganja()
         .args(["mcp", "get", "tokens"])
         .assert()
@@ -407,21 +481,22 @@ fn adding_to_a_commented_config_edits_it_and_keeps_every_comment_in_it() {
 #[test]
 fn removing_from_a_commented_config_keeps_every_comment_in_it_too() {
     let home = Home::new();
-    plant(&home.project_config(), COMMENTED);
+    let original = home.scoped(COMMENTED);
+    plant(&home.global_config(), &original);
 
     home.ganja().args(["mcp", "add", "docs", "--", "bun"]).assert().success();
     home.ganja()
         .args(["mcp", "remove", "docs"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(home.project_config().display().to_string()));
+        .stdout(predicate::str::contains(home.global_config().display().to_string()));
 
     // Not merely "the comments survived" — an add and its removal give the
     // file back byte for byte, blank line included. That is the whole claim
     // the old refusal said could not be made.
     assert_eq!(
-        fs::read_to_string(home.project_config()).expect("the fixture survives"),
-        COMMENTED,
+        fs::read_to_string(home.global_config()).expect("the fixture survives"),
+        original,
         "an add and its removal leave the commented file exactly as it was"
     );
     home.ganja()
@@ -437,7 +512,8 @@ fn removing_from_a_commented_config_keeps_every_comment_in_it_too() {
 #[test]
 fn replacing_an_entry_leaves_it_where_it_was_with_its_comment_above_it() {
     let home = Home::new();
-    plant(&home.project_config(), COMMENTED);
+    let original = home.scoped(COMMENTED);
+    plant(&home.global_config(), &original);
 
     home.ganja()
         .args(["mcp", "add", "tokens", "--force", "--", "cat", "moved.json"])
@@ -446,8 +522,8 @@ fn replacing_an_entry_leaves_it_where_it_was_with_its_comment_above_it() {
         .stdout(predicate::str::contains("replaced mcp server \"tokens\""));
 
     assert_eq!(
-        fs::read_to_string(home.project_config()).expect("the fixture survives"),
-        COMMENTED.replace("tokens.json", "moved.json"),
+        fs::read_to_string(home.global_config()).expect("the fixture survives"),
+        original.replace("tokens.json", "moved.json"),
         "one value changed and nothing else did — not the comment above the \
          entry, not its position, not the blank lines around it"
     );
@@ -462,11 +538,12 @@ fn replacing_an_entry_leaves_it_where_it_was_with_its_comment_above_it() {
 fn adding_where_there_is_no_mcp_table_yet_creates_one_and_disturbs_nothing() {
     let home = Home::new();
     let before = "# the only thing configured here\ntheme = \"ganja\"\n";
-    plant(&home.project_config(), before);
+    plant(&home.global_config(), before);
 
     home.ganja().args(["mcp", "add", "docs", "--", "bun"]).assert().success();
 
-    let after = fs::read_to_string(home.project_config()).expect("the fixture survives");
+    let after = fs::read_to_string(home.global_config()).expect("the fixture survives");
+    assert!(after.contains(&home.scoped("[mcp.docs]")));
     assert!(
         after.starts_with(before),
         "the comment and the sibling key are the bytes they were, and the \
@@ -490,9 +567,9 @@ fn a_name_that_needs_quoting_round_trips_through_the_loader() {
     home.ganja().args(["mcp", "add", "tools.v2", "--", "bun"]).assert().success();
 
     assert!(
-        fs::read_to_string(home.project_config())
+        fs::read_to_string(home.global_config())
             .expect("the config exists")
-            .contains("[mcp.\"tools.v2\"]"),
+            .contains(&home.scoped("[mcp.\"tools.v2\"]")),
         "the dot is inside the name rather than a path through two tables"
     );
     home.ganja()
@@ -502,7 +579,7 @@ fn a_name_that_needs_quoting_round_trips_through_the_loader() {
         .stdout(predicate::str::contains("command      bun"));
     home.ganja().args(["mcp", "remove", "tools.v2"]).assert().success();
     assert_eq!(
-        read(&home.project_config()),
+        read(&home.global_config()),
         json!({}),
         "and the same name is what the removal found — a table this created \
          and then emptied leaves no header behind either"
@@ -521,7 +598,7 @@ fn a_tier_holding_the_older_config_is_refused_by_name() {
     let untouched = fs::read_to_string(&legacy).expect("the fixture exists");
 
     home.ganja()
-        .args(["mcp", "add", "docs", "--", "bun"])
+        .args(["mcp", "add", "docs", "--url", "https://example.invalid"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(legacy.display().to_string()))
@@ -556,7 +633,7 @@ fn a_tier_holding_the_older_config_is_refused_by_name() {
     let beside = fs::read_to_string(home.project_config()).expect("the fixture exists");
 
     home.ganja()
-        .args(["mcp", "add", "docs", "--", "bun"])
+        .args(["mcp", "add", "docs", "--url", "https://example.invalid"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(legacy.display().to_string()))
@@ -572,7 +649,7 @@ fn a_tier_holding_the_older_config_is_refused_by_name() {
     // do: with the legacy file gone, the same invocation lands.
     fs::remove_file(&legacy).expect("the source is removable");
     home.ganja()
-        .args(["mcp", "add", "docs", "--", "bun"])
+        .args(["mcp", "add", "docs", "--url", "https://example.invalid"])
         .assert()
         .success()
         .stdout(predicate::str::contains(home.project_config().display().to_string()));
@@ -609,7 +686,7 @@ fn a_url_the_loader_would_refuse_is_never_written() {
 #[test]
 fn a_file_that_does_not_parse_refuses_rather_than_being_overwritten() {
     let home = Home::new();
-    plant(&home.project_config(), "[unclosed\n");
+    plant(&home.global_config(), "[unclosed\n");
 
     home.ganja()
         .args(["mcp", "add", "docs", "--", "bun"])
@@ -617,7 +694,7 @@ fn a_file_that_does_not_parse_refuses_rather_than_being_overwritten() {
         .failure()
         .stderr(predicate::str::contains("could not be parsed"));
     assert_eq!(
-        fs::read_to_string(home.project_config()).expect("the fixture survives"),
+        fs::read_to_string(home.global_config()).expect("the fixture survives"),
         "[unclosed\n",
         "the file nobody could read is the file nobody overwrote"
     );
@@ -634,7 +711,7 @@ fn a_second_add_of_one_name_needs_force_and_then_replaces() {
         .failure()
         .stderr(predicate::str::contains("--force"));
     assert_eq!(
-        read(&home.project_config())["mcp"]["docs"]["command"],
+        read(&home.global_config())["checkout"][home.checkout_key().as_str()]["mcp"]["docs"]["command"],
         json!(["bun", "one.ts"]),
         "a refused add changes nothing"
     );
@@ -644,7 +721,10 @@ fn a_second_add_of_one_name_needs_force_and_then_replaces() {
         .assert()
         .success()
         .stdout(predicate::str::contains("replaced mcp server \"docs\""));
-    assert_eq!(read(&home.project_config())["mcp"]["docs"]["command"], json!(["bun", "two.ts"]));
+    assert_eq!(
+        read(&home.global_config())["checkout"][home.checkout_key().as_str()]["mcp"]["docs"]["command"],
+        json!(["bun", "two.ts"])
+    );
 }
 
 #[test]
@@ -670,7 +750,7 @@ fn global_writes_the_config_home_and_the_project_tier_overrides_it() {
         .assert()
         .success()
         .stderr(predicate::str::contains("also in"))
-        .stderr(predicate::str::contains("this project"));
+        .stderr(predicate::str::contains("checkout table's entry wins at load"));
 
     home.ganja()
         .args(["mcp", "get", "docs"])
@@ -678,7 +758,8 @@ fn global_writes_the_config_home_and_the_project_tier_overrides_it() {
         .success()
         .stdout(predicate::str::contains("bun project.ts"))
         .stdout(predicate::str::contains("overridden by"))
-        .stdout(predicate::str::contains(home.project_config().display().to_string()));
+        .stdout(predicate::str::contains(home.global_config().display().to_string()))
+        .stdout(predicate::str::contains("checkout table"));
 
     // Removing the project's says the global one is still there.
     home.ganja()
@@ -703,8 +784,8 @@ fn adding_globally_over_a_project_entry_says_which_tier_wins() {
         .args(["mcp", "add", "docs", "--global", "--", "bun", "global.ts"])
         .assert()
         .success()
-        .stderr(predicate::str::contains(home.project_config().display().to_string()))
-        .stderr(predicate::str::contains("this project's entry wins at load"));
+        .stderr(predicate::str::contains(home.global_config().display().to_string()))
+        .stderr(predicate::str::contains("checkout table's entry wins at load"));
 }
 
 #[test]
