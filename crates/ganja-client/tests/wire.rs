@@ -255,7 +255,7 @@ async fn fixed_headers_do_not_override_json_or_stream_protocol_headers() {
 }
 
 #[tokio::test]
-async fn a_configured_credential_travels_as_basic_auth_on_every_route() {
+async fn http_to_a_loopback_ip_literal_still_carries_the_credential() {
     let stub = Stub::always(Reply::ok(HEALTHY)).await;
     let client = Client::new(stub.address(), Some(Credentials::new("ganja", "hunter2")))
         .expect("the stub's address is usable");

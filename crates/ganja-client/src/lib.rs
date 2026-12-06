@@ -19,8 +19,8 @@
 //! A server is reached at a TCP base ([`Client::new`]) or at a session's own
 //! Unix socket ([`Client::on_socket`]), and everything above the connection is
 //! the same bytes — one wire, spoken by one client. What differs is *which
-//! routes answer*: `ganja-serve`'s socket serves exactly three — `GET
-//! /global/health`, `GET /team`, `POST /team/{name}/message` — and every
+//! routes answer*: `ganja-serve`'s socket serves exactly four — `GET
+//! /global/health`, `GET /team`, `POST /team/{name}/message`, `POST /peer/receipt` — and every
 //! other route this client declares is TCP's alone, `404` over a socket.
 //! The socket form rides `reqwest`'s own
 //! `ClientBuilder::unix_socket`, which routes **every** request of that
@@ -28,13 +28,10 @@
 //! exactly one socket for its whole life and never switches: one client per
 //! socket path, which is also why the form takes no credential — a same-uid
 //! socket is authorized by the filesystem, and the server's guard asks it for
-//! none. Of the three, this crate declares [`Client::health`] alone: it is
+//! none. Of the four, this crate declares [`Client::health`] alone: it is
 //! what `ganja sessions --live` maps a live socket back to its session with.
-//! The two team routes have one caller, the engine's own deliver arm, whose
-//! private `Socket` lives in `crates/ganja-core/src/subagent.rs`. CI's internal
-//! dependency allowlist forbids `ganja-core → ganja-client`: reversing that
-//! edge would make this pure consumer a dependency of the engine, so that
-//! `Socket` intentionally speaks the two routes itself.
+//! The engine calls the team and receipt routes directly because its
+//! dependency rules forbid `ganja-core → ganja-client`.
 //!
 //! # Version skew is unsupported, and refused readably
 //!
@@ -548,6 +545,18 @@ impl Client {
                 "it carries a query or a fragment, and every route is spelled after the \
                  address, so no request would reach its route; give the address without them",
             ));
+        }
+        if credentials.is_some() && parsed.scheme() == "http" {
+            let loopback = parsed.host_str().is_some_and(|host| {
+                let host =
+                    host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')).unwrap_or(host);
+                host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            });
+            if !loopback {
+                return Err(refused(
+                    "a credential requires HTTPS or a loopback IP literal; use 127.0.0.1 instead of localhost",
+                ));
+            }
         }
         // Trailing slashes are stripped so every route below can be written
         // the way the router spells it.
