@@ -2,12 +2,18 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
-use ganja_core::Config;
+use futures::StreamExt as _;
 use ganja_core::command::Registry;
 use ganja_core::config::{CONFIG_ENV, CONFIG_HOME_ENV};
+use ganja_core::permission::Permissions;
 use ganja_core::plugin::Store;
-use ganja_testkit::plant;
+use ganja_core::protocol::{Command as Input, Event, PermissionReply};
+use ganja_core::tool::Registry as Tools;
+use ganja_core::{Config, Engine};
+use ganja_testkit::{ScriptedProvider, drain, plant, says};
 
 /// Each config load consults process-wide paths. Set them before the test process starts.
 fn isolated(name: &str) -> Option<PathBuf> {
@@ -17,7 +23,9 @@ fn isolated(name: &str) -> Option<PathBuf> {
     }
     let temp = tempfile::tempdir().expect("temporary command home");
     let root = temp.path();
+    std::fs::create_dir_all(root.join("checkout/.git")).expect("create temporary checkout");
     let result = Command::new(std::env::current_exe().expect("test binary"))
+        .current_dir(root.join("checkout"))
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, root)
         .env("HOME", root)
@@ -29,6 +37,233 @@ fn isolated(name: &str) -> Option<PathBuf> {
         .expect("isolated command test starts");
     assert!(result.success(), "isolated command test {name} failed: {result}");
     None
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+async fn requested(
+    engine: &Engine,
+) -> (futures::stream::BoxStream<'static, Event>, ganja_core::protocol::PermissionId) {
+    let mut events = engine.subscribe().await.expect("subscribe before sending");
+    tokio::time::timeout(
+        PATIENCE,
+        engine.send(Input::RunCommand { name: "sample".into(), args: String::new() }),
+    )
+    .await
+    .expect("sending must not wait for consent")
+    .expect("command is registered");
+    let id = tokio::time::timeout(PATIENCE, async {
+        while let Some(event) = events.next().await {
+            match event {
+                Event::PermissionRequested { id, tool, args, learned, asker, .. } => {
+                    assert_eq!(tool, "bash");
+                    assert_eq!(args["command"], "printf approved");
+                    assert!(learned.is_empty());
+                    assert_eq!(
+                        asker.as_deref().map(Path::new),
+                        Some(
+                            std::env::current_dir()
+                                .unwrap()
+                                .join(".ganja/commands/sample.md")
+                                .as_path()
+                        )
+                    );
+                    return id;
+                }
+                Event::MessageStarted { .. } | Event::MessageFinished { .. } => {
+                    panic!("a user or assistant message preceded consent")
+                }
+                _ => {}
+            }
+        }
+        panic!("event stream closed before consent");
+    })
+    .await
+    .expect("permission request arrives");
+    (events, id)
+}
+
+#[tokio::test]
+async fn a_project_command_substitution_asks_before_the_prompt_is_built() {
+    let Some(home) = isolated("a_project_command_substitution_asks_before_the_prompt_is_built")
+    else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    let config = Config::load(&project).expect("isolated config loads");
+    let (provider, requests) = ScriptedProvider::new(vec![says("finished")]);
+    let engine = Engine::new(
+        provider,
+        "sample",
+        Arc::new(Tools::new(Vec::new())),
+        Permissions::load(&project),
+    )
+    .with_commands(Arc::new(Registry::build(&config, &project)));
+    let (mut events, id) = requested(&engine).await;
+    assert!(requests.lock().unwrap().is_empty());
+    engine
+        .send(Input::ReplyPermission { id, reply: PermissionReply::Once })
+        .await
+        .expect("approve this call");
+    tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("allowed turn finishes");
+    let requests = requests.lock().unwrap();
+    let prompt: String = requests[0]
+        .messages
+        .iter()
+        .filter(|m| m.role == ganja_core::protocol::Role::User)
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| p.as_text())
+        .collect();
+    assert_eq!(prompt, "sample approved");
+}
+
+fn persistent_fixture(project: &Path, storage: &ganja_core::Storage, config: &Config) -> Engine {
+    let (provider, _) = ScriptedProvider::new(vec![says("finished"), says("again")]);
+    let mut permissions = Permissions::load(project);
+    permissions.set_baseline(config.permission.rules());
+    let mut engine = Engine::persistent(
+        provider,
+        "sample",
+        Arc::new(Tools::new(Vec::new())),
+        permissions,
+        storage.clone(),
+    )
+    .with_commands(Arc::new(Registry::build(config, project)));
+    if let Some(hooks) = ganja_core::hook::Hooks::new(&config.hooks, project) {
+        engine = engine.with_hooks(hooks);
+    }
+    engine
+}
+
+#[tokio::test]
+async fn cancelling_during_a_substitution_ask_stores_no_user_message() {
+    let Some(home) = isolated("cancelling_during_a_substitution_ask_stores_no_user_message") else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    let config = Config::load(&project).expect("isolated config loads");
+    let storage = ganja_core::Storage::open(home.join("sessions"));
+    let engine = persistent_fixture(&project, &storage, &config);
+    let (mut events, _) = requested(&engine).await;
+    tokio::time::timeout(PATIENCE, async {
+        engine.send(Input::CancelTurn).await.expect("cancel reaches the turn");
+        let seen = drain(&mut events).await;
+        assert!(matches!(
+            seen.last(),
+            Some(Event::MessageFinished {
+                reason: ganja_core::protocol::FinishReason::Cancelled,
+                ..
+            })
+        ));
+        assert!(
+            storage
+                .load_transcript(&engine.session_id())
+                .expect("read cancelled turn")
+                .iter()
+                .all(|m| m.role != ganja_core::protocol::Role::User)
+        );
+        engine
+            .send(Input::SendPrompt {
+                text: "next".into(),
+                mentions: Vec::new(),
+                skills: Vec::new(),
+                session_mentions: Vec::new(),
+                peers: Vec::new(),
+            })
+            .await
+            .expect("next prompt starts");
+        assert!(matches!(
+            drain(&mut events).await.last(),
+            Some(Event::MessageFinished {
+                reason: ganja_core::protocol::FinishReason::Completed,
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("turn releases the slot after cancellation");
+}
+
+#[tokio::test]
+async fn a_project_command_substitution_obeys_a_deny_rule_under_bypass() {
+    let Some(home) = isolated("a_project_command_substitution_obeys_a_deny_rule_under_bypass")
+    else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    plant(&home.join("ganja"), "ganja.toml", "[permission]\nbash = 'deny'\n");
+    let storage = ganja_core::Storage::open(home.join("sessions"));
+    let engine =
+        persistent_fixture(&project, &storage, &Config::load(&project).expect("config loads"));
+    let mut events = engine.subscribe().await.expect("subscribe");
+    engine
+        .send(Input::SetPermissionMode { mode: ganja_core::protocol::PermissionMode::Bypass })
+        .await
+        .expect("set bypass");
+    engine
+        .send(Input::RunCommand { name: "sample".into(), args: String::new() })
+        .await
+        .expect("send command");
+    let seen =
+        tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("denied turn finishes");
+    assert!(!seen.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    let transcript = storage.load_transcript(&engine.session_id()).expect("stored turn");
+    let prompt: String = transcript
+        .iter()
+        .filter(|m| m.role == ganja_core::protocol::Role::User)
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| p.as_text())
+        .collect();
+    assert!(
+        prompt.starts_with(&format!("sample {}", ganja_tool::permission_text::DENIED_PREFIX)),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn always_on_a_substitution_ask_stores_no_rule() {
+    let Some(home) = isolated("always_on_a_substitution_ask_stores_no_rule") else {
+        return;
+    };
+    let project = home.join("checkout");
+    plant(&project, ".ganja/commands/sample.md", "sample !`printf approved`");
+    let config = Config::load(&project).expect("isolated config loads");
+    let storage = ganja_core::Storage::open(home.join("sessions"));
+    let engine = persistent_fixture(&project, &storage, &config);
+    let store = ganja_core::project::Project::resolve(&project)
+        .data_dir()
+        .expect("isolated project store")
+        .join(ganja_core::permission::FILE);
+    let (mut events, id) = requested(&engine).await;
+    engine
+        .send(Input::ReplyPermission { id, reply: PermissionReply::Always })
+        .await
+        .expect("approve this call");
+    tokio::time::timeout(PATIENCE, drain(&mut events)).await.expect("first turn finishes");
+    assert!(!store.exists());
+    let transcript = storage.load_transcript(&engine.session_id()).expect("stored turn");
+    assert!(
+        transcript
+            .iter()
+            .filter(|m| m.role == ganja_core::protocol::Role::User)
+            .flat_map(|m| &m.parts)
+            .any(|p| p.as_text() == Some("sample approved"))
+    );
+    engine
+        .send(Input::RunCommand { name: "sample".into(), args: String::new() })
+        .await
+        .expect("repeat command");
+    let second = tokio::time::timeout(
+        PATIENCE,
+        ganja_testkit::drain_answering(&engine, &mut events, PermissionReply::Reject),
+    )
+    .await
+    .expect("second turn finishes");
+    assert!(second.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    assert!(!store.exists());
 }
 
 fn install_command(market: &Path) {
