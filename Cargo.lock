@@ -1453,6 +1453,7 @@ dependencies = [
  "assert_cmd",
  "axum",
  "axum-server",
+ "base64 0.23.1",
  "clap",
  "clap_complete",
  "etcetera",

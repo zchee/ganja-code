@@ -27,6 +27,7 @@ struct Served {
     child: Reaped,
     address: std::net::SocketAddr,
     data: TempDir,
+    attach_data: TempDir,
     _config: TempDir,
 }
 
@@ -71,7 +72,7 @@ impl Served {
         if port != 0 {
             assert_eq!(address.port(), port);
         }
-        Self { child, address, data, _config: config }
+        Self { child, address, data, attach_data: temporary(), _config: config }
     }
 
     /// One `ganja run --attach` against this server, answering its stdout.
@@ -82,7 +83,6 @@ impl Served {
     /// the socket rather than this process's.
     fn attached_run(&mut self, arguments: &[&str]) -> String {
         let elsewhere = temporary();
-        let data = temporary();
         let config = temporary();
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ganja"));
@@ -90,7 +90,8 @@ impl Served {
             .args(["run", "--attach", &format!("http://{}", self.address)])
             .args(arguments)
             .current_dir(elsewhere.path())
-            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_DATA_HOME", self.attach_data.path())
+            .env("RUST_LOG", "trace")
             .env("XDG_CONFIG_HOME", config.path())
             .env("HOME", config.path())
             // A closed pipe: `run` reads standard input whole when it is not
@@ -194,9 +195,12 @@ fn serve_refuses_a_runtime_directory_it_does_not_own() {
     assert_eq!(std::fs::read_dir(&directory).expect("read fixture").count(), 0);
 }
 
+/// The CLI mints the per-launch token, so this exercises the real server and attaching process.
 #[test]
 fn serve_without_a_password_writes_a_private_token_and_attach_reads_it() {
     use std::os::unix::fs::PermissionsExt as _;
+
+    use base64::Engine as _;
 
     let project = temporary();
     std::fs::write(project.path().join("script.json"), one_word().to_string()).expect("script");
@@ -218,16 +222,28 @@ fn serve_without_a_password_writes_a_private_token_and_attach_reads_it() {
     assert!(stderr.contains(path.to_str().expect("runtime path is ASCII")));
     assert!(!stderr.contains(token.trim()), "the value must not reach stderr");
 
-    let mut logged_request = false;
-    for entry in std::fs::read_dir(served.data.path().join("ganja/log")).expect("server logs") {
-        let log =
-            std::fs::read_to_string(entry.expect("daily log entry").path()).expect("daily log");
-        assert!(!log.contains(token.trim()), "the launch token reached a server log");
-        logged_request |= log
-            .lines()
-            .any(|line| line.contains("ganja_serve::routes") && line.contains("serving"));
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("ganja:{}", token.trim()));
+    for (process, data) in [("server", &served.data), ("attach", &served.attach_data)] {
+        let mut logged = false;
+        let mut logged_request = false;
+        for entry in
+            std::fs::read_dir(data.path().join("ganja/log")).expect("process log directory")
+        {
+            let log =
+                std::fs::read_to_string(entry.expect("daily log entry").path()).expect("daily log");
+            assert!(!log.contains(token.trim()), "the launch token reached a {process} log");
+            assert!(!log.contains(&encoded), "the Basic credential reached a {process} log");
+            logged |= !log.is_empty();
+            logged_request |= log
+                .lines()
+                .any(|line| line.contains("ganja_serve::routes") && line.contains("serving"));
+        }
+        assert!(logged, "expected a nonempty {process} log");
+        if process == "server" {
+            assert!(logged_request, "the server must have logged an attach request");
+        }
     }
-    assert!(logged_request, "the server must have logged an attach request");
 }
 
 #[test]
