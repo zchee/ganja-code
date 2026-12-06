@@ -207,7 +207,13 @@ async fn a_mode_is_taken_from_the_lead_only_and_refused_by_name_when_unknown() {
 
     let pass = inbox.poll().await;
 
-    assert_eq!(pass.modes, [PermissionMode::Bypass]);
+    assert_eq!(
+        pass.modes,
+        [ganja_protocol::team::RequestedMode {
+            sender: "team-lead".to_owned(),
+            target: PermissionMode::Bypass
+        }]
+    );
     assert_eq!(pass.dropped, ["mode_set_request", "mode_set_request"]);
     assert!(pass.messages.is_empty());
     assert!(held(&inbox.inbox).is_empty(), "every frame left the inbox");
