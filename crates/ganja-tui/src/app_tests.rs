@@ -13275,6 +13275,7 @@ async fn a_loosening_frame_asks_the_pane_person() {
     );
     app = app.with_yolo(true);
     app.handle(AppEvent::Tick).await.expect("receive the mode request under auto");
+    assert_eq!(app.queued_permissions.len(), 1);
     assert!(matches!(app.queued_permissions.front(), Some(PendingDialog::Mode { .. })));
     assert_eq!(app.engine.permission_mode(), ganja_protocol::PermissionMode::Ask);
     assert!(
