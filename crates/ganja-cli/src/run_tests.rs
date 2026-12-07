@@ -143,6 +143,27 @@ async fn a_first_registration_failure_sends_no_prompt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_registration_names_the_address_and_http_cause() {
+    let input = AttachInput {
+        registered: Err(ClientError::Refused {
+            method: "GET",
+            path: "/event".into(),
+            status: 503,
+            from_serve: true,
+            body: "busy".into(),
+        }),
+        ..Default::default()
+    };
+    let prompts = input.prompts.clone();
+    let (result, _, _) = attach(input, Format::Default).await;
+    let error = format!("{:#}", result.expect_err("registration refused"));
+    for detail in ["http://127.0.0.1:4096", "/event", "503", "busy"] {
+        assert!(error.contains(detail), "missing {detail}: {error}");
+    }
+    assert_eq!(prompts.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_connection_fails_at_once() {
     let input = AttachInput { registered: Ok(false), ..Default::default() };
     let prompts = input.prompts.clone();
