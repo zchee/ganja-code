@@ -1,5 +1,10 @@
 # Cloud support for ganja-code: the task inventory
 
+Status note (2026-12-08): this inventory describes main `317e511` as of 2026-11-09. Since then an experimental
+hosted path has been implemented: a resumable transport, the hosted member and one provisioner. `README.md`
+("Design goals") and `docs/decisions/ledger.md`, from D574 on, describe it. The general cloud fleet is still
+not built and not proved live. The task list below is kept as written.
+
 Research, not a plan. Written 2026-11-09 from the repository at main `317e511`.
 
 The README describes ganja as a cloud-native coding agent whose subagents,

@@ -1,5 +1,10 @@
 # ganja-code の cloud 対応: task 一覧
 
+状態の注記（2026-12-08）: この一覧は 2026-11-09 時点の main `317e511` を記述している。その後、実験的な hosted
+の経路（再接続できる transport、hosted member、provisioner 1 つ）が実装された。内容は `README.md`
+（「Design goals」）と `docs/decisions/ledger.md` の D574 以降にある。一般の cloud fleet は今も未実装で、実環境で
+の動作も確認されていない。以下の task 一覧は当時のまま残す。
+
 計画ではなく調査。2026-11-09 に main `317e511` の時点で作成。
 
 README は ganja を「subagent、teammate、並列 workstream が cloud で動き、ganja
