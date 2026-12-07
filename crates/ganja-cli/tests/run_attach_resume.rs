@@ -28,6 +28,7 @@ const LAST: &str = "last attached response";
 enum Fault {
     None,
     Disconnect,
+    ReplayFailure,
     RestartBeforeEvent,
     RestartDuringText,
     RefuseReply,
@@ -119,6 +120,7 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
                 let sever = match relay.fault {
                     Fault::None => false,
                     Fault::Disconnect => delta,
+                    Fault::ReplayFailure => matches!(*event, Event::MessageFinished { .. }),
                     Fault::RestartBeforeEvent => true,
                     Fault::RestartDuringText => previously_forwarded_text,
                     Fault::RefuseReply | Fault::InterruptReply => {
@@ -151,7 +153,9 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
         {"text": FIRST, "tool_calls":[{"name":"read", "args":{"filePath":"note.txt"}}]},
         {"text": LAST}
     ]});
-    std::fs::write(&script, turns.to_string()).expect("write script");
+    if fault != Fault::ReplayFailure {
+        std::fs::write(&script, turns.to_string()).expect("write script");
+    }
     let start = || {
         let mut server = served_child::spawn_with(
             project.path(),
@@ -242,6 +246,17 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
         assert_eq!(counts.replies.load(Ordering::SeqCst), 1, "the reply is never resent");
     }
     output
+}
+
+#[tokio::test]
+async fn a_replayed_failure_is_reported_as_a_failure() {
+    let project = ganja_testkit::temp_dir();
+    let output = run(&project, "json", Fault::ReplayFailure).await;
+    assert_eq!(output.status.code(), Some(1), "replayed finish must fail");
+    let rows = records(&output.stdout);
+    let errors: Vec<_> = rows.iter().filter(|row| row["type"] == "error").collect();
+    assert_eq!(errors.len(), 1, "stdout: {rows:?}");
+    assert!(errors[0]["error"].as_str().expect("failure detail").contains("cannot be read"));
 }
 
 #[tokio::test]
