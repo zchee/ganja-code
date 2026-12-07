@@ -167,6 +167,249 @@ impl Running {
     }
 }
 
+async fn assert_result_order(published: bool, gap: bool) {
+    let running = Running::new(vec![ganja_testkit::says("worker response")]).await;
+    let member = &running.fixture.member;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.finish_barrier.lock().expect("finish barrier") = Some((published, barrier.clone()));
+    running.source.gap_after_finish.store(gap, Ordering::SeqCst);
+    let actor = member.clone();
+    let mut turn = tokio::spawn(async move { actor.turn("team-lead", "first request").await });
+    tokio::select! {
+        result = &mut turn => panic!("turn returned before finish barrier: {result:?}"),
+        reached = timeout(Duration::from_secs(5), barrier.wait()) => { reached.expect("turn reached finish barrier"); },
+    }
+    if published {
+        let messages =
+            running.storage.load_transcript(&running.engine.session_id()).expect("transcript");
+        let answer = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant reply");
+        assert!(
+            member.terminal.lock().expect("decisions").contains_key(&answer.id),
+            "published reply must have its terminal mark before revert"
+        );
+    }
+    let control = CloudControl(member.clone());
+    running.fixture.provisioner.owner_recover(&running.fixture.worker);
+    control.report_external_revert().await;
+    let (result, _) = tokio::join!(&mut turn, barrier.wait());
+    if let Err(failure) = result.expect("turn joined") {
+        member.report_turn_failure(failure).await;
+    }
+    let mail = running.mail().await;
+    assert_eq!(
+        mail.iter().filter(|row| row.text.starts_with("worker response")).count(),
+        usize::from(published),
+        "result mail, gap={gap}"
+    );
+    assert_eq!(
+        mail.iter()
+            .filter(|row| matches!(
+                serde_json::from_str::<Frame>(&row.text),
+                Ok(Frame::IdleNotification(_))
+            ))
+            .count(),
+        usize::from(published),
+        "idle frame, gap={gap}"
+    );
+    assert_eq!(
+        mail.iter()
+            .filter(|row| row
+                .text
+                .starts_with("message was not completed (prompt sent; outcome unknown)"))
+            .count(),
+        usize::from(!published),
+        "failure mail, gap={gap}"
+    );
+    assert!(
+        member.terminal.lock().expect("decisions").is_empty(),
+        "a reverted message has no terminal mark"
+    );
+    assert_eq!(member.phase(), Phase::Suspended);
+    running.close().await;
+}
+
+#[tokio::test]
+async fn a_revert_clears_the_mark_of_a_result_published_during_invalidation() {
+    let running = Running::new(vec![ganja_testkit::says("published answer")]).await;
+    let member = &running.fixture.member;
+    let finish = Arc::new(tokio::sync::Barrier::new(2));
+    let invalidate = Arc::new(tokio::sync::Barrier::new(2));
+    *member.finish_barrier.lock().expect("finish barrier") = Some((false, finish.clone()));
+    *member.invalidate_barrier.lock().expect("history barrier") = Some(invalidate.clone());
+    let actor = member.clone();
+    let turn = tokio::spawn(async move { actor.turn("team-lead", "request").await });
+    timeout(Duration::from_secs(5), finish.wait()).await.expect("turn ready to commit");
+    let mut revert = CloudControl(member.clone())
+        .admit(ControlAction::ReportExternalRevert)
+        .expect("admit revert");
+    timeout(Duration::from_secs(5), invalidate.wait()).await.expect("revert ready to change phase");
+    finish.wait().await;
+    turn.await.expect("turn joined").expect("publication precedes phase change");
+    assert_eq!(member.terminal.lock().expect("decisions").len(), 1);
+    invalidate.wait().await;
+    assert_eq!(revert.wait().await, ControlOutcome::Completed);
+    assert!(
+        member.terminal.lock().expect("decisions").is_empty(),
+        "a reverted message has no terminal mark"
+    );
+    assert_eq!(member.phase(), Phase::Suspended);
+    let mail = running.mail().await;
+    assert_eq!(mail.len(), 2);
+    assert_eq!(mail[0].text, "published answer");
+    assert!(matches!(serde_json::from_str::<Frame>(&mail[1].text), Ok(Frame::IdleNotification(_))));
+    running.close().await;
+}
+
+async fn assert_summary_only_gap(revert: bool) {
+    let running = Running::new(vec![ganja_testkit::says("actual reply")]).await;
+    let member = &running.fixture.member;
+    let session = running.engine.session_id();
+    let floor = Message::user("prior request");
+    ganja_testkit::seed_message(&running.storage, &session, &floor);
+    let mut summary = Message::assistant("fake");
+    summary.compaction_summary = true;
+    summary.parts.push(ganja_protocol::Part::text("compacted history"));
+    summary.complete();
+    ganja_testkit::seed_message(&running.storage, &session, &summary);
+    let received = member
+        .client()
+        .expect("client")
+        .messages_after(&session, &floor.id)
+        .await
+        .expect("served history");
+    assert_eq!(received.len(), 1);
+    assert!(received[0].compaction_summary, "the stored mark survives the wire");
+    running.source.gap.store(true, Ordering::SeqCst);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.gap_snapshot_barrier.lock().expect("gap snapshot barrier") = Some(barrier.clone());
+    let epoch = member.set_phase(Phase::Turning);
+    let actor = member.clone();
+    let wait = tokio::spawn(async move {
+        if let Err(reason) =
+            actor.wait_for_terminal_as(TurnOwner::Prompt(epoch), Some(floor.id), None, false).await
+        {
+            actor.report_turn_failure(TurnFailure { reason, epoch, prompt_sent: true }).await;
+        }
+    });
+    timeout(Duration::from_secs(5), barrier.wait()).await.expect("gap history reconciled");
+    if revert {
+        CloudControl(member.clone()).report_external_revert().await;
+    } else {
+        running.engine.send(prompt()).await.expect("start real reply");
+    }
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), wait).await.expect("wait completed").expect("wait joined");
+    let mail = running.mail().await;
+    assert!(
+        !mail.iter().any(|row| row.text.contains("compacted history")),
+        "summary published as a result: {mail:?}"
+    );
+    assert!(!member.terminal.lock().expect("decisions").contains_key(&summary.id));
+    if revert {
+        assert_eq!(mail.len(), 1);
+        assert!(
+            mail[0].text.starts_with("message was not completed (prompt sent; outcome unknown)")
+        );
+    } else {
+        assert_eq!(mail.len(), 2);
+        assert!(mail[0].text.starts_with("actual reply"));
+        assert!(matches!(
+            serde_json::from_str::<Frame>(&mail[1].text),
+            Ok(Frame::IdleNotification(_))
+        ));
+    }
+    running.close().await;
+}
+
+#[tokio::test]
+async fn a_summary_only_gap_waits_for_the_real_reply() {
+    // Seed rather than mint the summary: gap reconciliation reads the stored transcript.
+    assert_summary_only_gap(false).await;
+}
+
+#[tokio::test]
+async fn a_summary_only_gap_followed_by_a_revert_reports_an_unknown_outcome() {
+    // Seed rather than mint the summary: the gap has only the stored transcript to decide from.
+    assert_summary_only_gap(true).await;
+}
+
+async fn assert_recovery_survives_old_gap(after_snapshot: bool) {
+    let running = Running::new(vec![ganja_testkit::says("saved answer")]).await;
+    let member = &running.fixture.member;
+    let epoch = member.turn("team-lead", "first request").await.expect("first turn");
+    let reply =
+        member.terminal.lock().expect("decisions").keys().next().expect("reply marked").clone();
+    let stale: EventId =
+        format!("{}-1", EventJournal::default().epoch()).parse().expect("old journal head");
+    let observed = BTreeMap::new();
+    let gap = member.recover_gap(TurnOwner::Prompt(epoch), &stale, Some(&reply), &observed);
+    tokio::pin!(gap);
+    let boundary = Arc::new(tokio::sync::Barrier::new(2));
+    if after_snapshot {
+        *member.gap_snapshot_barrier.lock().expect("snapshot barrier") = Some(boundary.clone());
+        tokio::select! {
+            result = &mut gap => panic!("gap already returned: {result:?}"),
+            reached = timeout(Duration::from_secs(5), boundary.wait()) => { reached.expect("snapshot reconciled"); },
+        }
+    }
+    running.fixture.provisioner.owner_recover(&running.fixture.worker);
+    let control = CloudControl(member.clone());
+    control.report_external_revert().await;
+    control.resume_for_inspection().await.expect("owner resumes the worker");
+    assert!(member.terminal.lock().expect("decisions").contains_key(&reply));
+    let result =
+        if after_snapshot { tokio::join!(&mut gap, boundary.wait()).0 } else { (&mut gap).await };
+    assert!(
+        member.terminal.lock().expect("decisions").contains_key(&reply),
+        "stale cold reset discarded a recovered mark"
+    );
+    assert_eq!(
+        member.epoch.lock().expect("epoch").as_deref(),
+        Some(running.journal.epoch()),
+        "stale gap replaced the recovered journal epoch"
+    );
+    assert!(result.is_err(), "stale gap without a settled reply must stop");
+    running.source.hold().await;
+    running.server.shutdown().await.expect("stop serve");
+}
+
+#[tokio::test]
+async fn an_old_gap_cannot_reset_an_owner_recovered_transcript() {
+    assert_recovery_survives_old_gap(false).await;
+}
+
+#[tokio::test]
+async fn an_old_gap_cannot_replace_the_epoch_after_owner_recovery() {
+    assert_recovery_survives_old_gap(true).await;
+}
+
+mod finish_event {
+    #[tokio::test]
+    async fn a_turn_that_lost_the_phase_publishes_nothing() {
+        super::assert_result_order(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_result_published_first_stands() {
+        super::assert_result_order(true, false).await;
+    }
+}
+
+mod gap_recovery {
+    #[tokio::test]
+    async fn a_turn_that_lost_the_phase_publishes_nothing() {
+        super::assert_result_order(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_result_published_first_stands() {
+        super::assert_result_order(true, true).await;
+    }
+}
+
 fn prompt() -> Command {
     Command::SendPrompt {
         text: "answer".to_owned(),

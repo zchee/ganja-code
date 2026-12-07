@@ -35,7 +35,23 @@ pub(crate) enum Payload {
     Write { path: PathBuf, envelope: Box<MailboxMessage> },
 }
 
+pub(crate) struct Prepared {
+    payload: Payload,
+    bytes: usize,
+}
+
+impl Prepared {
+    pub(crate) fn outbound(&self) -> bool {
+        matches!(self.payload, Payload::Write { .. })
+    }
+}
+
 impl Payload {
+    pub(crate) fn prepare(self) -> Prepared {
+        let bytes = self.bytes();
+        Prepared { payload: self, bytes }
+    }
+
     pub(crate) fn prune(path: PathBuf, messages: &[MailboxMessage]) -> Self {
         Self::Prune {
             path,
@@ -540,8 +556,12 @@ impl Lane {
     }
 
     pub(crate) fn submit(&self, payload: Payload) -> Result<Receipt, DropReason> {
-        let kind = payload.kind();
-        let result = self.admit(payload);
+        self.submit_prepared(payload.prepare())
+    }
+
+    pub(crate) fn submit_prepared(&self, prepared: Prepared) -> Result<Receipt, DropReason> {
+        let kind = prepared.payload.kind();
+        let result = self.admit(prepared);
         if let Err(reason) = &result {
             tracing::warn!(
                 lane = self.id,
@@ -553,8 +573,7 @@ impl Lane {
         result
     }
 
-    fn admit(&self, payload: Payload) -> Result<Receipt, DropReason> {
-        let bytes = payload.bytes();
+    fn admit(&self, Prepared { payload, bytes }: Prepared) -> Result<Receipt, DropReason> {
         if bytes > PAYLOAD_CAPACITY && !matches!(payload, Payload::Read { .. }) {
             return Err(DropReason::Oversize);
         }

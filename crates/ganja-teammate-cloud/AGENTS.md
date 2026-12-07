@@ -14,7 +14,7 @@ Hosted teammate lifecycle above `ganja-core`. The engine never imports this crat
 ## Lifecycle
 
 Separate stream and REST doors gate worker requests, except bounded launch health probes after bootstrap through the first decoded health.
-The member attempts automatic suspend at the end of queued turns, without idle linger. A late extra read or failed prune can start settlement sooner; a later phase write voids pending suspend.
+The member attempts automatic suspend at the end of queued turns, without idle linger. A late extra read or failed prune can start settlement sooner; a later phase write voids pending suspend. A turn can enter Turning or publish a result only while it owns its phase; a revert clears terminal marks without retracting mail already submitted.
 Quiesce closes both doors; the stream hold acknowledges after interrupting any active read or attempt and dropping the stream and its permit.
 Then quiesce drains REST and checks the permanent uncertainty latch.
 Each health wait emits one INFO event `launch health wait ended`: member, attempts, failures, unfinished, nine fixed kind counters, elapsed ms and outcome.

@@ -268,10 +268,53 @@ impl PhaseVersion {
         Ok(self.set(Phase::Prompting))
     }
 
+    fn advance(&mut self, expected: PhaseEpoch, phase: Phase) -> Result<PhaseEpoch, &'static str> {
+        if self.epoch != expected {
+            return Err("worker phase changed after the prompt");
+        }
+        Ok(self.set(phase))
+    }
+
     fn set(&mut self, phase: Phase) -> PhaseEpoch {
         self.phase = phase;
         self.epoch.0 += 1;
         self.epoch
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TurnOwner<'a> {
+    Prompt(PhaseEpoch),
+    Recovery(&'a tokio::sync::MutexGuard<'a, ()>),
+}
+
+mod publication {
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{PhaseVersion, TurnOwner};
+
+    /// A prompt retains the guard that verified its epoch until publication ends.
+    /// Recovery already excludes owner actions with the borrowed transition guard.
+    pub(super) struct Permit<'a> {
+        _phase: Option<MutexGuard<'a, PhaseVersion>>,
+    }
+
+    impl<'a> Permit<'a> {
+        pub(super) fn acquire(
+            phase: &'a Mutex<PhaseVersion>,
+            owner: TurnOwner<'a>,
+        ) -> Result<Self, &'static str> {
+            match owner {
+                TurnOwner::Prompt(expected) => {
+                    let guard = phase.lock().expect("member phase lock");
+                    if guard.epoch != expected {
+                        return Err("worker phase changed before result publication");
+                    }
+                    Ok(Self { _phase: Some(guard) })
+                }
+                TurnOwner::Recovery(_transition) => Ok(Self { _phase: None }),
+            }
+        }
     }
 }
 
@@ -318,6 +361,12 @@ pub struct CloudMember {
     final_observed: AtomicBool,
     #[cfg(test)]
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
+    #[cfg(test)]
+    invalidate_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    gap_snapshot_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     barrier_failed: AtomicBool,
 }
 
@@ -417,6 +466,12 @@ impl CloudMember {
             final_observed: AtomicBool::new(false),
             #[cfg(test)]
             seal_barrier: Mutex::new(None),
+            #[cfg(test)]
+            finish_barrier: Mutex::new(None),
+            #[cfg(test)]
+            invalidate_barrier: Mutex::new(None),
+            #[cfg(test)]
+            gap_snapshot_barrier: Mutex::new(None),
             barrier_failed: AtomicBool::new(false),
         })
     }
@@ -446,6 +501,7 @@ impl CloudMember {
         self.phase.lock().expect("member phase lock").epoch
     }
 
+    /// Callers hold the transition lock; ordinary turns must advance their own epoch instead.
     fn set_phase(&self, phase: Phase) -> PhaseEpoch {
         self.phase.lock().expect("member phase lock").set(phase)
     }
@@ -616,6 +672,15 @@ impl CloudMember {
         Ok(())
     }
 
+    /// A revert removes marks under the same phase guard that changes the phase:
+    /// a result published before the revert is cleared, and a later publication is refused.
+    fn detach_terminal_marks(
+        &self,
+        _phase: &mut std::sync::MutexGuard<'_, PhaseVersion>,
+    ) -> BTreeMap<MessageId, Option<FinishReason>> {
+        std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"))
+    }
+
     async fn invalidate_history(&self, phase: Phase, reason: &str) {
         self.gate.close();
         if let Some(events) = &self.events
@@ -623,14 +688,24 @@ impl CloudMember {
         {
             self.barrier_failed.store(true, Ordering::SeqCst);
         }
-        self.terminal.lock().expect("terminal decision lock").clear();
         self.observed_text.lock().expect("observed text lock").clear();
         self.needs_resync.store(true, Ordering::SeqCst);
+        #[cfg(test)]
         {
+            let barrier = self.invalidate_barrier.lock().expect("history barrier").take();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+        }
+        let retired = {
             let mut state = self.phase.lock().expect("member phase lock");
+            let retired = self.detach_terminal_marks(&mut state);
             state.history.clear();
             state.set(phase);
-        }
+            retired
+        };
+        drop(retired);
         self.remember(reason.to_owned());
     }
 
@@ -645,7 +720,9 @@ impl CloudMember {
         }
         let outcome = match action {
             ControlAction::ResumeForInspection => {
-                if self.inspect_state().await.is_err() || self.resume_locked().await.is_err() {
+                if self.inspect_state().await.is_err()
+                    || self.resume_locked(&_transition).await.is_err()
+                {
                     ControlOutcome::Unsupported
                 } else {
                     ControlOutcome::Completed
@@ -725,11 +802,14 @@ impl CloudMember {
             () = self.lent.cancel.cancelled() => return (self.phase_epoch(), Err("member shutdown started")),
             transition = self.transition.lock() => transition,
         };
-        let result = self.resume_locked().await;
+        let result = self.resume_locked(&_transition).await;
         (self.phase_epoch(), result)
     }
 
-    async fn resume_locked(&self) -> Result<(), &'static str> {
+    async fn resume_locked(
+        &self,
+        transition: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), &'static str> {
         if !self.alive.load(Ordering::SeqCst) {
             return Err("worker is retired");
         }
@@ -799,9 +879,12 @@ impl CloudMember {
                     connected.head.clone()
                 };
                 self.gate.open_rest();
-                if let Some(pending) = self.recover_gap(&head, None, &BTreeMap::new()).await? {
+                let owner = TurnOwner::Recovery(transition);
+                if let (Some(pending), _) =
+                    self.recover_gap(owner, &head, None, &BTreeMap::new()).await?
+                {
                     self.set_phase(Phase::Turning);
-                    self.wait_for_terminal(None, Some(pending), true).await?;
+                    self.wait_for_terminal_as(owner, None, Some(pending), true).await?;
                 }
                 self.needs_resync.store(false, Ordering::SeqCst);
             }
@@ -978,34 +1061,48 @@ impl CloudMember {
     }
 
     async fn mail(&self, text: String) {
-        self.enqueue(Payload::Write {
+        self.enqueue_prepared(self.result_payload(text).prepare());
+    }
+
+    fn result_payload(&self, text: String) -> Payload {
+        Payload::Write {
             path: self.lent.lead_inbox.clone(),
             envelope: Box::new(MailboxMessage::new(
                 self.spec.name.as_str(),
                 text,
                 record::now_iso8601(),
             )),
-        });
+        }
     }
 
     fn frame(&self, frame: &Frame) {
+        if let Some(payload) = self.frame_payload(frame) {
+            self.enqueue(payload);
+        }
+    }
+
+    fn frame_payload(&self, frame: &Frame) -> Option<Payload> {
         match MailboxMessage::from_frame(self.spec.name.as_str(), frame, record::now_iso8601()) {
-            Ok(envelope) => self.enqueue(Payload::Write {
+            Ok(envelope) => Some(Payload::Write {
                 path: self.lent.lead_inbox.clone(),
                 envelope: Box::new(envelope),
             }),
-            Err(_) => tracing::error!("cloud notification encoding failed"),
+            Err(_) => {
+                tracing::error!("cloud notification encoding failed");
+                None
+            }
         }
     }
 
     fn enqueue(&self, payload: Payload) {
+        self.enqueue_prepared(payload.prepare());
+    }
+
+    fn enqueue_prepared(&self, payload: delivery::Prepared) {
         let mut notifications = self.notifications.lock().expect("notification receipts");
         notifications.retain_mut(|receipt| receipt.take_final().is_none());
-        let lane = match &payload {
-            Payload::Read { .. } | Payload::Prune { .. } => &self.inbound,
-            Payload::Write { .. } => &self.outbound,
-        };
-        match lane.submit(payload) {
+        let lane = if payload.outbound() { &self.outbound } else { &self.inbound };
+        match lane.submit_prepared(payload) {
             Ok(receipt) => notifications.push_back(receipt),
             Err(reason) => tracing::warn!(?reason, "cloud notification dropped before admission"),
         }
@@ -1073,32 +1170,12 @@ impl CloudMember {
 
     async fn finish(
         &self,
+        owner: TurnOwner<'_>,
         message: &Message,
         reason: Option<FinishReason>,
         gap: bool,
         observed_bytes: usize,
-    ) {
-        let first = {
-            let mut terminal = self.terminal.lock().expect("terminal decision lock");
-            match terminal.entry(message.id.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(reason);
-                    true
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if reason.is_some() {
-                        entry.insert(reason);
-                    }
-                    false
-                }
-            }
-        };
-        if !first {
-            if let Some(reason) = reason {
-                self.remember(format!("finish retained: {reason:?}"));
-            }
-            return;
-        }
+    ) -> Result<(), &'static str> {
         let observed_bytes = observed_bytes.max(
             self.observed_text
                 .lock()
@@ -1126,13 +1203,64 @@ impl CloudMember {
                 text.push_str("; turn outcome unknown");
             }
         }
-        self.mail(text).await;
+        self.commit_result(owner, &message.id, reason, text).await?;
+        #[cfg(test)]
+        self.pause_finish(true).await;
+        Ok(())
+    }
+
+    async fn commit_result(
+        &self,
+        owner: TurnOwner<'_>,
+        id: &MessageId,
+        reason: Option<FinishReason>,
+        text: String,
+    ) -> Result<(), &'static str> {
+        let result = self.result_payload(text).prepare();
+        let idle = self.idle_payload(reason).map(Payload::prepare);
+        #[cfg(test)]
+        self.pause_finish(false).await;
+        let permit = publication::Permit::acquire(&self.phase, owner)?;
+        self.publish(permit, id, reason, result, idle);
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        _permit: publication::Permit<'_>,
+        id: &MessageId,
+        reason: Option<FinishReason>,
+        result: delivery::Prepared,
+        idle: Option<delivery::Prepared>,
+    ) {
+        {
+            let mut terminal = self.terminal.lock().expect("terminal decision lock");
+            match terminal.entry(id.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(reason);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if let Some(reason) = reason {
+                        entry.insert(Some(reason));
+                        self.remember(format!("finish retained: {reason:?}"));
+                    }
+                    return;
+                }
+            }
+        }
+        self.enqueue_prepared(result);
+        if let Some(idle) = idle {
+            self.enqueue_prepared(idle);
+        }
+    }
+
+    fn idle_payload(&self, reason: Option<FinishReason>) -> Option<Payload> {
         let idle_reason = match reason {
             Some(FinishReason::Completed) => IdleReason::Available,
             Some(FinishReason::Failed) => IdleReason::Failed,
             Some(FinishReason::Cancelled) | None => IdleReason::Interrupted,
         };
-        self.frame(&Frame::IdleNotification(IdleNotification {
+        self.frame_payload(&Frame::IdleNotification(IdleNotification {
             from: self.spec.name.as_str().to_owned(),
             timestamp: record::now_iso8601(),
             idle_reason: Some(idle_reason),
@@ -1140,25 +1268,47 @@ impl CloudMember {
             completed_task_id: None,
             completed_status: None,
             failure_reason: None,
-        }));
+        }))
+    }
+
+    #[cfg(test)]
+    async fn pause_finish(&self, published: bool) {
+        let barrier = self
+            .finish_barrier
+            .lock()
+            .expect("finish barrier")
+            .take_if(|(after, _)| *after == published);
+        if let Some((_, barrier)) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
     }
 
     async fn recover_gap(
         &self,
+        owner: TurnOwner<'_>,
         head: &ganja_client::EventId,
         after: Option<&MessageId>,
         observed: &BTreeMap<MessageId, usize>,
-    ) -> Result<Option<MessageId>, &'static str> {
-        self.phase.lock().expect("member phase lock").history.clear();
-        let cold = self
-            .epoch
-            .lock()
-            .expect("epoch lock")
-            .as_ref()
-            .is_some_and(|epoch| epoch != head.epoch());
-        if cold {
-            self.terminal.lock().expect("terminal decision lock").clear();
-        }
+    ) -> Result<(Option<MessageId>, bool), &'static str> {
+        let (cold, retired) = {
+            let mut phase = self.phase.lock().expect("member phase lock");
+            if let TurnOwner::Prompt(expected) = owner
+                && phase.epoch != expected
+            {
+                return Err("worker phase changed before gap recovery");
+            }
+            phase.history.clear();
+            let cold = self
+                .epoch
+                .lock()
+                .expect("epoch lock")
+                .as_ref()
+                .is_some_and(|epoch| epoch != head.epoch());
+            let retired = cold.then(|| self.detach_terminal_marks(&mut phase));
+            (cold, retired)
+        };
+        drop(retired);
         self.traced(|trace| trace.frame(head, "gap", None));
         let events = self.events()?;
         events
@@ -1172,29 +1322,48 @@ impl CloudMember {
         }
         let messages = self.rest(client.messages(&self.session()?)).await?;
         let mut pending = None;
+        let mut settled = false;
         for message in messages.iter().filter(|message| {
-            message.role == Role::Assistant && after.is_none_or(|after| message.id > *after)
+            message.role == Role::Assistant
+                && !message.compaction_summary
+                && after.is_none_or(|after| message.id > *after)
         }) {
             if message.time.completed.is_some() || cold || self.needs_resync.load(Ordering::SeqCst)
             {
                 self.finish(
+                    owner,
                     message,
                     None,
                     true,
                     observed.get(&message.id).copied().unwrap_or_default(),
                 )
-                .await;
-            } else if !self
+                .await?;
+                settled = true;
+            } else if self
                 .terminal
                 .lock()
                 .expect("terminal decision lock")
                 .contains_key(&message.id)
             {
+                settled = true;
+            } else {
                 pending = Some(message.id.clone());
             }
         }
-        *self.epoch.lock().expect("epoch lock") = Some(head.epoch().to_owned());
-        Ok(pending)
+        #[cfg(test)]
+        {
+            let barrier = self.gap_snapshot_barrier.lock().expect("gap snapshot barrier").take();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+        }
+        match publication::Permit::acquire(&self.phase, owner) {
+            Ok(_permit) => *self.epoch.lock().expect("epoch lock") = Some(head.epoch().to_owned()),
+            Err(_) if settled && pending.is_none() => {} // The completed publication still stands.
+            Err(reason) => return Err(reason),
+        }
+        Ok((pending, settled))
     }
 
     async fn read_messages_after(
@@ -1272,15 +1441,16 @@ impl CloudMember {
                     return Err("prompt acceptance is ambiguous; no prompt was resent");
                 }
             }
-            epoch = self.set_phase(Phase::Turning);
-            self.wait_for_terminal(last, None, false).await
+            epoch = self.phase.lock().expect("member phase lock").advance(epoch, Phase::Turning)?;
+            self.wait_for_terminal_as(TurnOwner::Prompt(epoch), last, None, false).await
         }
         .await;
         result.map(|()| epoch).map_err(|reason| TurnFailure { reason, epoch, prompt_sent })
     }
 
-    async fn wait_for_terminal(
+    async fn wait_for_terminal_as(
         &self,
+        owner: TurnOwner<'_>,
         last: Option<MessageId>,
         mut current: Option<MessageId>,
         mut gap: bool,
@@ -1320,14 +1490,17 @@ impl CloudMember {
                     }
                     *self.observed_text.lock().expect("observed text lock") = observed.clone();
                     streamed.clear();
-                    current = self.recover_gap(&head, last.as_ref(), &observed).await?;
+                    let (pending, settled) =
+                        self.recover_gap(owner, &head, last.as_ref(), &observed).await?;
+                    current = pending;
                     if current.is_none()
-                        && self
-                            .terminal
-                            .lock()
-                            .expect("terminal decision lock")
-                            .keys()
-                            .any(|id| last.as_ref().is_none_or(|last| id > last))
+                        && (settled
+                            || self
+                                .terminal
+                                .lock()
+                                .expect("terminal decision lock")
+                                .keys()
+                                .any(|id| last.as_ref().is_none_or(|last| id > last)))
                     {
                         return Ok(());
                     }
@@ -1378,11 +1551,16 @@ impl CloudMember {
                             .expect("terminal decision lock")
                             .contains_key(&message_id) =>
                     {
-                        self.terminal
+                        let _permit = publication::Permit::acquire(&self.phase, owner)?;
+                        if let Some(mark) = self
+                            .terminal
                             .lock()
                             .expect("terminal decision lock")
-                            .insert(message_id, Some(reason));
-                        self.remember(format!("finish retained: {reason:?}"));
+                            .get_mut(&message_id)
+                        {
+                            *mark = Some(reason);
+                            self.remember(format!("finish retained: {reason:?}"));
+                        }
                     }
                     Event::MessageFinished { message_id, reason, .. }
                         if last.as_ref().is_none_or(|last| message_id > *last) =>
@@ -1397,14 +1575,15 @@ impl CloudMember {
                                 .find(|message| message.id == message_id),
                         }
                         .ok_or("terminal message was not available in storage or stream")?;
-                        self.finish(
-                            &message,
-                            Some(reason),
-                            gap,
-                            observed.get(&message_id).copied().unwrap_or_default(),
-                        )
-                        .await;
-                        return Ok(());
+                        return self
+                            .finish(
+                                owner,
+                                &message,
+                                Some(reason),
+                                gap,
+                                observed.get(&message_id).copied().unwrap_or_default(),
+                            )
+                            .await;
                     }
                     _ => {}
                 },

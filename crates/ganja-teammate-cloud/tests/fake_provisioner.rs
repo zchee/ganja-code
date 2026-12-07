@@ -1569,6 +1569,103 @@ async fn an_owner_revert_survives_a_turn_failure_before_the_prompt_is_sent() {
     hosted.close().await;
 }
 
+async fn assert_owner_action_during_prompt(
+    action: ganja_teammate_cloud::ControlAction,
+    confirm_by_read: bool,
+) {
+    use ganja_teammate_cloud::state::Phase;
+    use ganja_teammate_cloud::{ControlAction, ControlOutcome};
+
+    let hosted = Hosted::new().await;
+    let prompt = format!("/session/{}/prompt_async", hosted.session.as_str());
+    let reply = hosted.server.hold_next_response(&prompt, if confirm_by_read { 502 } else { 204 });
+    hosted.start().await;
+    hosted.wait_finished().await;
+    let release = if confirm_by_read {
+        let history = format!("/session/{}/message", hosted.session.as_str());
+        let reads =
+            || hosted.server.requests().iter().filter(|request| request.path == history).count();
+        let previous = reads();
+        let read = hosted.server.hold_next(&history);
+        reply.notify_one();
+        hosted.wait_for("acceptance read admitted", || reads() == previous + 1).await;
+        read
+    } else {
+        reply
+    };
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    if action != ControlAction::Retire {
+        hosted.provisioner.owner_recover(&worker);
+    }
+    let outcome = control.admit(action).expect("owner action admitted").wait().await;
+    assert_eq!(
+        outcome,
+        if action == ControlAction::ResumeForInspection {
+            ControlOutcome::Unsupported
+        } else {
+            ControlOutcome::Completed
+        }
+    );
+    let expected = if action == ControlAction::Retire { Phase::Gone } else { Phase::Suspended };
+    assert_eq!(control.phase(), expected);
+    release.notify_one();
+    if action == ControlAction::Retire {
+        hosted.registry.shutdown().await;
+        assert_eq!(hosted.mail_containing("message was not completed"), 0);
+    } else {
+        hosted
+            .wait_for("turn reports its outcome", || {
+                hosted.mail_containing("message was not completed")
+                    + hosted.mail_containing("recovery required:")
+                    > 0
+            })
+            .await;
+        assert_eq!(
+            hosted.mail_containing("message was not completed (prompt sent; outcome unknown)"),
+            1
+        );
+    }
+    assert_eq!(control.phase(), expected);
+    assert_eq!(hosted.mail_containing("recovery required:"), 0);
+    assert_eq!(hosted.prompts(), 1);
+    assert_eq!(hosted.suspends(), 0);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn an_owner_revert_during_the_prompt_is_not_overwritten_by_the_turn() {
+    assert_owner_action_during_prompt(
+        ganja_teammate_cloud::ControlAction::ReportExternalRevert,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_prompt_confirmed_by_reading_does_not_overwrite_an_owner_revert() {
+    assert_owner_action_during_prompt(
+        ganja_teammate_cloud::ControlAction::ReportExternalRevert,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_inspection_that_finds_the_worker_changed_during_the_prompt_keeps_its_phase() {
+    assert_owner_action_during_prompt(
+        ganja_teammate_cloud::ControlAction::ResumeForInspection,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_retire_during_the_prompt_ends_the_turn_silently() {
+    assert_owner_action_during_prompt(ganja_teammate_cloud::ControlAction::Retire, false).await;
+}
+
 struct HeldProvider;
 
 #[async_trait::async_trait]
