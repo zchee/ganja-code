@@ -926,7 +926,7 @@ async fn drive_remote_turn(
     // Registration must precede the prompt so opening events cannot be missed.
     let (signal, mut outage) = tokio::sync::watch::channel(None);
     let registered = source.connect(signal, budget).await.map_err(|error| {
-        if error.to_string().contains(&run.address) {
+        if error.to_string().contains(run.address.trim_end_matches('/')) {
             anyhow::Error::from(error)
         } else {
             anyhow::Error::from(error)
