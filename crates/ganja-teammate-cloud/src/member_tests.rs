@@ -11,9 +11,40 @@ use crate::provisioner::{Author, Endpoint, Provisioner, WorkerSpec};
 use crate::state::Deadlines;
 
 impl CloudMember {
+    async fn wait_for_terminal(
+        &self,
+        last: Option<MessageId>,
+        current: Option<MessageId>,
+        gap: bool,
+    ) -> Result<(), &'static str> {
+        self.wait_for_terminal_as(TurnOwner::Prompt(self.phase_epoch()), last, current, gap).await
+    }
+
     async fn quiesce_current(&self) {
         self.quiesce(self.phase_epoch()).await;
     }
+}
+
+#[tokio::test]
+async fn a_stale_epoch_cannot_commit_a_result() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.phase_epoch();
+    CloudControl(member.clone()).report_external_revert().await;
+    let message = Message::user("request");
+    assert!(
+        member
+            .commit_result(
+                TurnOwner::Prompt(epoch),
+                &message.id,
+                Some(FinishReason::Completed),
+                String::from("answer")
+            )
+            .is_err()
+    );
+    assert!(member.terminal.lock().expect("decisions").is_empty());
+    fixture.flush_notifications().await;
+    assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.is_empty());
 }
 
 #[path = "member_recovery_tests.rs"]
