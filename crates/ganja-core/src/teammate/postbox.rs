@@ -79,6 +79,15 @@ pub(crate) fn check_message(text: &str) -> Result<(), Undelivered> {
     }
 }
 
+/// Delivery uses the backend that resolved the name, not its display description.
+pub(crate) struct Recipient {
+    pub(crate) peer: Peer,
+    pub(crate) hosted: bool,
+}
+
+pub(crate) const HOSTED_SHUTDOWN: &str =
+    "Shutting down a hosted teammate requires the owner's confirmation.";
+
 /// One roster row's description, over whichever backend word the caller's
 /// document or registry holds.
 pub(crate) fn peer_description(backend_word: &str) -> String {
@@ -110,11 +119,11 @@ pub(crate) async fn write_to_peer(
     sender: &str,
     root: &TeamsRoot,
     team: &TeamName,
-    recipient: &Peer,
+    recipient: &Recipient,
     body: Body,
 ) -> Result<(Sent, mailbox::Identity), Undelivered> {
-    let member = MemberName::parse(&recipient.name).map_err(|error| Undelivered::Failed {
-        reason: format!("{UNADDRESSABLE} {:?}: {error}", recipient.name),
+    let member = MemberName::parse(&recipient.peer.name).map_err(|error| Undelivered::Failed {
+        reason: format!("{UNADDRESSABLE} {:?}: {error}", recipient.peer.name),
     })?;
 
     let (text, summary) = match body {
@@ -126,6 +135,9 @@ pub(crate) async fn write_to_peer(
         Body::Frame(document) => (document.to_string(), None),
     };
     check_message(&text)?;
+    if recipient.hosted && Frame::reserved_kind(&text) == Some("shutdown_request") {
+        return Err(Undelivered::Failed { reason: HOSTED_SHUTDOWN.to_owned() });
+    }
     let mut message = MailboxMessage::new(sender, text, record::now_iso8601());
     message.summary = summary;
     // Before the write, off the very message it stamps: `mailbox::write`

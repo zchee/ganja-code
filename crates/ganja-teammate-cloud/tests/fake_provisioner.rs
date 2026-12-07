@@ -2223,6 +2223,51 @@ async fn an_ordinary_json_reply_is_mailed_unchanged() {
 }
 
 #[tokio::test]
+async fn a_model_cannot_ask_a_hosted_teammate_to_shut_down() {
+    use ganja_core::tool::Tool;
+    use ganja_core::tool::send_message::SendMessageTool;
+    use ganja_core::tool::team::{Address, Body, Postbox, Undelivered};
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let before = std::fs::read(hosted.inbox()).expect("hosted inbox");
+    let lead = Arc::new(ganja_core::Postbox::lead(&hosted.registry, None));
+    let peer = ganja_core::teammate::member::MemberPostbox::new(
+        MemberName::parse("peer").expect("peer"),
+        hosted.team.clone(),
+        hosted.root.clone(),
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&shutdown_frame("request")).expect("request");
+    for postbox in [lead.as_ref() as &dyn Postbox, &peer] {
+        for body in [
+            Body::Frame(document.clone()),
+            Body::Text { text: document.to_string(), summary: None },
+        ] {
+            let result = postbox.deliver(Address::Local(hosted.name.clone()), body).await;
+            assert_eq!(
+                result,
+                Err(Undelivered::Failed {
+                    reason: "Shutting down a hosted teammate requires the owner's confirmation."
+                        .to_owned()
+                })
+            );
+            assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+        }
+    }
+    let (spawner, _) = ganja_testkit::ScriptedSubagents::new(Vec::new());
+    let mut ctx = ganja_testkit::tool_ctx(spawner);
+    let tool = SendMessageTool::new(&lead.roster());
+    ctx.postbox = Some(lead);
+    for message in [serde_json::Value::String(document.to_string()), document] {
+        let result = tool.run(serde_json::json!({"to":hosted.name,"message":message}), &ctx).await;
+        assert!(matches!(result, Err(ganja_core::tool::ToolError::Failed(_))), "{result:?}");
+        assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+    }
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
     let hosted = Hosted::new().await;
     hosted.start().await;

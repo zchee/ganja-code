@@ -132,7 +132,7 @@ use crate::protocol::{
 use crate::provider::Provider;
 use crate::session::{ChildParts, Persist, SessionState, Turn, TurnKind, run_turn};
 use crate::storage::{self, SessionId, SessionInfo};
-use crate::teammate::postbox::LEADS;
+use crate::teammate::postbox::{LEADS, Recipient};
 use crate::teammate::{
     DEFAULT_BACKEND, SpawnRequest, Teammate, TeammateBackend, TeammateRegistry, backend_name,
     identity, parse_backend, posture, posture_line,
@@ -1049,7 +1049,7 @@ impl Postbox {
     /// Takes the registry rather than reaching for it, so a call that has to
     /// both resolve a recipient and write to it upgrades exactly once and
     /// cannot get two different answers about whether the team exists.
-    fn peers(&self, registry: &TeammateRegistry) -> Vec<Peer> {
+    fn peers(&self, registry: &TeammateRegistry) -> impl Iterator<Item = Recipient> {
         registry
             .view()
             .members
@@ -1059,16 +1059,18 @@ impl Postbox {
             // into your own inbox is one you read back as if somebody else had
             // sent it.
             .filter(|member| !member.name.eq_ignore_ascii_case(&self.sender))
-            .map(|member| Peer {
-                description: Some(if member.is_lead {
-                    LEADS.to_owned()
-                } else {
-                    crate::teammate::postbox::peer_description(backend_name(member.backend))
-                }),
-                lead: member.is_lead,
-                name: member.name,
+            .map(|member| Recipient {
+                hosted: member.backend == MemberBackend::Cloud,
+                peer: Peer {
+                    description: Some(if member.is_lead {
+                        LEADS.to_owned()
+                    } else {
+                        crate::teammate::postbox::peer_description(backend_name(member.backend))
+                    }),
+                    lead: member.is_lead,
+                    name: member.name,
+                },
             })
-            .collect()
     }
 
     /// The member `name` names, as the team's own names are matched.
@@ -1078,8 +1080,8 @@ impl Postbox {
     /// case-insensitive filesystem reads the inbox file it resolves to. So the
     /// canonical spelling comes back from the roster rather than from the
     /// arguments, and [`Sent::to`] reports what was really written to.
-    fn recipient(&self, registry: &TeammateRegistry, name: &str) -> Option<Peer> {
-        self.peers(registry).into_iter().find(|peer| peer.name.eq_ignore_ascii_case(name))
+    fn recipient(&self, registry: &TeammateRegistry, name: &str) -> Option<Recipient> {
+        self.peers(registry).find(|recipient| recipient.peer.name.eq_ignore_ascii_case(name))
     }
 
     /// A postbox speaking for **another session**, stamped with the identity
@@ -2018,10 +2020,13 @@ pub(crate) async fn deliver_to_lead(
     // The lead resolved directly rather than through the roster walk: the
     // ladder already held `to` to this one name, and the lead is the member
     // that cannot leave its own team.
-    let recipient = Peer {
-        name: message.lead.clone(),
-        description: Some(crate::teammate::postbox::LEADS.to_owned()),
-        lead: true,
+    let recipient = Recipient {
+        peer: Peer {
+            name: message.lead.clone(),
+            description: Some(crate::teammate::postbox::LEADS.to_owned()),
+            lead: true,
+        },
+        hosted: false,
     };
     let (sent, identity) = crate::teammate::postbox::write_to_peer(
         &message.from,
@@ -2165,7 +2170,9 @@ impl team::Postbox for Postbox {
         // answers "who may I address", and the honest answer is nobody. The
         // sentence explaining why belongs to the call that tried to send —
         // `deliver` — where there is something to explain.
-        self.registry.upgrade().map_or_else(Vec::new, |registry| self.peers(&registry))
+        self.registry.upgrade().map_or_else(Vec::new, |registry| {
+            self.peers(&registry).map(|recipient| recipient.peer).collect()
+        })
     }
 }
 

@@ -10460,6 +10460,10 @@ struct HostedApp {
 
 impl HostedApp {
     async fn new() -> Self {
+        Self::with_lead(engine()).await
+    }
+
+    async fn with_lead(lead: Engine) -> Self {
         let home = TempDir::new().expect("fixture home");
         let storage = Storage::open(home.path().join("worker-storage"));
         let session = ganja_testkit::seed_session(&storage, 0);
@@ -10517,7 +10521,7 @@ impl HostedApp {
                 terminal: Duration::from_secs(2),
             },
         );
-        let engine = engine().with_teammates(
+        let engine = lead.with_teammates(
             Arc::clone(&registry),
             ganja_core::Backends::new().with(Arc::new(cloud)),
         );
@@ -10738,6 +10742,51 @@ async fn quitting_during_a_control_action_remains_bounded() {
     tokio::time::timeout(Duration::from_secs(3), hosted.close())
         .await
         .expect("member-owned action is joined within the cleanup budget");
+}
+
+#[tokio::test]
+async fn automatic_answers_do_not_authorize_a_model_to_stop_a_hosted_teammate() {
+    for auto in [false, true] {
+        let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![
+            ganja_testkit::tool_call(
+                "send_message",
+                serde_json::json!({"to":"hosted", "message":{"type":"shutdown_request", "requestId":"example", "from":"team-lead", "timestamp":ganja_core::team::record::now_iso8601()}}),
+            ),
+            ganja_testkit::says("finished"),
+        ]);
+        let lead = Engine::new(
+            provider,
+            fake::MODEL,
+            Arc::new(ganja_tool::Registry::new(Vec::new())),
+            ganja_permission::Permissions::default(),
+        );
+        let mut hosted = HostedApp::with_lead(lead).await;
+        hosted.app = hosted.app.with_yolo(auto);
+        let registry = hosted.app.engine.teammates().expect("team").registry();
+        let inbox = registry.root().inbox_path(
+            registry.team(),
+            &ganja_core::team::MemberName::parse("hosted").expect("member"),
+        );
+        let before = fs::read(&inbox).expect("hosted inbox");
+        let mut events = hosted.app.engine.subscribe().await.expect("subscribe");
+        hosted
+            .app
+            .engine
+            .send(ganja_protocol::Command::SendPrompt {
+                text: "ask the teammate".into(),
+                mentions: vec![],
+                skills: vec![],
+                session_mentions: vec![],
+                peers: vec![],
+            })
+            .await
+            .expect("start model turn");
+        let seen = pump_turn(&mut hosted.app, &mut events).await;
+        assert!(seen.iter().any(|event| matches!(event, CoreEvent::PartUpdated {part, ..} if matches!(&part.body, PartBody::Tool {tool,state:ToolState::Error {error,..},..} if tool == "send_message" && error.contains("requires the owner's confirmation")))), "auto={auto}: {seen:?}");
+        assert!(!seen.iter().any(|event| matches!(event, CoreEvent::PermissionRequested { .. })));
+        assert_eq!(fs::read(&inbox).expect("hosted inbox"), before);
+        hosted.close().await;
+    }
 }
 
 fn hosted_dialog() -> component::team::Team {
