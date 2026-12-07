@@ -1426,25 +1426,28 @@ install the lead's denials in a pane at launch.
 ## D599 — a hosted turn publishes only while it still owns the phase (2026-12-08)
 
 Crates: ganja-teammate-cloud
+Amends: D577 (publication after a change of ownership)
 
 An ordinary hosted turn owns a phase epoch, not the owner's transition lock.
 `PhaseVersion::advance` changes the phase only if that epoch still matches.
 `commit_result` prepares and sizes its result and idle payloads before taking
 an ordinary turn's publication permit. `publication::Permit` holds the phase
 mutex guard used to compare the epoch through the terminal decision and both
-nonblocking submissions. Resume recovery instead uses its held transition guard.
-This prevents an owner action from being overwritten by a late turn or receiving
-its stale result.
+nonblocking submissions. Resume recovery instead uses its held transition
+guard. Once the owner changes the phase, the superseded turn can neither
+advance it nor submit a result. A result submitted before a revert is not
+withdrawn and may still arrive afterward; the revert detaches its mark.
 
 `invalidate_history` calls `detach_terminal_marks` while holding the same phase
-guard through the history reset and phase change. A result published before a
-revert stands, but its terminal mark is detached; a later publication is refused.
-`recover_gap` excludes marked compaction summaries, records locally whether a
-result settled, and guards an ordinary turn's history reset and epoch store
-against a superseded phase. An already settled result remains settled even if
-an owner clears its shared mark; if no result remains pending, a refused epoch
-store does not turn that settled result into a failure. `wait_for_terminal_as` uses that local record
-when deciding whether recovery has finished.
+guard through the history reset and phase change. `recover_gap` excludes marked
+compaction summaries and records locally whether a result settled. An already
+settled result remains settled even if an owner clears its shared mark; if no
+result remains pending, a refused epoch store does not turn that settled result
+into a failure. Gap recovery checks phase ownership separately at the history
+reset and at the journal-epoch store, without holding the phase mutex across
+I/O.
+With no pending message, the waiter finishes on local settlement or on a
+terminal mark newer than the turn's floor.
 
 A separate epoch check before publication is rejected because an owner could
 change the phase between the check and submission. Requiring a transition-lock
@@ -1456,22 +1459,29 @@ Summaries stored before the compaction mark cannot be distinguished. A finish
 event naming a manual compaction summary, possible only from another client of
 the worker's server, is still taken for the turn's result. The guard parameter
 on `detach_terminal_marks` proves a phase guard is held, not that it is this
-member's guard or that it remains held through the phase change; its callers
-establish both by scope.
+member's guard or that it remains held through the phase change. Both callers
+pass this member's phase guard and destroy the detached entries after unlocking.
+Invalidation holds the guard through the phase change; cold gap recovery holds
+it through the history reset and detachment, and makes no phase change.
 
 ## D600 — an attached run resumes retained events but fails on lost history (2026-12-08)
 
 Crates: ganja-cli
 
-`drive_remote_turn` registers the event stream before sending the prompt once.
+`drive_remote_turn` registers the event stream first. If the initial
+registration fails or is refused, the error names the server and no prompt is
+sent. After registration the driver sends the prompt once, even if its
+acknowledgement is lost.
 It resumes from the retained cursor after a disconnect, filters events by
 session before reporting or handling permissions, and fails if the stream ends
 before the turn finishes. A gap discards unfinished text and reports an unknown
 outcome rather than treating a partial transcript as success.
 
-`AttachPermit` starts an outage when a connection attempt ends, preserving the
-first start across failed retries. `AttachPolicy` refuses attempts after the
-60-second budget and clears an outage only on a timely connection.
+Dropping an established connection or failing an admitted attempt starts an
+outage only if none is active (`AttachPermit`). Failed retries preserve its
+original deadline. At or after that deadline `AttachPolicy` refuses admission;
+only a registration acknowledged before the deadline clears the outage. The
+budget is 60 seconds.
 `outage_expired` rechecks the current outage before ending the run, so a timely
 reconnect does not fail merely because an old timer is polled late. A quiet
 connected stream is not an outage. A permission reply is sent once, bounded by
@@ -1482,7 +1492,9 @@ Reconstructing the turn from stored messages is rejected because storage does
 not preserve the finish reason or error needed to determine the outcome.
 Persisting a terminal record would require storage and wire changes and is not
 part of this decision. Events identify a session, not the client that sent the
-prompt, so concurrent clients of that session cannot be distinguished. During
-a reconnect with a permission reply in flight, the driver waits for that one
-reply before reading further events. Lost history is reported, not rebuilt; no
-server, client-library or protocol change is made.
+prompt, so concurrent clients of that session cannot be distinguished. If the
+connection drops during a permission reply, the driver waits for that reply
+before it polls the event stream or attempts to reconnect; the reply's bound is
+a fresh budget from the start of the reply, not the remainder of an outage.
+Lost history is reported, not rebuilt; no server, client-library or protocol
+change is made.
