@@ -81,6 +81,19 @@ async fn a_stream_that_ends_without_a_finish_is_a_failure() {
     assert_eq!(objects(&stdout).iter().filter(|row| row["type"] == "error").count(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_first_registration_failure_sends_no_prompt() {
+    let address = "http://127.0.0.1:4096";
+    let input = AttachInput {
+        registered: Err(ClientError::Disconnected { address: address.into() }),
+        ..Default::default()
+    };
+    let prompts = input.prompts.clone();
+    let (result, _, _) = attach(input, Format::Default).await;
+    assert!(result.expect_err("registration failed").to_string().contains(address));
+    assert_eq!(prompts.get(), 0);
+}
+
 /// The session every fixture runs in, distinct from anything a part
 /// carries so that a stamp read off the wrong place would show.
 const SESSION: &str = "ses_the_runs_own";
