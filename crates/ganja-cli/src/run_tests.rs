@@ -212,6 +212,52 @@ async fn an_outage_longer_than_the_budget_fails_the_run() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn retry_permits_preserve_the_first_outage_deadline() {
+    use ganja_client::sse::{Connected, Replay};
+    use ganja_client::{AttemptOutcome, ConnectPolicy as _};
+
+    let budget = Duration::from_secs(2);
+    let (give, take) = tokio::sync::oneshot::channel();
+    let (_release, wait) = tokio::sync::oneshot::channel();
+    let turn = attach(
+        AttachInput { read_control: Some((give, wait)), ..Default::default() },
+        Format::Json,
+    );
+    tokio::pin!(turn);
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    let signal = take.await.expect("read started");
+    let policy = super::AttachPolicy { outage: signal.clone(), budget };
+    let ack = Connected {
+        head: "00000000-0000-7000-8000-000000000000-0".parse().expect("event id"),
+        replay: Replay::Fresh,
+    };
+    let connected = policy.admit().await.expect("initial admission");
+    policy.observe(AttemptOutcome::Connected(ack.clone()));
+    let start = tokio::time::Instant::now();
+    drop(connected);
+    assert_eq!(*signal.borrow(), Some(start));
+    tokio::time::advance(budget / 2).await;
+    let failed = policy.admit().await.expect("retry admitted");
+    policy.observe(AttemptOutcome::Transport);
+    drop(failed);
+    assert_eq!(*signal.borrow(), Some(start), "a failed attempt restarted the clock");
+    tokio::time::advance(budget / 2 - Duration::from_millis(1)).await;
+    let inflight = policy.admit().await.expect("last attempt admitted before deadline");
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (result, stdout, _) = turn.await;
+    assert_eq!(start.elapsed(), budget);
+    let sentence = "The event stream did not reconnect before the outage deadline.";
+    assert_eq!(result.expect("reported failure").as_deref(), Some(sentence));
+    assert_eq!(objects(&stdout)[0]["error"], sentence);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    policy.observe(AttemptOutcome::Connected(ack));
+    assert_eq!(*signal.borrow(), Some(start), "late acknowledgement cleared the outage");
+    assert!(policy.admit().await.is_none());
+    drop(inflight);
+}
+
 fn finished(session: &str, error: Option<&str>) -> Resumed {
     Resumed::Event(Box::new(Event::MessageFinished {
         session_id: SessionId::from(session.to_owned()),
