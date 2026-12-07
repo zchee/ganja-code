@@ -67,6 +67,7 @@ async fn a_plain_message_is_carried_out_and_stays_until_it_is_delivered() {
 async fn a_control_frame_is_acted_on_and_never_handed_out_to_be_queued() {
     let home = tempfile::tempdir().expect("a temporary home");
     let registry = registry(home.path());
+    register_member(&registry, home.path(), "w1", MemberBackend::InProcess).await;
     let inbox = registry.lead_inbox();
     write_frame(
         &inbox,
@@ -554,19 +555,20 @@ impl Spawned for AsPane {
 
 /// Puts a claude-backed `w1` in the roster.
 async fn claude_member(registry: &Arc<TeammateRegistry>, cwd: &std::path::Path) {
-    register_member(registry, cwd, MemberBackend::Claude).await;
+    register_member(registry, cwd, "w1", MemberBackend::Claude).await;
 }
 
 async fn register_member(
     registry: &Arc<TeammateRegistry>,
     cwd: &std::path::Path,
+    name: &str,
     backend: MemberBackend,
 ) {
     registry
         .spawn(
             Arc::new(RosterBackend(backend)),
             SpawnRequest {
-                name: "w1".to_owned(),
+                name: name.to_owned(),
                 backend,
                 agent_type: "general".to_owned(),
                 model: "recorder-model".to_owned(),
@@ -598,7 +600,7 @@ fn report_hosted_exit(registry: &TeammateRegistry, allocation_id: Option<usize>)
 async fn assert_ignored_hosted_notice(report: impl FnOnce(&TeammateRegistry, usize)) {
     let home = tempfile::tempdir().expect("temporary teams directory");
     let registry = registry(home.path());
-    register_member(&registry, home.path(), MemberBackend::Cloud).await;
+    register_member(&registry, home.path(), "w1", MemberBackend::Cloud).await;
     let allocation = registry.members()["w1"].allocation_id;
     let view = registry.view();
     let path = registry.root().config_path(registry.team());
@@ -848,6 +850,7 @@ async fn an_exit_retires_under_the_backend_type_its_own_surface_records() {
         ("w1", None, MemberBackend::Ganja, "%7"),
         ("w2", Some(ShimCli::Codex), MemberBackend::Codex, "%8"),
     ] {
+        register_member(&registry, home.path(), name, backend).await;
         exits
             .send(MemberExited {
                 allocation_id: None,
