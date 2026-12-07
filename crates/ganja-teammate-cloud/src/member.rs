@@ -672,6 +672,15 @@ impl CloudMember {
         Ok(())
     }
 
+    /// A revert removes marks under the same phase guard that changes the phase:
+    /// a result published before the revert is cleared, and a later publication is refused.
+    fn detach_terminal_marks(
+        &self,
+        _phase: &mut std::sync::MutexGuard<'_, PhaseVersion>,
+    ) -> BTreeMap<MessageId, Option<FinishReason>> {
+        std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"))
+    }
+
     async fn invalidate_history(&self, phase: Phase, reason: &str) {
         self.gate.close();
         if let Some(events) = &self.events
@@ -691,8 +700,7 @@ impl CloudMember {
         }
         let retired = {
             let mut state = self.phase.lock().expect("member phase lock");
-            let retired =
-                std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"));
+            let retired = self.detach_terminal_marks(&mut state);
             state.history.clear();
             state.set(phase);
             retired
@@ -1297,9 +1305,7 @@ impl CloudMember {
                 .expect("epoch lock")
                 .as_ref()
                 .is_some_and(|epoch| epoch != head.epoch());
-            let retired = cold.then(|| {
-                std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"))
-            });
+            let retired = cold.then(|| self.detach_terminal_marks(&mut phase));
             (cold, retired)
         };
         drop(retired);
