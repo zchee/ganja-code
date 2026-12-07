@@ -925,7 +925,15 @@ async fn drive_remote_turn(
 ) -> Result<Option<String>> {
     // Registration must precede the prompt so opening events cannot be missed.
     let (signal, mut outage) = tokio::sync::watch::channel(None);
-    if !source.connect(signal, budget).await? {
+    let registered = source.connect(signal, budget).await.map_err(|error| {
+        if error.to_string().contains(&run.address) {
+            anyhow::Error::from(error)
+        } else {
+            anyhow::Error::from(error)
+                .context(format!("Event stream registration failed at {}", run.address))
+        }
+    })?;
+    if !registered {
         bail!("Event stream registration was refused at {}", run.address);
     }
     let started = source
