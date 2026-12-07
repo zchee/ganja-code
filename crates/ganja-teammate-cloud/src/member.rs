@@ -140,6 +140,24 @@ impl CloudControl {
         self.0.phase()
     }
 
+    /// Records the owner's confirmed shutdown without waiting for the current turn.
+    ///
+    /// Returns the identifier carried by the subsequent approval. Refuses if another
+    /// owner action is running or this member is already stopping.
+    pub fn request_shutdown(&self) -> Result<String, ControlAdmissionError> {
+        let task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Err(ControlAdmissionError::Busy);
+        }
+        if !self.0.active() {
+            return Err(ControlAdmissionError::Cancelled);
+        }
+        let id = ganja_protocol::uuidv7();
+        self.0.shutdown_id.set(id.clone()).map_err(|_| ControlAdmissionError::Cancelled)?;
+        self.0.shutdown_wake.notify_one();
+        Ok(id)
+    }
+
     /// Admits one member-owned action without waiting for lifecycle I/O.
     ///
     /// Remote work is bounded by the configured budgets: launch and resume each
@@ -341,6 +359,8 @@ pub struct CloudMember {
     gate: Arc<WorkerGate>,
     transition: AsyncMutex<()>,
     control_task: AsyncMutex<Option<JoinHandle<()>>>,
+    shutdown_id: std::sync::OnceLock<String>,
+    shutdown_wake: tokio::sync::Notify,
     phase: Mutex<PhaseVersion>,
     session: Mutex<Option<SessionId>>,
     recent: Mutex<VecDeque<String>>,
@@ -442,6 +462,8 @@ impl CloudMember {
             gate,
             transition: AsyncMutex::new(()),
             control_task: AsyncMutex::new(None),
+            shutdown_id: std::sync::OnceLock::new(),
+            shutdown_wake: tokio::sync::Notify::new(),
             phase: Mutex::new(PhaseVersion {
                 phase: Phase::Creating,
                 epoch: PhaseEpoch(0),

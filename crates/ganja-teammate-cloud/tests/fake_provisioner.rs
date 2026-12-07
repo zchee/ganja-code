@@ -1074,14 +1074,14 @@ async fn a_row_arriving_during_the_turn_runs_once_before_suspend() {
 }
 
 #[tokio::test]
-async fn shutdown_found_after_a_turn_takes_priority_without_suspending_or_resuming() {
+async fn a_confirmed_shutdown_is_honoured_before_a_message_already_read() {
     let hosted = Hosted::new().await;
-    let first = hosted.start_with_held_prompt(&[]).await;
-    hosted.send("must not run before shutdown");
-    hosted.send(&shutdown_frame("burst-shutdown"));
+    let first = hosted.start_with_held_prompt(&["must not run before shutdown"]).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("owner shutdown admitted");
     first.notify_one();
     hosted
-        .wait_for("shutdown acknowledged", || hosted.mail_containing("burst-shutdown") == 1)
+        .wait_for("shutdown acknowledged", || hosted.mail_containing(&request) == 1)
         .await;
     assert_eq!(hosted.suspends(), 0);
     assert_eq!(hosted.resumes(), 1, "shutdown never resumes the worker");
@@ -1089,7 +1089,7 @@ async fn shutdown_found_after_a_turn_takes_priority_without_suspending_or_resumi
     let lead_inbox = hosted.registry.lead_inbox();
     let _home = hosted.close().await;
     let mail = ganja_team::mailbox::read(&lead_inbox).expect("final lead mail");
-    assert_eq!(mail.valid.iter().filter(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == "burst-shutdown")).count(), 1);
+    assert_eq!(mail.valid.iter().filter(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == request)).count(), 1);
 }
 
 #[tokio::test]
@@ -2124,22 +2124,16 @@ async fn a_crashed_or_gone_worker_stops_once_without_an_idle_claim() {
 }
 
 #[tokio::test]
-async fn a_shutdown_request_is_acknowledged_without_resuming_the_worker() {
+async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
     let hosted = Hosted::new().await;
     hosted.start().await;
     hosted.wait_suspended(1).await;
-    let frame =
-        ganja_protocol::team::Frame::ShutdownRequest(ganja_protocol::team::ShutdownRequest {
-            request_id: "shutdown-test".to_owned(),
-            from: "team-lead".to_owned(),
-            reason: None,
-            timestamp: ganja_team::record::now_iso8601(),
-        });
-    hosted.send(&serde_json::to_string(&frame).expect("shutdown frame"));
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("owner shutdown admitted");
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("inbox");
-            if mail.valid.iter().any(|message| matches!(serde_json::from_str::<ganja_protocol::team::Frame>(&message.text), Ok(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == "shutdown-test")) { break; }
+            if mail.valid.iter().any(|message| matches!(serde_json::from_str::<ganja_protocol::team::Frame>(&message.text), Ok(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == request)) { break; }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.expect("shutdown acknowledgement");
