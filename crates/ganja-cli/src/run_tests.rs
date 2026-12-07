@@ -330,8 +330,10 @@ async fn a_replay_gap_discards_open_text_and_fails_the_turn() {
     }));
     let gap =
         Resumed::Gap { head: "00000000-0000-7000-8000-000000000000-1".parse().expect("event id") };
-    let input =
-        AttachInput { events: [open, gap, finished(SESSION, None)].into(), ..Default::default() };
+    let input = AttachInput {
+        events: [open, gap, finished(SESSION, Some("unexpected finish after a gap"))].into(),
+        ..Default::default()
+    };
     let (result, stdout, _) = attach(input, Format::Json).await;
     let sentence = "Event history was lost; the turn's outcome is unknown.";
     assert_eq!(result.expect("reported outcome").as_deref(), Some(sentence));
@@ -404,7 +406,11 @@ async fn a_pending_permission_reply_after_replay_is_not_retried() {
 async fn a_permission_reply_error_is_reported_once_without_retrying() {
     let replies = Rc::new(Cell::new(0));
     let input = AttachInput {
-        events: [permission(SESSION), finished(SESSION, None)].into(),
+        events: [
+            permission(SESSION),
+            finished(SESSION, Some("unexpected finish after a reply error")),
+        ]
+        .into(),
         reply_attempts: Some(replies.clone()),
         reply_disconnected: true,
         ..Default::default()
