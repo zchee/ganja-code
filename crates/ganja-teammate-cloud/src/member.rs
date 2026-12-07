@@ -944,9 +944,10 @@ impl CloudMember {
         let _transition = tokio::select! {
             biased;
             () = self.lent.cancel.cancelled() => return,
+            () = self.confirmed_shutdown() => return,
             transition = self.transition.lock() => transition,
         };
-        if !self.active() || self.phase_epoch() != epoch {
+        if self.shutdown_id.get().is_some() || !self.active() || self.phase_epoch() != epoch {
             return;
         }
         self.set_phase(Phase::Quiescing);
@@ -974,6 +975,9 @@ impl CloudMember {
         if self.gate.state().uncertain {
             self.reopen();
             self.report_uncertainty().await;
+            return;
+        }
+        if self.shutdown_id.get().is_some() {
             return;
         }
         self.set_phase(Phase::Suspending);
@@ -1158,18 +1162,31 @@ impl CloudMember {
         }
     }
 
+    async fn confirmed_shutdown(&self) {
+        while self.shutdown_id.get().is_none() {
+            self.shutdown_wake.notified().await;
+        }
+    }
+
     async fn observe_io(
         &self,
         payload: Payload,
         mut debt: Option<&mut Option<PhaseEpoch>>,
     ) -> Option<Value> {
+        if self.shutdown_id.get().is_some() {
+            return None;
+        }
         let mut receipt = self.inbound.submit(payload).ok()?;
         loop {
             let observation = tokio::select! {
                 biased;
                 () = self.lent.cancel.cancelled() => return None,
+                () = self.confirmed_shutdown() => return None,
                 observation = receipt.observe(delivery::OBSERVATION) => observation,
             };
+            if self.shutdown_id.get().is_some() {
+                return None;
+            }
             match observation {
                 Observation::Final(value) => return Some(value),
                 Observation::PendingQueued | Observation::Late => {

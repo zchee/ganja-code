@@ -437,7 +437,6 @@ enum DebtEnd {
 
 #[cfg(unix)]
 async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
-    use std::io::Write as _;
     use std::task::Poll;
 
     let running = Running::new(vec![ganja_testkit::says("first answer")]).await;
@@ -486,19 +485,14 @@ async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
         assert_eq!(running.fixture.suspends(), 0, "settlement is held by the extra read");
         let calls_before = running.fixture.provisioner.calls.lock().expect("calls").len();
 
-        let mut writer = Some(writer);
+        let mut request = None;
         match action {
             DebtEnd::Cancel => member.lent.cancel.cancel(),
             DebtEnd::Retire => CloudControl(Arc::clone(member)).retire().await.expect("retired"),
             DebtEnd::Shutdown => {
-                std::fs::remove_file(&inbox).expect("unlink paired FIFO");
-                mailbox::write(&inbox, shutdown_mail()).expect("shutdown inbox row");
-                let contents = std::fs::read(&inbox).expect("shutdown snapshot");
-                writer
-                    .take()
-                    .expect("held read writer")
-                    .write_all(&contents)
-                    .expect("deliver shutdown snapshot");
+                assert!(member.inbound.running("read"));
+                request =
+                    Some(CloudControl(Arc::clone(member)).request_shutdown().expect("confirmed"));
             }
         }
         let runner_completed = if matches!(action, DebtEnd::Shutdown) {
@@ -536,8 +530,9 @@ async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
         );
         assert_eq!(member.phase(), phase);
         assert_eq!(running.fixture.provisioner.current(&running.fixture.worker), worker);
-        if matches!(action, DebtEnd::Shutdown) {
-            assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(ref approved)) if approved.request_id == "held-inbox-shutdown")));
+        if let Some(request) = request {
+            assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(ref approved)) if approved.request_id == request)));
+            assert_eq!(member.terminal.lock().expect("terminal decisions").len(), 1);
         }
     }
     running.close().await;
