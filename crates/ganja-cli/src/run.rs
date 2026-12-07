@@ -57,12 +57,12 @@
 
 use std::io::{self, IsTerminal as _, Read as _, Write};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, ValueEnum};
 use futures::StreamExt as _;
-use ganja_client::Prompt;
+use ganja_client::{ClientError, Prompt, Resumed};
 use ganja_core::config::Overrides;
 use ganja_core::{Engine, EngineError, SessionId};
 use ganja_permission::permission;
@@ -789,24 +789,83 @@ async fn drive_attached(
     session: &SessionId,
     run: &Attached,
 ) -> Result<Option<String>> {
-    // Before the prompt, always — and here the ordering is a correctness rule
-    // rather than the liveness one it is locally: the server's subscription is
-    // registered when this returns, and a prompt sent first could stream its
-    // opening events into a stream nobody had opened yet.
-    let mut events = client.events().await?;
-
-    let started = client
-        .prompt(
-            session,
-            &Prompt::new(run.message.clone()).as_agent(run.agent.clone()).asking(run.model.clone()),
-        )
-        .await;
-
+    let source = RemoteTurn { client, session, events: None };
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
     let mut err = stderr.lock();
-    let mut reporter = Reporter::new(run.format, session.as_str().to_owned(), &mut out, &mut err);
+    let reporter = Reporter::new(run.format, session.as_str().to_owned(), &mut out, &mut err);
+    drive_remote_turn(source, run, reporter, Duration::from_secs(60)).await
+}
+
+type OutageSignal = tokio::sync::watch::Sender<Option<tokio::time::Instant>>;
+
+trait AttachedSource {
+    async fn connect(
+        &mut self,
+        outage: OutageSignal,
+        budget: Duration,
+    ) -> Result<bool, ClientError>;
+    async fn prompt(&self, prompt: &Prompt) -> Result<(), ClientError>;
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>>;
+    async fn reply(
+        &self,
+        id: &ganja_protocol::PermissionId,
+        reply: PermissionReply,
+    ) -> Result<(), ClientError>;
+}
+
+struct RemoteTurn<'a> {
+    client: &'a ganja_client::Client,
+    session: &'a SessionId,
+    events: Option<ganja_client::Events>,
+}
+
+impl AttachedSource for RemoteTurn<'_> {
+    async fn connect(
+        &mut self,
+        _outage: OutageSignal,
+        _budget: Duration,
+    ) -> Result<bool, ClientError> {
+        self.events = Some(self.client.events().await?);
+        Ok(true)
+    }
+
+    async fn prompt(&self, prompt: &Prompt) -> Result<(), ClientError> {
+        self.client.prompt(self.session, prompt).await
+    }
+
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        self.events
+            .as_mut()?
+            .next()
+            .await
+            .map(|item| item.map(|event| Resumed::Event(Box::new(event))))
+    }
+
+    async fn reply(
+        &self,
+        id: &ganja_protocol::PermissionId,
+        reply: PermissionReply,
+    ) -> Result<(), ClientError> {
+        self.client.reply_permission(id, reply).await
+    }
+}
+
+async fn drive_remote_turn(
+    mut source: impl AttachedSource,
+    run: &Attached,
+    mut reporter: Reporter<'_>,
+    budget: Duration,
+) -> Result<Option<String>> {
+    // Registration must precede the prompt so opening events cannot be missed.
+    let (signal, _outage) = tokio::sync::watch::channel(None);
+    let _registered = source.connect(signal, budget).await?;
+    let started = source
+        .prompt(
+            &Prompt::new(run.message.clone()).as_agent(run.agent.clone()).asking(run.model.clone()),
+        )
+        .await;
 
     // With its causes: a transport error's own line names only the address,
     // and which route failed, and that a bound ended it, sit beneath it.
@@ -816,9 +875,10 @@ async fn drive_attached(
         return reporter.finish();
     }
 
-    while let Some(event) = events.next().await {
+    while let Some(event) = source.next().await {
         let event = match event {
-            Ok(event) => event,
+            Ok(Resumed::Event(event)) => *event,
+            Ok(Resumed::Gap { .. }) => break,
             // An eviction, a silent server or a wire this build cannot read
             // ends the stream; reporting it as a failed turn is honest,
             // because a transcript that stopped early is what the caller has.
@@ -837,7 +897,7 @@ async fn drive_attached(
             };
             // A reply nothing is waiting for is defined to be ignored, which
             // is what a reply racing a cancelled turn becomes.
-            let _ = client.reply_permission(id, reply).await;
+            let _ = source.reply(id, reply).await;
 
             continue;
         }
