@@ -855,6 +855,12 @@ impl Teammates {
     pub async fn ask_shutdown(&self, member: &str) -> Result<Sent, Undelivered> {
         use team::Postbox as _;
 
+        let postbox = Postbox::lead(&self.registry, None);
+        if postbox.recipient(&self.registry, member).is_some_and(|recipient| recipient.hosted) {
+            return Err(Undelivered::Failed {
+                reason: "Confirm Shutdown in the hosted teammate's actions.".to_owned(),
+            });
+        }
         let request = Frame::ShutdownRequest(ShutdownRequest {
             request_id: crate::protocol::uuidv7(),
             // The team's own lead name rather than a constant spelled here: it
@@ -867,9 +873,7 @@ impl Teammates {
         let document = serde_json::to_value(&request)
             .map_err(|error| Undelivered::Failed { reason: format!("{UNENCODABLE} {error}") })?;
 
-        Postbox::lead(&self.registry, None)
-            .deliver(Address::Local(member.to_owned()), Body::Frame(document))
-            .await
+        postbox.deliver(Address::Local(member.to_owned()), Body::Frame(document)).await
     }
 
     /// Asks every teammate to stop, and says what each one answered.

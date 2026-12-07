@@ -2245,6 +2245,23 @@ async fn an_ordinary_json_reply_is_mailed_unchanged() {
 }
 
 #[tokio::test]
+async fn asking_a_hosted_teammate_to_stop_directs_the_person_to_the_confirmation() {
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let before = std::fs::read(hosted.inbox()).expect("hosted inbox");
+    let result = hosted.door.ask_shutdown(&hosted.name).await;
+    assert_eq!(
+        result,
+        Err(ganja_core::tool::team::Undelivered::Failed {
+            reason: "Confirm Shutdown in the hosted teammate's actions.".to_owned(),
+        })
+    );
+    assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_model_cannot_ask_a_hosted_teammate_to_shut_down() {
     use ganja_core::tool::Tool;
     use ganja_core::tool::send_message::SendMessageTool;
