@@ -10888,6 +10888,23 @@ fn hosted_dialog() -> component::team::Team {
     )
 }
 
+fn click_rendered_text(rendered: &str, label: &str) -> AppEvent {
+    let (column, row) = rendered
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let (prefix, _) = line.split_once(label)?;
+            Some((unicode_width::UnicodeWidthStr::width(prefix), row))
+        })
+        .expect("click target is visible");
+    AppEvent::Term(TermEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: column.try_into().expect("terminal column"),
+        row: row.try_into().expect("terminal row"),
+        modifiers: KeyModifiers::NONE,
+    }))
+}
+
 async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequence: &str) {
     use ganja_testkit::provisioner::ProvisionOperation;
 
@@ -10896,7 +10913,9 @@ async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequenc
     let control = ganja_teammate_cloud::control(&registry, "hosted").expect("live control");
     let calls = hosted.provisioner.calls();
     let phase = control.phase();
-    for input in ["cancel", "escape", "enter", "body", "shrink", "narrow", "stale", "confirm"] {
+    for input in
+        ["cancel", "escape", "enter", "body", "outside", "shrink", "narrow", "stale", "confirm"]
+    {
         let mut display = terminal(100, 32);
         let mut dialog = component::team::Team::new(
             ["HOSTED", "hosted"]
@@ -10931,18 +10950,34 @@ async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequenc
         match input {
             "cancel" | "body" => {
                 let label = if input == "cancel" { "> Cancel" } else { consequence };
-                let row =
-                    visible.lines().position(|line| line.contains(label)).expect("click target");
+                hosted
+                    .app
+                    .handle(click_rendered_text(&visible, label))
+                    .await
+                    .expect("click handled");
+                hosted.app.draw(&mut display).expect("draw click result");
+                let after = screen(&display);
+                if input == "cancel" {
+                    assert!(
+                        after.contains("Spawn teammate") && !after.contains(consequence),
+                        "{after}"
+                    );
+                } else {
+                    assert!(after.contains("> Cancel") && after.contains(consequence), "{after}");
+                }
+            }
+            "outside" => {
                 hosted
                     .app
                     .handle(AppEvent::Term(TermEvent::Mouse(MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
-                        column: 4,
-                        row: row as u16,
+                        column: 0,
+                        row: 0,
                         modifiers: KeyModifiers::NONE,
                     })))
                     .await
-                    .expect("click handled");
+                    .expect("outside click handled");
+                assert!(hosted.app.team_dialog.is_none());
             }
             "escape" => {
                 hosted.app.handle(key(KeyCode::Esc, KeyModifiers::NONE)).await.expect("cancel");
@@ -10978,6 +11013,13 @@ async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequenc
                     clipped.contains("> Cancel") && !clipped.contains(affirmative),
                     "{input}: {clipped}"
                 );
+                hosted
+                    .app
+                    .handle(click_rendered_text(&clipped, "> Cancel"))
+                    .await
+                    .expect("interior click while clipped");
+                hosted.app.draw(&mut display).expect("draw after clipped click");
+                assert_eq!(screen(&display), clipped, "a clipped dialog ignores interior clicks");
                 hosted
                     .app
                     .handle(key(KeyCode::Down, KeyModifiers::NONE))
