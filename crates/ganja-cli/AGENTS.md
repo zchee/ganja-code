@@ -94,9 +94,9 @@ Unit tests are sibling `<module>_tests.rs` files attached with `#[cfg(test)] #[p
 
 - tmux server required, hard-fails without one: `teammate_env`, `teammate_pane`, `teammate_permission`, `team_tasks_pane`, `team_continuation_pane`, `evaluate_screen_pane` (all through `tests/pane_lead/`).
 - The judge's two binaries: `evaluate_screen` drives `run`, `serve` and `run --attach` against a loopback TypeSafe double and a fake MCP server, whose first turn a `SessionStart` hook holds until the child logs `an MCP server connected`; `evaluate_screen_pane` reads the TUI's opening line in a tmux pane.
-- Two or more processes: `serve` and `attach` (through `tests/served_child/`), `uds`, `peer_drills`, `id_collision`, `claude_code_run`.
+- Two or more processes: `serve`, `attach` and `run_attach_resume` (through `tests/served_child/`), `uds`, `peer_drills`, `id_collision`, `claude_code_run`.
 - `claude_code_run` is `harness = false` (`Cargo.toml`): it re-execs itself as the fake `claude` CLI when `GANJA_FAKE_CLAUDE_SCRIPT` is set.
-- Unix only: 15 of the 30 test files carry `#![cfg(unix)]` (pty through `expectrl`, Unix sockets, or signals), among them `pty_smoke`, `resume_drill`, `rewind_drill`, `yolo_drill` and `serve`; each header says so.
+- Unix-only suites declare `#![cfg(unix)]` in their test binary. Examples include `run_attach_resume` (its server child helper), `pty_smoke`, `resume_drill`, `rewind_drill`, `yolo_drill` and `serve`.
 
 No test here is `#[ignore]` or reaches a real service. Suites set `GANJA_PROVIDER=fake` with `GANJA_FAKE_SCRIPT`, point `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `GANJA_CONFIG_HOME` at temp dirs, pass the hidden `--socket-dir`, and set `GANJA_DISABLE_MODELS_FETCH`, `GANJA_AUTH_ISSUER`, `OPENAI_BASE_URL` (`ganja_testkit::responses_server`) or `TYPESAFE_BASE_URL` (a loopback listener) as needed.
 
