@@ -28,11 +28,9 @@
 //!   than a correctness one, and it is kept for the same reason either way.
 //! * **The session id is a local** (`run.ts:676`, read at `:684`), captured
 //!   once and stamped on every emitted object. Upstream additionally filters
-//!   other sessions out before emitting (`run.ts:717,790,798`); this build has
-//!   nothing to filter, because a subagent's events never reach the subscribed
-//!   stream at all — they go to a private channel, which
-//!   `ganja-core/tests/task.rs` pins (deviation:
-//!   run-needs-no-session-filter).
+//!   other sessions out before emitting (`run.ts:717,790,798`). A local turn
+//!   has a private event stream. An attached turn shares the server's stream
+//!   and checks the session before reporting an event or replying to it.
 //! * **Nothing here waits on a person.** A permission request is answered the
 //!   moment it arrives: `once` under `--auto`, and otherwise a warning and a
 //!   `reject` (`run.ts:800-815`). A headless run that opened a dialog would
@@ -57,12 +55,12 @@
 
 use std::io::{self, IsTerminal as _, Read as _, Write};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, ValueEnum};
 use futures::StreamExt as _;
-use ganja_client::Prompt;
+use ganja_client::{ClientError, Prompt, Resumed};
 use ganja_core::config::Overrides;
 use ganja_core::{Engine, EngineError, SessionId};
 use ganja_permission::permission;
@@ -789,24 +787,160 @@ async fn drive_attached(
     session: &SessionId,
     run: &Attached,
 ) -> Result<Option<String>> {
-    // Before the prompt, always — and here the ordering is a correctness rule
-    // rather than the liveness one it is locally: the server's subscription is
-    // registered when this returns, and a prompt sent first could stream its
-    // opening events into a stream nobody had opened yet.
-    let mut events = client.events().await?;
-
-    let started = client
-        .prompt(
-            session,
-            &Prompt::new(run.message.clone()).as_agent(run.agent.clone()).asking(run.model.clone()),
-        )
-        .await;
-
+    let source = RemoteTurn { client, session, events: None };
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
     let mut err = stderr.lock();
-    let mut reporter = Reporter::new(run.format, session.as_str().to_owned(), &mut out, &mut err);
+    let reporter = Reporter::new(run.format, session.as_str().to_owned(), &mut out, &mut err);
+    drive_remote_turn(source, run, reporter, Duration::from_secs(60)).await
+}
+
+type OutageSignal = tokio::sync::watch::Sender<Option<tokio::time::Instant>>;
+
+/// A failed attempt drops its permit too; only the first drop starts an outage.
+#[derive(Debug)]
+struct AttachPolicy {
+    outage: OutageSignal,
+    budget: Duration,
+}
+
+struct AttachPermit(OutageSignal);
+
+impl Drop for AttachPermit {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|start| {
+            if start.is_some() {
+                return false;
+            }
+            *start = Some(tokio::time::Instant::now());
+            true
+        });
+    }
+}
+
+impl ganja_client::ConnectPolicy for AttachPolicy {
+    fn admit(&self) -> futures::future::BoxFuture<'_, Option<ganja_client::ConnectionPermit>> {
+        Box::pin(async move {
+            if self.outage.borrow().is_some_and(|start| start.elapsed() >= self.budget) {
+                return None;
+            }
+            Some(Box::new(AttachPermit(self.outage.clone())) as ganja_client::ConnectionPermit)
+        })
+    }
+
+    fn observe(&self, outcome: ganja_client::AttemptOutcome) {
+        if matches!(outcome, ganja_client::AttemptOutcome::Connected(_)) {
+            self.outage.send_if_modified(|start| {
+                if start.is_some_and(|time| time.elapsed() < self.budget) {
+                    *start = None;
+                    return true;
+                }
+                false
+            });
+        }
+    }
+}
+
+trait AttachedSource {
+    async fn connect(
+        &mut self,
+        outage: OutageSignal,
+        budget: Duration,
+    ) -> Result<bool, ClientError>;
+    async fn prompt(&self, prompt: &Prompt) -> Result<(), ClientError>;
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>>;
+    async fn reply(
+        &self,
+        id: &ganja_protocol::PermissionId,
+        reply: PermissionReply,
+    ) -> Result<(), ClientError>;
+}
+
+struct RemoteTurn<'a> {
+    client: &'a ganja_client::Client,
+    session: &'a SessionId,
+    events: Option<ganja_client::Resumable>,
+}
+
+impl AttachedSource for RemoteTurn<'_> {
+    async fn connect(
+        &mut self,
+        outage: OutageSignal,
+        budget: Duration,
+    ) -> Result<bool, ClientError> {
+        let events = ganja_client::Resumable::new(self.client.clone())
+            .with_policy(std::sync::Arc::new(AttachPolicy { outage, budget }));
+        let registered = events.connect().await?.is_some();
+        self.events = Some(events);
+        Ok(registered)
+    }
+
+    async fn prompt(&self, prompt: &Prompt) -> Result<(), ClientError> {
+        self.client.prompt(self.session, prompt).await
+    }
+
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        self.events.as_ref()?.next().await
+    }
+
+    async fn reply(
+        &self,
+        id: &ganja_protocol::PermissionId,
+        reply: PermissionReply,
+    ) -> Result<(), ClientError> {
+        self.client.reply_permission(id, reply).await
+    }
+}
+
+async fn outage_expired(
+    outage: &mut tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    budget: Duration,
+) {
+    loop {
+        let start = *outage.borrow_and_update();
+        if let Some(start) = start {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(start + budget) => {
+                    // A reconnect can clear or replace this outage before the timer is polled.
+                    if outage.borrow().is_some_and(|current| current.elapsed() >= budget) {
+                        return;
+                    }
+                },
+                Ok(()) = outage.changed() => {},
+            }
+        } else if outage.changed().await.is_err() {
+            // Without an active outage or a sender, only the event source can end the turn.
+            return std::future::pending().await;
+        }
+    }
+}
+
+async fn drive_remote_turn(
+    mut source: impl AttachedSource,
+    run: &Attached,
+    mut reporter: Reporter<'_>,
+    budget: Duration,
+) -> Result<Option<String>> {
+    // Registration must precede the prompt so opening events cannot be missed.
+    let (signal, mut outage) = tokio::sync::watch::channel(None);
+    let registered = source.connect(signal, budget).await.map_err(|error| {
+        if error.to_string().contains(run.address.trim_end_matches('/')) {
+            anyhow::Error::from(error)
+        } else {
+            anyhow::Error::from(error)
+                .context(format!("Event stream registration failed at {}", run.address))
+        }
+    })?;
+    if !registered {
+        bail!("Event stream registration was refused at {}", run.address);
+    }
+    let started = source
+        .prompt(
+            &Prompt::new(run.message.clone()).as_agent(run.agent.clone()).asking(run.model.clone()),
+        )
+        .await;
 
     // With its causes: a transport error's own line names only the address,
     // and which route failed, and that a bound ended it, sit beneath it.
@@ -816,9 +950,30 @@ async fn drive_attached(
         return reporter.finish();
     }
 
-    while let Some(event) = events.next().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = outage_expired(&mut outage, budget) => {
+                reporter.failed("The event stream did not reconnect before the outage deadline.");
+                break;
+            }
+            event = source.next() => event,
+        };
+        if outage.borrow().is_some_and(|start| start.elapsed() >= budget) {
+            reporter.failed("The event stream did not reconnect before the outage deadline.");
+            break;
+        }
+        let Some(event) = event else {
+            reporter.failed("The event stream ended before the turn finished.");
+            break;
+        };
         let event = match event {
-            Ok(event) => event,
+            Ok(Resumed::Event(event)) => *event,
+            Ok(Resumed::Gap { .. }) => {
+                reporter.open.clear();
+                reporter.failed("Event history was lost; the turn's outcome is unknown.");
+                break;
+            }
             // An eviction, a silent server or a wire this build cannot read
             // ends the stream; reporting it as a failed turn is honest,
             // because a transcript that stopped early is what the caller has.
@@ -828,6 +983,9 @@ async fn drive_attached(
             }
         };
 
+        if event.session_id().as_str() != reporter.session {
+            continue;
+        }
         if let Event::PermissionRequested { id, tool, title, .. } = &event {
             let reply = if run.auto && !REFUSED.contains(&tool.as_str()) {
                 PermissionReply::Once
@@ -835,9 +993,14 @@ async fn drive_attached(
                 reporter.rejecting(tool, title);
                 PermissionReply::Reject
             };
-            // A reply nothing is waiting for is defined to be ignored, which
-            // is what a reply racing a cancelled turn becomes.
-            let _ = client.reply_permission(id, reply).await;
+            // A lost acknowledgement does not tell us whether the server acted.
+            // Do not send the decision a second time or wait on an unanswered request.
+            if !matches!(tokio::time::timeout(budget, source.reply(id, reply)).await, Ok(Ok(()))) {
+                reporter.failed(
+                    "The permission reply was not acknowledged; the turn's outcome is unknown.",
+                );
+                break;
+            }
 
             continue;
         }

@@ -1,11 +1,454 @@
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Duration;
+
 use clap::Parser as _;
+use ganja_client::{ClientError, Prompt, Resumed};
 use ganja_protocol::{
     Event, FinishReason, Message, MessageId, Part, PartBody, PartId, Role, SessionId, ToolState,
     Usage,
 };
 use serde_json::Value;
 
-use super::{Format, Kind, Reporter, TYPES, resolve_input};
+use super::{
+    Attached, AttachedSource, Format, Kind, OutageSignal, Reporter, TYPES, drive_remote_turn,
+    resolve_input,
+};
+
+struct AttachInput {
+    address: &'static str,
+    registered: Result<bool, ClientError>,
+    events: VecDeque<Resumed>,
+    prompts: Rc<Cell<usize>>,
+    lose_prompt_ack: bool,
+    outage: Option<OutageSignal>,
+    pauses: Vec<Duration>,
+    disconnected_for: Option<Duration>,
+    /// Remaining replay events when the established connection is lost.
+    recover_at: Option<usize>,
+    reply_attempts: Option<Rc<Cell<usize>>>,
+    reply_disconnected: bool,
+    read_control: Option<(
+        tokio::sync::oneshot::Sender<OutageSignal>,
+        tokio::sync::oneshot::Receiver<Option<ganja_client::ConnectionPermit>>,
+    )>,
+}
+
+impl Default for AttachInput {
+    fn default() -> Self {
+        Self {
+            address: "http://127.0.0.1:4096",
+            registered: Ok(true),
+            events: VecDeque::new(),
+            prompts: Rc::default(),
+            lose_prompt_ack: false,
+            outage: None,
+            pauses: Vec::new(),
+            disconnected_for: None,
+            recover_at: None,
+            reply_attempts: None,
+            reply_disconnected: false,
+            read_control: None,
+        }
+    }
+}
+
+impl AttachedSource for AttachInput {
+    async fn connect(&mut self, signal: OutageSignal, _: Duration) -> Result<bool, ClientError> {
+        self.outage = Some(signal);
+        std::mem::replace(&mut self.registered, Ok(false))
+    }
+
+    async fn prompt(&self, _: &Prompt) -> Result<(), ClientError> {
+        self.prompts.set(self.prompts.get() + 1);
+        if self.lose_prompt_ack {
+            return Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() });
+        }
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        if let Some((control, release)) = self.read_control.take() {
+            control
+                .send(self.outage.as_ref().expect("registered").clone())
+                .expect("test controller");
+            if let Some(_permit) = release.await.expect("test released the read") {
+                std::future::pending::<()>().await;
+            }
+        }
+        if let Some(age) = self.disconnected_for.take() {
+            self.outage
+                .as_ref()
+                .expect("registered")
+                .send_replace(Some(tokio::time::Instant::now() - age));
+        }
+        if self.recover_at == Some(self.events.len()) {
+            self.recover_at = None;
+            let outage = self.outage.as_ref().expect("registered");
+            outage.send_replace(Some(tokio::time::Instant::now()));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            outage.send_replace(None);
+        }
+        for pause in self.pauses.drain(..) {
+            tokio::time::sleep(pause).await;
+        }
+        self.events.pop_front().map(Ok)
+    }
+
+    async fn reply(
+        &self,
+        _: &ganja_protocol::PermissionId,
+        _: ganja_protocol::PermissionReply,
+    ) -> Result<(), ClientError> {
+        let replies = self.reply_attempts.as_ref().expect("unexpected permission request");
+        replies.set(replies.get() + 1);
+        if self.reply_disconnected {
+            return Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() });
+        }
+        std::future::pending().await
+    }
+}
+
+async fn attach(
+    input: AttachInput,
+    format: Format,
+) -> (anyhow::Result<Option<String>>, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let run = Attached {
+        address: input.address.into(),
+        message: "hello".into(),
+        resume_latest: false,
+        session: Some(SESSION.into()),
+        agent: None,
+        model: None,
+        auto: false,
+        format,
+    };
+    let reporter = Reporter::new(format, SESSION.into(), &mut out, &mut err);
+    let result = drive_remote_turn(input, &run, reporter, Duration::from_secs(2)).await;
+    (result, String::from_utf8(out).expect("stdout"), String::from_utf8(err).expect("stderr"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_without_a_finish_is_a_failure() {
+    let (result, stdout, _) = attach(AttachInput::default(), Format::Json).await;
+    assert!(
+        result.expect("driver reported the stream").is_some(),
+        "an unfinished stream succeeded"
+    );
+    assert_eq!(objects(&stdout).iter().filter(|row| row["type"] == "error").count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_registration_failure_sends_no_prompt() {
+    for address in ["http://127.0.0.1:4096", "http://127.0.0.1:4096/"] {
+        let input = AttachInput {
+            address,
+            registered: Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() }),
+            ..Default::default()
+        };
+        let prompts = input.prompts.clone();
+        let (result, _, _) = attach(input, Format::Default).await;
+        assert_eq!(
+            format!("{:#}", result.expect_err("registration failed")),
+            "the ganja server at http://127.0.0.1:4096 closed GET /event before registration",
+            "address: {address}"
+        );
+        assert_eq!(prompts.get(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_registration_names_the_address_and_http_cause() {
+    let input = AttachInput {
+        registered: Err(ClientError::Refused {
+            method: "GET",
+            path: "/event".into(),
+            status: 503,
+            from_serve: true,
+            body: "busy".into(),
+        }),
+        ..Default::default()
+    };
+    let prompts = input.prompts.clone();
+    let (result, _, _) = attach(input, Format::Default).await;
+    let error = format!("{:#}", result.expect_err("registration refused"));
+    for detail in ["http://127.0.0.1:4096", "/event", "503", "busy"] {
+        assert!(error.contains(detail), "missing {detail}: {error}");
+    }
+    assert_eq!(prompts.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_connection_fails_at_once() {
+    let input = AttachInput { registered: Ok(false), ..Default::default() };
+    let prompts = input.prompts.clone();
+    let before = tokio::time::Instant::now();
+    let (result, _, _) = attach(input, Format::Default).await;
+    assert_eq!(prompts.get(), 0, "registration refusal must precede the prompt");
+    assert!(result.is_err() || result.unwrap().is_some());
+    assert_eq!(tokio::time::Instant::now(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_prompt_acknowledgement_is_not_resent() {
+    let input = AttachInput { lose_prompt_ack: true, ..Default::default() };
+    let prompts = input.prompts.clone();
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let error = result.expect("driver reported the prompt").expect("prompt failed");
+    assert_eq!(objects(&stdout)[0]["error"], error);
+    assert_eq!(prompts.get(), 1, "a lost acknowledgement leaves the prompt outcome unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleared_outage_does_not_expire_when_polled_late() {
+    let budget = Duration::from_secs(2);
+    let (signal, mut rx) = tokio::sync::watch::channel(Some(tokio::time::Instant::now()));
+    let waiter = super::outage_expired(&mut rx, budget);
+    tokio::pin!(waiter);
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    tokio::time::advance(budget / 2).await;
+    signal.send_replace(None);
+    tokio::time::advance(budget).await;
+    assert!(futures::poll!(waiter.as_mut()).is_pending(), "a cleared outage expired");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_stream_can_finish_after_its_old_deadline() {
+    let (give, take) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let input = AttachInput {
+        events: [finished(SESSION, None)].into(),
+        read_control: Some((give, wait)),
+        ..Default::default()
+    };
+    let turn = attach(input, Format::Json);
+    tokio::pin!(turn);
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    let signal = take.await.expect("read started");
+    signal.send_replace(Some(tokio::time::Instant::now()));
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    signal.send_replace(None);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(release.send(None).is_ok(), "release finish");
+    let (result, stdout, _) = turn.await;
+    assert_eq!(result.expect("turn outcome"), None, "stdout: {stdout}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_longer_than_the_budget_fails_the_run() {
+    let budget = Duration::from_secs(2);
+    for (age, pauses) in [
+        (Duration::ZERO, vec![budget * 3]),
+        (Duration::ZERO, vec![budget - Duration::from_millis(1), budget]),
+        (budget, vec![]),
+    ] {
+        let input = AttachInput { disconnected_for: Some(age), pauses, ..Default::default() };
+        let start = tokio::time::Instant::now();
+        let (result, stdout, _) = attach(input, Format::Json).await;
+        assert_eq!(age + start.elapsed(), budget, "the deadline must interrupt the pending read");
+        let error = result.expect("driver reported the outcome").expect("outage failed");
+        assert_eq!(error, "The event stream did not reconnect before the outage deadline.");
+        assert_eq!(objects(&stdout)[0]["error"], error);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_permits_preserve_the_first_outage_deadline() {
+    use ganja_client::sse::{Connected, Replay};
+    use ganja_client::{AttemptOutcome, ConnectPolicy as _};
+
+    let budget = Duration::from_secs(2);
+    let (give, take) = tokio::sync::oneshot::channel();
+    let (begin_attempt, wait) = tokio::sync::oneshot::channel();
+    let turn = attach(
+        AttachInput { read_control: Some((give, wait)), ..Default::default() },
+        Format::Json,
+    );
+    tokio::pin!(turn);
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    let signal = take.await.expect("read started");
+    let policy = super::AttachPolicy { outage: signal.clone(), budget };
+    let ack = Connected {
+        head: "00000000-0000-7000-8000-000000000000-0".parse().expect("event id"),
+        replay: Replay::Fresh,
+    };
+    let connected = policy.admit().await.expect("initial admission");
+    policy.observe(AttemptOutcome::Connected(ack.clone()));
+    let start = tokio::time::Instant::now();
+    drop(connected);
+    assert_eq!(*signal.borrow(), Some(start));
+    tokio::time::advance(budget / 2).await;
+    let failed = policy.admit().await.expect("retry admitted");
+    policy.observe(AttemptOutcome::Transport);
+    drop(failed);
+    assert_eq!(*signal.borrow(), Some(start), "a failed attempt restarted the clock");
+    tokio::time::advance(budget / 2 - Duration::from_millis(1)).await;
+    let inflight = policy.admit().await.expect("last attempt admitted before deadline");
+    let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+    assert!(begin_attempt.send(Some(Box::new((inflight, held)))).is_ok());
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    assert!(futures::poll!(&mut dropped).is_pending(), "attempt is in flight");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (result, stdout, _) = turn.await;
+    assert_eq!(start.elapsed(), budget);
+    let sentence = "The event stream did not reconnect before the outage deadline.";
+    assert_eq!(result.expect("reported failure").as_deref(), Some(sentence));
+    assert_eq!(objects(&stdout)[0]["error"], sentence);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    policy.observe(AttemptOutcome::Connected(ack));
+    assert_eq!(*signal.borrow(), Some(start), "late acknowledgement cleared the outage");
+    assert!(policy.admit().await.is_none());
+    assert!(
+        matches!(futures::poll!(&mut dropped), std::task::Poll::Ready(Err(_))),
+        "the deadline must drop the in-flight attempt"
+    );
+}
+
+fn finished(session: &str, error: Option<&str>) -> Resumed {
+    Resumed::Event(Box::new(Event::MessageFinished {
+        session_id: SessionId::from(session.to_owned()),
+        message_id: MessageId::from("msg_finish".to_owned()),
+        reason: if error.is_some() { FinishReason::Failed } else { FinishReason::Completed },
+        usage: None,
+        error: error.map(str::to_owned),
+        completed: 1,
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replay_gap_discards_open_text_and_fails_the_turn() {
+    let open = Resumed::Event(Box::new(Event::PartStarted {
+        session_id: SESSION.to_owned().into(),
+        message_id: "msg_reply".to_owned().into(),
+        part: Part {
+            id: "prt_text".to_owned().into(),
+            body: PartBody::Text { text: "unfinished answer".into() },
+        },
+    }));
+    let gap =
+        Resumed::Gap { head: "00000000-0000-7000-8000-000000000000-1".parse().expect("event id") };
+    let input = AttachInput {
+        events: [open, gap, finished(SESSION, Some("unexpected finish after a gap"))].into(),
+        ..Default::default()
+    };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let sentence = "Event history was lost; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(sentence));
+    let rows = objects(&stdout);
+    assert_eq!(rows.len(), 1, "stdout: {stdout}");
+    assert_eq!(rows[0]["type"], "error");
+    assert_eq!(rows[0]["error"], sentence);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_sessions_events_do_not_reach_the_report() {
+    let other = "ses_other";
+    let text = Resumed::Event(Box::new(Event::PartStarted {
+        session_id: SessionId::from(other.to_owned()),
+        message_id: MessageId::from("msg_other".to_owned()),
+        part: Part {
+            id: PartId::from("prt_other".to_owned()),
+            body: PartBody::Text { text: "other transcript".into() },
+        },
+    }));
+    let input = AttachInput {
+        recover_at: Some(2),
+        events: [text, finished(other, None), finished(SESSION, Some("target turn failed"))].into(),
+        ..Default::default()
+    };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    assert_eq!(result.expect("driver outcome").as_deref(), Some("target turn failed"));
+    assert!(!stdout.contains("other transcript"), "stdout: {stdout}");
+}
+
+fn permission(session: &str) -> Resumed {
+    Resumed::Event(Box::new(Event::PermissionRequested {
+        session_id: SessionId::from(session.to_owned()),
+        id: ganja_protocol::PermissionId::from("per_read".to_owned()),
+        call_id: "call_read".into(),
+        tool: "read".into(),
+        title: "read the note".into(),
+        args: serde_json::json!({}),
+        directories: Vec::new(),
+        learned: Vec::new(),
+        asker: None,
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_permission_reply_after_replay_is_not_retried() {
+    let replies = Rc::new(Cell::new(0));
+    let input = AttachInput {
+        events: [permission(SESSION), finished(SESSION, None)].into(),
+        recover_at: Some(2),
+        reply_attempts: Some(replies.clone()),
+        ..Default::default()
+    };
+    let prompts = input.prompts.clone();
+    let (result, stdout, _) =
+        tokio::time::timeout(Duration::from_secs(3), attach(input, Format::Json))
+            .await
+            .expect("the driver must bound the pending reply");
+    let message = "The permission reply was not acknowledged; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(message));
+    assert_eq!(prompts.get(), 1);
+    assert_eq!(replies.get(), 1);
+    let errors: Vec<_> =
+        objects(&stdout).into_iter().filter(|row| row["type"] == "error").collect();
+    assert_eq!(errors.len(), 1, "stdout: {stdout}");
+    assert_eq!(errors[0]["error"], message);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permission_reply_error_is_reported_once_without_retrying() {
+    let replies = Rc::new(Cell::new(0));
+    let input = AttachInput {
+        events: [
+            permission(SESSION),
+            finished(SESSION, Some("unexpected finish after a reply error")),
+        ]
+        .into(),
+        reply_attempts: Some(replies.clone()),
+        reply_disconnected: true,
+        ..Default::default()
+    };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let sentence = "The permission reply was not acknowledged; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(sentence));
+    assert_eq!(replies.get(), 1);
+    let rows = objects(&stdout);
+    assert_eq!(rows.len(), 1, "stdout: {stdout}");
+    assert_eq!(rows[0]["type"], "error");
+    assert_eq!(rows[0]["error"], sentence);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permission_request_of_another_session_is_left_alone() {
+    let input = AttachInput {
+        events: [permission("ses_other"), finished(SESSION, None)].into(),
+        ..Default::default()
+    };
+    let (result, _, stderr) = attach(input, Format::Default).await;
+    assert_eq!(result.expect("target turn"), None);
+    assert!(stderr.is_empty(), "foreign request reported: {stderr}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_connected_turn_outlives_the_budget() {
+    let pause = Duration::from_secs(12);
+    let input = AttachInput {
+        pauses: vec![pause],
+        events: [finished(SESSION, None)].into(),
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    let (result, _, _) = attach(input, Format::Default).await;
+    assert_eq!(result.expect("connected turn"), None);
+    assert_eq!(start.elapsed(), pause);
+}
 
 /// The session every fixture runs in, distinct from anything a part
 /// carries so that a stamp read off the wrong place would show.
