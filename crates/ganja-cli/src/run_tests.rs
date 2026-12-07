@@ -23,7 +23,7 @@ struct AttachInput {
     lose_prompt_ack: bool,
     outage: Option<OutageSignal>,
     pauses: Vec<Duration>,
-    disconnect: bool,
+    disconnected_for: Option<Duration>,
     /// Remaining replay events when the established connection is lost.
     recover_at: Option<usize>,
     pending_replies: Option<Rc<Cell<usize>>>,
@@ -42,7 +42,7 @@ impl Default for AttachInput {
             lose_prompt_ack: false,
             outage: None,
             pauses: Vec::new(),
-            disconnect: false,
+            disconnected_for: None,
             recover_at: None,
             pending_replies: None,
             read_control: None,
@@ -73,11 +73,11 @@ impl AttachedSource for AttachInput {
                 std::future::pending::<()>().await;
             }
         }
-        if std::mem::take(&mut self.disconnect) {
+        if let Some(age) = self.disconnected_for.take() {
             self.outage
                 .as_ref()
                 .expect("registered")
-                .send_replace(Some(tokio::time::Instant::now()));
+                .send_replace(Some(tokio::time::Instant::now() - age));
         }
         if self.recover_at == Some(self.events.len()) {
             self.recover_at = None;
@@ -227,12 +227,17 @@ async fn a_recovered_stream_can_finish_after_its_old_deadline() {
 #[tokio::test(start_paused = true)]
 async fn an_outage_longer_than_the_budget_fails_the_run() {
     let budget = Duration::from_secs(2);
-    for pauses in [vec![budget * 3], vec![budget - Duration::from_millis(1), budget]] {
-        let input = AttachInput { disconnect: true, pauses, ..Default::default() };
+    for (age, pauses) in [
+        (Duration::ZERO, vec![budget * 3]),
+        (Duration::ZERO, vec![budget - Duration::from_millis(1), budget]),
+        (budget, vec![]),
+    ] {
+        let input = AttachInput { disconnected_for: Some(age), pauses, ..Default::default() };
         let start = tokio::time::Instant::now();
         let (result, stdout, _) = attach(input, Format::Json).await;
-        assert_eq!(start.elapsed(), budget, "the deadline must interrupt the pending read");
+        assert_eq!(age + start.elapsed(), budget, "the deadline must interrupt the pending read");
         let error = result.expect("driver reported the outcome").expect("outage failed");
+        assert_eq!(error, "The event stream did not reconnect before the outage deadline.");
         assert_eq!(objects(&stdout)[0]["error"], error);
     }
 }
