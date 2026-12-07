@@ -409,7 +409,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 # parse in ganja is the models.dev catalog (`ganja-provider`'s `catalog.rs`,
 # a document of several megabytes whose costs and limits are `f64`), read at
 # startup and on refresh; nothing per turn or per token parses floats in bulk.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # `rust::maps_first_key_wins`: the TypeSafe client reads a repeated answer id
 # back as its first answer, as the SDK's lookups do, where a serde map keeps
 # the last. Without default features it builds nothing but serde_core, which
