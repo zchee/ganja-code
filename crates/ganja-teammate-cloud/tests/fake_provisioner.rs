@@ -2310,11 +2310,27 @@ async fn a_model_cannot_ask_a_hosted_teammate_to_shut_down() {
 async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
     let hosted = Hosted::new().await;
     let release = hosted.start_with_held_prompt(&[]).await;
+    let kill = ganja_testkit::provisioner::ProvisionOperation::Kill;
+    let release_kill = hosted.provisioner.hold_next(kill);
+    let reached_kill = || hosted.provisioner.calls().iter().any(|(op, _)| *op == kill);
     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
     let request = control.request_shutdown().expect("owner shutdown admitted");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!reached_kill(), "deletion started before the active turn completed");
     assert!(hosted.provisioner.worker(&hosted.name).is_some());
     assert_eq!(hosted.mail_containing(&request), 0);
     release.notify_one();
+    hosted.wait_for("deletion attempt", reached_kill).await;
+    hosted
+        .wait_for("turn result reaches lead before deletion completes", || {
+            hosted.mail_containing("first answer") == 1
+        })
+        .await;
+    assert!(hosted.provisioner.worker(&hosted.name).is_some());
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release_kill.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("inbox");
