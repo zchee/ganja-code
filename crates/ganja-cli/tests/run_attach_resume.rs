@@ -113,39 +113,51 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
 }
 
 fn relay_events(body: Body, relay: Relay) -> Body {
-    let mut frames = Frames::new();
-    let mut forwarded_text = false;
-    let bytes = body.into_data_stream().take_while(move |chunk| {
-        let mut keep = true;
-        if relay.cut.load(Ordering::SeqCst)
-            && let Ok(bytes) = chunk
-        {
-            frames.push(bytes);
-            let previously_forwarded_text = forwarded_text;
-            while let Some(frame) = frames.pop() {
-                let Frame::Message(_, event) = frame.expect("server frame") else { continue };
-                let delta = matches!(*event, Event::PartDelta { .. });
-                let sever = match relay.fault {
-                    Fault::None => false,
-                    Fault::Disconnect => delta,
+    if !relay.cut.load(Ordering::SeqCst) {
+        return body;
+    }
+    let state = (body.into_data_stream(), Vec::<u8>::new(), relay, false);
+    Body::from_stream(futures::stream::try_unfold(
+        state,
+        |(mut chunks, mut buffer, relay, closed)| async move {
+            if closed {
+                return Ok(None);
+            }
+            let mut scan = 0;
+            let end = loop {
+                if let Some(i) = buffer[scan..].windows(2).position(|w| w == b"\n\n") {
+                    break scan + i + 2;
+                }
+                scan = buffer.len().saturating_sub(1);
+                let Some(chunk) = chunks.next().await else { return Ok(None) };
+                buffer.extend_from_slice(&chunk?);
+            };
+            let bytes: Vec<_> = buffer.drain(..end).collect();
+            let mut frames = Frames::new();
+            frames.push(&bytes);
+            let cut = match frames.pop().expect("complete frame").expect("server frame") {
+                Frame::Message(_, event) => match relay.fault {
+                    Fault::Disconnect | Fault::RestartDuringText => {
+                        matches!(*event, Event::PartDelta { .. })
+                    }
                     Fault::ReplayFailure => matches!(*event, Event::MessageFinished { .. }),
                     Fault::RestartBeforeEvent => true,
-                    Fault::RestartDuringText => previously_forwarded_text,
                     Fault::RefuseReply | Fault::InterruptReply => {
                         matches!(*event, Event::PermissionRequested { .. })
                     }
-                };
-                if sever {
-                    keep = !relay.cut.swap(false, Ordering::SeqCst);
-                    relay.disconnected.notify_one();
-                    break;
+                    Fault::None => false,
+                },
+                _ => false,
+            } && relay.cut.swap(false, Ordering::SeqCst);
+            if cut {
+                relay.disconnected.notify_one();
+                if relay.fault != Fault::RestartDuringText {
+                    return Ok(None);
                 }
-                forwarded_text |= delta;
             }
-        }
-        futures::future::ready(keep)
-    });
-    Body::from_stream(bytes)
+            Ok::<_, axum::Error>(Some((bytes, (chunks, buffer, relay, cut))))
+        },
+    ))
 }
 
 #[tokio::test]
