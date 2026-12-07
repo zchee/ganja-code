@@ -104,12 +104,20 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
             builder = builder.header(key, value);
         }
     }
+    let body = if events {
+        relay_events(Body::from_stream(response.bytes_stream()), relay)
+    } else {
+        Body::from_stream(response.bytes_stream())
+    };
+    builder.body(body).expect("forward response")
+}
+
+fn relay_events(body: Body, relay: Relay) -> Body {
     let mut frames = Frames::new();
     let mut forwarded_text = false;
-    let bytes = response.bytes_stream().take_while(move |chunk| {
+    let bytes = body.into_data_stream().take_while(move |chunk| {
         let mut keep = true;
-        if events
-            && relay.cut.load(Ordering::SeqCst)
+        if relay.cut.load(Ordering::SeqCst)
             && let Ok(bytes) = chunk
         {
             frames.push(bytes);
@@ -137,7 +145,33 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
         }
         futures::future::ready(keep)
     });
-    builder.body(Body::from_stream(bytes)).expect("forward response")
+    Body::from_stream(bytes)
+}
+
+#[tokio::test]
+async fn a_cut_after_text_does_not_forward_another_frame_in_the_same_chunk() {
+    let delta = Event::PartDelta {
+        session_id: "ses_peer".to_owned().into(),
+        message_id: "msg_answer".to_owned().into(),
+        part_id: "prt_text".to_owned().into(),
+        delta: "first".into(),
+    };
+    let frame = format!(
+        "id: 00000000-0000-7000-8000-000000000000-1\nevent: message\ndata: {}\n\n",
+        serde_json::to_string(&delta).expect("delta")
+    );
+    let relay = Relay {
+        upstream: tokio::sync::watch::channel(String::new()).1,
+        disconnected: Arc::default(),
+        fault: Fault::RestartDuringText,
+        http: reqwest::Client::new(),
+        cut: Arc::new(AtomicBool::new(true)),
+        counts: Arc::default(),
+    };
+    let bytes = to_bytes(relay_events(Body::from(frame.repeat(2)), relay), 8192)
+        .await
+        .expect("relayed events");
+    assert_eq!(bytes.as_ref(), frame.as_bytes(), "forward exactly the first text delta");
 }
 
 async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output {
