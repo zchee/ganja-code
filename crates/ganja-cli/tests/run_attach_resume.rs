@@ -44,7 +44,7 @@ impl Fault {
 #[derive(Clone)]
 struct Relay {
     upstream: tokio::sync::watch::Receiver<String>,
-    disconnected: Arc<tokio::sync::Notify>,
+    resume_requested: Arc<tokio::sync::Notify>,
     fault: Fault,
     http: reqwest::Client,
     cut: Arc<AtomicBool>,
@@ -87,6 +87,8 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
     }
     let mut upstream = relay.upstream.clone();
     if events && relay.fault.restarts() && parts.headers.contains_key("last-event-id") {
+        // A cursor-bearing read proves the child received the prompt acknowledgement.
+        relay.resume_requested.notify_one();
         upstream.changed().await.expect("replacement server announced");
     }
     let address = upstream.borrow().clone();
@@ -149,11 +151,8 @@ fn relay_events(body: Body, relay: Relay) -> Body {
                 },
                 _ => false,
             } && relay.cut.swap(false, Ordering::SeqCst);
-            if cut {
-                relay.disconnected.notify_one();
-                if relay.fault != Fault::RestartDuringText {
-                    return Ok(None);
-                }
+            if cut && relay.fault != Fault::RestartDuringText {
+                return Ok(None);
             }
             Ok::<_, axum::Error>(Some((bytes, (chunks, buffer, relay, cut))))
         },
@@ -174,13 +173,13 @@ async fn a_cut_after_text_does_not_forward_another_frame_in_the_same_chunk() {
     );
     let relay = Relay {
         upstream: tokio::sync::watch::channel(String::new()).1,
-        disconnected: Arc::default(),
+        resume_requested: Arc::default(),
         fault: Fault::RestartDuringText,
         http: reqwest::Client::new(),
         cut: Arc::new(AtomicBool::new(true)),
         counts: Arc::default(),
     };
-    let restart = relay.disconnected.clone();
+    let restart = relay.resume_requested.clone();
     let bytes = to_bytes(relay_events(Body::from(frame.repeat(2)), relay), 8192)
         .await
         .expect("relayed events");
@@ -232,7 +231,7 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
     };
     let (server, upstream) = start();
     let (replace, upstream) = tokio::sync::watch::channel(upstream);
-    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let resume_requested = Arc::new(tokio::sync::Notify::new());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind relay");
     let address = listener.local_addr().expect("relay address");
     let cut = Arc::new(AtomicBool::new(fault != Fault::None));
@@ -240,7 +239,7 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
     let app = Router::new().fallback(forward).with_state(Relay {
         counts: counts.clone(),
         upstream,
-        disconnected: disconnected.clone(),
+        resume_requested: resume_requested.clone(),
         fault,
         http: reqwest::Client::builder().no_proxy().build().expect("upstream client"),
         cut: cut.clone(),
@@ -270,7 +269,7 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
         ]);
     let restart = async {
         if fault.restarts() {
-            disconnected.notified().await;
+            resume_requested.notified().await;
             drop(server);
             let (replacement, address) = start();
             replace.send_replace(address);
