@@ -798,6 +798,50 @@ async fn drive_attached(
 
 type OutageSignal = tokio::sync::watch::Sender<Option<tokio::time::Instant>>;
 
+/// A failed attempt drops its permit too; only the first drop starts an outage.
+#[derive(Debug)]
+struct AttachPolicy {
+    outage: OutageSignal,
+    budget: Duration,
+}
+
+struct AttachPermit(OutageSignal);
+
+impl Drop for AttachPermit {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|start| {
+            if start.is_some() {
+                return false;
+            }
+            *start = Some(tokio::time::Instant::now());
+            true
+        });
+    }
+}
+
+impl ganja_client::ConnectPolicy for AttachPolicy {
+    fn admit(&self) -> futures::future::BoxFuture<'_, Option<ganja_client::ConnectionPermit>> {
+        Box::pin(async move {
+            if self.outage.borrow().is_some_and(|start| start.elapsed() >= self.budget) {
+                return None;
+            }
+            Some(Box::new(AttachPermit(self.outage.clone())) as ganja_client::ConnectionPermit)
+        })
+    }
+
+    fn observe(&self, outcome: ganja_client::AttemptOutcome) {
+        if matches!(outcome, ganja_client::AttemptOutcome::Connected(_)) {
+            self.outage.send_if_modified(|start| {
+                if start.is_some_and(|time| time.elapsed() < self.budget) {
+                    *start = None;
+                    return true;
+                }
+                false
+            });
+        }
+    }
+}
+
 trait AttachedSource {
     async fn connect(
         &mut self,
@@ -816,17 +860,20 @@ trait AttachedSource {
 struct RemoteTurn<'a> {
     client: &'a ganja_client::Client,
     session: &'a SessionId,
-    events: Option<ganja_client::Events>,
+    events: Option<ganja_client::Resumable>,
 }
 
 impl AttachedSource for RemoteTurn<'_> {
     async fn connect(
         &mut self,
-        _outage: OutageSignal,
-        _budget: Duration,
+        outage: OutageSignal,
+        budget: Duration,
     ) -> Result<bool, ClientError> {
-        self.events = Some(self.client.events().await?);
-        Ok(true)
+        let events = ganja_client::Resumable::new(self.client.clone())
+            .with_policy(std::sync::Arc::new(AttachPolicy { outage, budget }));
+        let registered = events.connect().await?.is_some();
+        self.events = Some(events);
+        Ok(registered)
     }
 
     async fn prompt(&self, prompt: &Prompt) -> Result<(), ClientError> {
@@ -834,11 +881,7 @@ impl AttachedSource for RemoteTurn<'_> {
     }
 
     async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
-        self.events
-            .as_mut()?
-            .next()
-            .await
-            .map(|item| item.map(|event| Resumed::Event(Box::new(event))))
+        self.events.as_ref()?.next().await
     }
 
     async fn reply(
@@ -850,6 +893,24 @@ impl AttachedSource for RemoteTurn<'_> {
     }
 }
 
+async fn outage_expired(
+    outage: &mut tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    budget: Duration,
+) {
+    loop {
+        let start = *outage.borrow_and_update();
+        if let Some(start) = start {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(start + budget) => return,
+                changed = outage.changed() => if changed.is_err() { return; },
+            }
+        } else if outage.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn drive_remote_turn(
     mut source: impl AttachedSource,
     run: &Attached,
@@ -857,8 +918,10 @@ async fn drive_remote_turn(
     budget: Duration,
 ) -> Result<Option<String>> {
     // Registration must precede the prompt so opening events cannot be missed.
-    let (signal, _outage) = tokio::sync::watch::channel(None);
-    let _registered = source.connect(signal, budget).await?;
+    let (signal, mut outage) = tokio::sync::watch::channel(None);
+    if !source.connect(signal, budget).await? {
+        bail!("Event stream registration was refused at {}", run.address);
+    }
     let started = source
         .prompt(
             &Prompt::new(run.message.clone()).as_agent(run.agent.clone()).asking(run.model.clone()),
@@ -873,10 +936,27 @@ async fn drive_remote_turn(
         return reporter.finish();
     }
 
-    while let Some(event) = source.next().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = outage_expired(&mut outage, budget) => None,
+            event = source.next() => event,
+        };
+        if outage.borrow().is_some_and(|start| start.elapsed() >= budget) {
+            reporter.failed("The event stream did not reconnect before the outage deadline.");
+            break;
+        }
+        let Some(event) = event else {
+            reporter.failed("The event stream ended before the turn finished.");
+            break;
+        };
         let event = match event {
             Ok(Resumed::Event(event)) => *event,
-            Ok(Resumed::Gap { .. }) => break,
+            Ok(Resumed::Gap { .. }) => {
+                reporter.open.clear();
+                reporter.failed("Event history was lost; the turn's outcome is unknown.");
+                break;
+            }
             // An eviction, a silent server or a wire this build cannot read
             // ends the stream; reporting it as a failed turn is honest,
             // because a transcript that stopped early is what the caller has.
