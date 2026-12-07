@@ -1050,6 +1050,7 @@ impl CloudMember {
     fn announce_exit(&self) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             let _ = self.lent.exits.send(Exited {
+                allocation_id: Some(self.lent.allocation_id),
                 name: self.spec.name.as_str().to_owned(),
                 cli: None,
                 backend: MemberBackend::Cloud,

@@ -160,6 +160,21 @@ async fn a_name_a_completed_spawn_took_stays_claimed() {
     );
 }
 
+#[tokio::test]
+async fn a_name_whose_spawn_succeeded_is_not_given_to_another_spawn() {
+    let home = ganja_testkit::temp_dir();
+    let registry = registry(home.path());
+    let backend = in_process(home.path());
+    let start = || {
+        registry.spawn(backend.clone(), request("worker", MemberBackend::InProcess, home.path()))
+    };
+    let first = start().await.expect("first member joins");
+    assert!(registry.retire(first.name.as_str()).await.expect("first member retires"));
+    let next = start().await.expect("another member joins");
+    assert_ne!(first.name, next.name);
+    registry.shutdown().await;
+}
+
 /// A refused spawn's name is free again, because nothing was registered
 /// under it: there is no member for a later teammate of that name to evict,
 /// and holding it would refuse a name for no reason anybody could see.
@@ -1570,6 +1585,7 @@ async fn take_exited_drains_everything_posted_since_the_last_call() {
     for name in ["w1", "w2"] {
         exits
             .send(Exited {
+                allocation_id: None,
                 name: name.to_owned(),
                 cli: Some(ganja_team::ShimCli::Codex),
                 backend: MemberBackend::Codex,
@@ -1597,6 +1613,7 @@ async fn take_exited_drains_everything_posted_since_the_last_call() {
 #[test]
 fn an_exit_names_its_backend_whether_or_not_it_ran_a_cli() {
     let exited = |cli, backend| Exited {
+        allocation_id: None,
         name: "w1".to_owned(),
         cli,
         backend,
@@ -1632,6 +1649,7 @@ fn a_multi_line_block_reaches_a_one_line_surface_whole() {
     let block = "warning: sandbox could not be applied: endpoint is a symlink\nerror: could not \
                  apply the 'read-only' sandbox profile; see the warning above for the cause.";
     let exited = |pane| Exited {
+        allocation_id: None,
         name: "w1".to_owned(),
         cli: Some(ganja_team::ShimCli::Grok),
         backend: MemberBackend::Grok,

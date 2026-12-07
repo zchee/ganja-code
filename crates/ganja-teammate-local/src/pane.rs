@@ -785,6 +785,7 @@ impl PaneMember {
             whose = self.whose,
         );
         let exited = Exited {
+            allocation_id: None,
             name: self.name.clone(),
             // No CLI: a `ganja` or `claude` pane runs a whole agent of its own
             // rather than something this build shims for (**D541**).

@@ -463,6 +463,7 @@ struct Hosted {
     name: String,
     registry: Arc<ganja_core::teammate::TeammateRegistry>,
     door: ganja_core::Teammates,
+    backend: Arc<ganja_teammate_cloud::CloudBackend>,
     provisioner: Arc<FakeProvisioner>,
     server: ganja_testkit::provisioner::FakeServer,
     init_health_wire: Option<InitHealthWire>,
@@ -558,9 +559,10 @@ impl Hosted {
                 terminal: std::time::Duration::from_secs(2),
             },
         );
+        let backend = Arc::new(cloud);
         let door = ganja_core::Teammates::new(
             Arc::clone(&registry),
-            ganja_core::Backends::new().with(Arc::new(cloud)),
+            ganja_core::Backends::new().with(backend.clone()),
         );
         Self {
             home,
@@ -571,6 +573,7 @@ impl Hosted {
             name,
             registry,
             door,
+            backend,
             provisioner,
             server,
             init_health_wire,
@@ -2194,6 +2197,49 @@ async fn abandoning_a_pending_launch_deletes_and_reconciles_the_worker() {
             .is_empty()
     );
     hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_launch_does_not_retire_the_retry_that_took_its_name() {
+    use ganja_teammate_cloud::provisioner::ProvisionErrorKind;
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    // Each provisioner reserves its physical worker names permanently. Retry the
+    // same registry name with a fresh provisioner, not a recycled worker identity.
+    let failed = Hosted::new().await;
+    failed.provisioner.fail_next(ProvisionOperation::Resume, ProvisionErrorKind::Refused);
+    let first = ganja_core::Teammates::new(
+        Arc::clone(&hosted.registry),
+        ganja_core::Backends::new().with(failed.backend.clone()),
+    );
+    first
+        .start(
+            ganja_testkit::spawn_with_prompt(&hosted.name, Some("cloud"), "first request"),
+            &ganja_testkit::caller(hosted.home.path()),
+            &ganja_testkit::AllowSpawn,
+        )
+        .await
+        .expect_err("the first launch is refused");
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker =
+        hosted.provisioner.worker(&hosted.name).expect("retry allocated under the original name");
+    let kills = |fixture: &Hosted| {
+        fixture.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count()
+    };
+    assert_eq!(kills(&failed), 1, "only the failed launch has been rolled back");
+    assert_eq!(kills(&hosted), 0);
+
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert!(pass.retired.is_empty() && pass.exited.is_empty(), "{pass:?}");
+    assert_eq!(kills(&hosted), 0, "the retry must not be deleted");
+    assert_eq!(hosted.provisioner.current(&worker), WorkerState::Suspended);
+    assert!(ganja_teammate_cloud::control(&hosted.registry, &hosted.name).is_some());
+    assert!(ganja_testkit::teammates_recorded(&hosted.root, &hosted.team).contains(&hosted.name));
+    hosted.close().await;
+    failed.close().await;
 }
 
 #[tokio::test]

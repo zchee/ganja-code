@@ -1733,6 +1733,7 @@ impl TuiRunner {
         self.answer_left_behind().await;
         let fate = self.handle.end_for(self.spec.name.as_str()).await;
         let exited = Exited {
+            allocation_id: None,
             name: name.to_owned(),
             cli: Some(self.handle.cli()),
             backend: self.handle.backend,

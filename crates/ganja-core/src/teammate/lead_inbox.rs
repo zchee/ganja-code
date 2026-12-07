@@ -477,7 +477,18 @@ impl LeadInbox {
     /// ever held the latter.
     async fn retire_exited(&self, pass: &mut Pass) {
         for exited in self.registry.take_exited() {
-            if let Err(error) = self.registry.retire(&exited.name).await {
+            let retirement = self
+                .registry
+                .retire_notice(
+                    &exited.name,
+                    exited.allocation_id,
+                    exited.backend == MemberBackend::Cloud,
+                )
+                .await;
+            if matches!(retirement, Ok(false)) {
+                continue;
+            }
+            if let Err(error) = retirement {
                 tracing::warn!(
                     teammate = exited.name,
                     %error,
@@ -835,7 +846,11 @@ impl LeadInbox {
     /// there could retire a teammate that is still running, and the envelope is
     /// the half [`crate::teammate::TeammateRegistry`] wrote the inbox path from.
     async fn retire(&self, message: &MailboxMessage, approved: ShutdownApproved, pass: &mut Pass) {
-        if let Err(error) = self.registry.retire(&message.from).await {
+        let retirement = self.registry.retire_notice(&message.from, None, false).await;
+        if matches!(retirement, Ok(false)) {
+            return;
+        }
+        if let Err(error) = retirement {
             // Not fatal and not retried: the member is out of the roster
             // either way, and a team file that would not be rewritten is a
             // stale row in a listing rather than a teammate that keeps running.

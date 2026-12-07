@@ -257,6 +257,7 @@ async fn cancelling_the_claude_launch_removes_its_owned_prompt() {
     let spec = spec();
     let (exits, _) = tokio::sync::mpsc::unbounded_channel();
     let lent = Lent {
+        allocation_id: 1,
         lead_inbox: root.inbox_path(&spec.team, &spec.lead),
         cancel: tokio_util::sync::CancellationToken::new(),
         dialogs: None,
