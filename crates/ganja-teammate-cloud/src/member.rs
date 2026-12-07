@@ -318,6 +318,8 @@ pub struct CloudMember {
     final_observed: AtomicBool,
     #[cfg(test)]
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
     barrier_failed: AtomicBool,
 }
 
@@ -417,6 +419,8 @@ impl CloudMember {
             final_observed: AtomicBool::new(false),
             #[cfg(test)]
             seal_barrier: Mutex::new(None),
+            #[cfg(test)]
+            finish_barrier: Mutex::new(None),
             barrier_failed: AtomicBool::new(false),
         })
     }
@@ -1126,6 +1130,8 @@ impl CloudMember {
                 text.push_str("; turn outcome unknown");
             }
         }
+        #[cfg(test)]
+        self.pause_finish(false).await;
         self.mail(text).await;
         let idle_reason = match reason {
             Some(FinishReason::Completed) => IdleReason::Available,
@@ -1141,6 +1147,21 @@ impl CloudMember {
             completed_status: None,
             failure_reason: None,
         }));
+        #[cfg(test)]
+        self.pause_finish(true).await;
+    }
+
+    #[cfg(test)]
+    async fn pause_finish(&self, published: bool) {
+        let barrier = self
+            .finish_barrier
+            .lock()
+            .expect("finish barrier")
+            .take_if(|(after, _)| *after == published);
+        if let Some((_, barrier)) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
     }
 
     async fn recover_gap(

@@ -167,6 +167,82 @@ impl Running {
     }
 }
 
+async fn assert_result_order(published: bool, gap: bool) {
+    let running = Running::new(vec![ganja_testkit::says("worker response")]).await;
+    let member = &running.fixture.member;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.finish_barrier.lock().expect("finish barrier") = Some((published, barrier.clone()));
+    running.source.gap_after_finish.store(gap, Ordering::SeqCst);
+    let actor = member.clone();
+    let mut turn = tokio::spawn(async move { actor.turn("team-lead", "first request").await });
+    tokio::select! {
+        result = &mut turn => panic!("turn returned before finish barrier: {result:?}"),
+        reached = timeout(Duration::from_secs(5), barrier.wait()) => { reached.expect("turn reached finish barrier"); },
+    }
+    let control = CloudControl(member.clone());
+    running.fixture.provisioner.owner_recover(&running.fixture.worker);
+    control.report_external_revert().await;
+    let (result, _) = tokio::join!(&mut turn, barrier.wait());
+    if let Err(failure) = result.expect("turn joined") {
+        member.report_turn_failure(failure).await;
+    }
+    let mail = running.mail().await;
+    assert_eq!(
+        mail.iter().filter(|row| row.text.starts_with("worker response")).count(),
+        usize::from(published),
+        "result mail, gap={gap}"
+    );
+    assert_eq!(
+        mail.iter()
+            .filter(|row| matches!(
+                serde_json::from_str::<Frame>(&row.text),
+                Ok(Frame::IdleNotification(_))
+            ))
+            .count(),
+        usize::from(published),
+        "idle frame, gap={gap}"
+    );
+    assert_eq!(
+        mail.iter()
+            .filter(|row| row
+                .text
+                .starts_with("message was not completed (prompt sent; outcome unknown)"))
+            .count(),
+        usize::from(!published),
+        "failure mail, gap={gap}"
+    );
+    assert!(
+        member.terminal.lock().expect("decisions").is_empty(),
+        "a reverted message has no terminal mark"
+    );
+    assert_eq!(member.phase(), Phase::Suspended);
+    running.close().await;
+}
+
+mod finish_event {
+    #[tokio::test]
+    async fn a_turn_that_lost_the_phase_publishes_nothing() {
+        super::assert_result_order(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_result_published_first_stands() {
+        super::assert_result_order(true, false).await;
+    }
+}
+
+mod gap_recovery {
+    #[tokio::test]
+    async fn a_turn_that_lost_the_phase_publishes_nothing() {
+        super::assert_result_order(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_result_published_first_stands() {
+        super::assert_result_order(true, true).await;
+    }
+}
+
 fn prompt() -> Command {
     Command::SendPrompt {
         text: "answer".to_owned(),
