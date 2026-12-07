@@ -1070,6 +1070,16 @@ impl CloudMember {
             ))
             .await;
         }
+        // Retirement can seal outbound as soon as the lead sees the exit.
+        if let Some(request_id) = self.shutdown_id.get() {
+            self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
+                request_id: request_id.clone(),
+                from: self.spec.name.as_str().to_owned(),
+                timestamp: record::now_iso8601(),
+                pane_id: None,
+                backend_type: Some("cloud".to_owned()),
+            }));
+        }
         self.announce_exit();
     }
 
@@ -1738,16 +1748,8 @@ impl CloudMember {
                 () = tokio::time::sleep(runner::POLL) => {},
             }
         }
-        if let Some(request_id) = self.shutdown_id.get() {
-            self.cleanup_work().await;
-            self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
-                request_id: request_id.clone(),
-                from: self.spec.name.as_str().to_owned(),
-                timestamp: record::now_iso8601(),
-                pane_id: None,
-                backend_type: Some("cloud".to_owned()),
-            }));
-            self.observe_final().await;
+        if self.shutdown_id.get().is_some() {
+            self.cleanup().await;
         }
     }
 }

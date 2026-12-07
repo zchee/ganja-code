@@ -2353,6 +2353,41 @@ async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
 }
 
 #[tokio::test]
+async fn shutdown_of_a_suspended_member_delivers_approval_even_if_the_lead_reaps_it_first() {
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let resumes = hosted.resumes();
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    lead.poll().await;
+    let inbox = hosted.registry.lead_inbox();
+    let hold = ganja_team::lock::acquire(&inbox).expect("hold acknowledgement delivery");
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("confirmed shutdown");
+    let pass = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let pass = lead.poll().await;
+            if !pass.exited.is_empty() {
+                break pass;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lead reaps the worker before acknowledgement delivery");
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.exited[0].name, hosted.name);
+    assert_eq!(pass.retired.len(), 1);
+    assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
+    assert_eq!(hosted.resumes(), resumes, "shutdown must not wake a suspended worker");
+    drop(hold);
+    hosted.wait_for("acknowledgement survives concurrent retirement", || {
+        ganja_team::mailbox::read(&inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(approved)) if approved.request_id == request))
+    }).await;
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn abandoning_a_pending_launch_deletes_and_reconciles_the_worker() {
     use ganja_testkit::provisioner::ProvisionOperation;
 
