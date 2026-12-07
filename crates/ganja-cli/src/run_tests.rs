@@ -26,7 +26,8 @@ struct AttachInput {
     disconnected_for: Option<Duration>,
     /// Remaining replay events when the established connection is lost.
     recover_at: Option<usize>,
-    pending_replies: Option<Rc<Cell<usize>>>,
+    reply_attempts: Option<Rc<Cell<usize>>>,
+    reply_disconnected: bool,
     read_control: Option<(
         tokio::sync::oneshot::Sender<OutageSignal>,
         tokio::sync::oneshot::Receiver<Option<ganja_client::ConnectionPermit>>,
@@ -44,7 +45,8 @@ impl Default for AttachInput {
             pauses: Vec::new(),
             disconnected_for: None,
             recover_at: None,
-            pending_replies: None,
+            reply_attempts: None,
+            reply_disconnected: false,
             read_control: None,
         }
     }
@@ -97,8 +99,11 @@ impl AttachedSource for AttachInput {
         _: &ganja_protocol::PermissionId,
         _: ganja_protocol::PermissionReply,
     ) -> Result<(), ClientError> {
-        let replies = self.pending_replies.as_ref().expect("unexpected permission request");
+        let replies = self.reply_attempts.as_ref().expect("unexpected permission request");
         replies.set(replies.get() + 1);
+        if self.reply_disconnected {
+            return Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() });
+        }
         std::future::pending().await
     }
 }
@@ -369,7 +374,7 @@ async fn a_pending_permission_reply_after_replay_is_not_retried() {
     let input = AttachInput {
         events: [permission(SESSION), finished(SESSION, None)].into(),
         recover_at: Some(2),
-        pending_replies: Some(replies.clone()),
+        reply_attempts: Some(replies.clone()),
         ..Default::default()
     };
     let prompts = input.prompts.clone();
@@ -385,6 +390,25 @@ async fn a_pending_permission_reply_after_replay_is_not_retried() {
         objects(&stdout).into_iter().filter(|row| row["type"] == "error").collect();
     assert_eq!(errors.len(), 1, "stdout: {stdout}");
     assert_eq!(errors[0]["error"], message);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permission_reply_error_is_reported_once_without_retrying() {
+    let replies = Rc::new(Cell::new(0));
+    let input = AttachInput {
+        events: [permission(SESSION), finished(SESSION, None)].into(),
+        reply_attempts: Some(replies.clone()),
+        reply_disconnected: true,
+        ..Default::default()
+    };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let sentence = "The permission reply was not acknowledged; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(sentence));
+    assert_eq!(replies.get(), 1);
+    let rows = objects(&stdout);
+    assert_eq!(rows.len(), 1, "stdout: {stdout}");
+    assert_eq!(rows[0]["type"], "error");
+    assert_eq!(rows[0]["error"], sentence);
 }
 
 #[tokio::test(start_paused = true)]
