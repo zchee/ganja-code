@@ -617,6 +617,8 @@ async fn assert_ignored_hosted_notice(report: impl FnOnce(&TeammateRegistry, usi
     assert_eq!(pass.retired.len(), 1);
     assert_eq!(pass.exited.len(), 1);
     assert_eq!(pass.exited[0].allocation_id, Some(allocation));
+    assert_eq!(pass.retired[0].backend_type.as_deref(), Some("cloud"));
+    assert_eq!(pass.retired[0].pane_id, None);
     assert!(!registry.members().contains_key("w1"));
     assert_eq!(registry.view().members.len(), 1);
     assert!(ganja_testkit::teammates_recorded(registry.root(), registry.team()).is_empty());

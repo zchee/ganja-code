@@ -501,13 +501,19 @@ impl LeadInbox {
                 last = ?exited.last_words,
                 "a teammate's TUI exited and the lead has forgotten it"
             );
-            let surface = match exited.cli {
-                Some(cli) => Surface::Shim { cli, pane: Some(exited.pane_id.clone()) },
-                None => Surface::Pane { id: exited.pane_id.clone() },
+            let (surface, pane_id) = match (exited.backend, exited.cli) {
+                (MemberBackend::Cloud, _) => (Surface::Cloud, None),
+                (_, Some(cli)) => (
+                    Surface::Shim { cli, pane: Some(exited.pane_id.clone()) },
+                    Some(exited.pane_id.clone()),
+                ),
+                (_, None) => {
+                    (Surface::Pane { id: exited.pane_id.clone() }, Some(exited.pane_id.clone()))
+                }
             };
             pass.retired.push(Retired {
                 name: exited.name.clone(),
-                pane_id: Some(exited.pane_id.clone()),
+                pane_id,
                 backend_type: Some(surface.backend_type().to_owned()),
             });
             pass.exited.push(exited);

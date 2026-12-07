@@ -2355,6 +2355,8 @@ async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
     assert_eq!(pass.exited[0].name, hosted.name);
     assert_eq!(pass.retired.len(), 1);
     assert_eq!(pass.retired[0].name, hosted.name);
+    assert_eq!(pass.retired[0].backend_type.as_deref(), Some("cloud"));
+    assert_eq!(pass.retired[0].pane_id, None);
     assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
     assert_eq!(
         hosted
