@@ -1239,6 +1239,12 @@ impl CloudMember {
         reason: Option<FinishReason>,
         text: String,
     ) -> Result<(), &'static str> {
+        // Only worker-authored text needs disambiguation from the member's own frames.
+        let text = if Frame::reserved_kind(&text).is_some() {
+            format!("Worker reply:\n{text}")
+        } else {
+            text
+        };
         let result = self.result_payload(text).prepare();
         let idle = self.idle_payload(reason).map(Payload::prepare);
         #[cfg(test)]
