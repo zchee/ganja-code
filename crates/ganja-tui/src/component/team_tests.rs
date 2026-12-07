@@ -109,7 +109,12 @@ fn message_and_shutdown_on_a_hosted_row_match_a_local_rows_effects() {
             assert_eq!(dialog.submit(), None, "hosted Shutdown needs confirmation");
             dialog.move_selection(1);
         }
-        assert_eq!(dialog.submit(), Some(Effect::Shutdown("member".into())));
+        let expected = if backend == MemberBackend::Cloud {
+            Effect::ConfirmedShutdown("member".into())
+        } else {
+            Effect::Shutdown("member".into())
+        };
+        assert_eq!(dialog.submit(), Some(expected));
     }
 }
 
@@ -140,7 +145,7 @@ fn a_hosted_shutdown_requires_a_visible_confirmation() {
         assert_eq!(dialog.click(AREA, 8, line as u16), None, "click only highlights");
     }
     assert!(dialog.selection_visible(AREA));
-    assert_eq!(dialog.submit(), Some(Effect::Shutdown("hosted".into())));
+    assert_eq!(dialog.submit(), Some(Effect::ConfirmedShutdown("hosted".into())));
     assert_eq!(dialog.submit(), None, "repeated Enter cannot send twice");
 }
 
@@ -484,8 +489,8 @@ fn short_confirmations_keep_the_target_visible_before_offering_consent() {
                     "{action:?}, body {body}, notice {notice}:\n{screen}"
                 );
                 assert_eq!(screen.contains("hosted"), body >= 2, "{screen}");
-                assert_eq!(screen.contains(action.label()), body >= 3, "{screen}");
-                assert_eq!(layout.rows.iter().any(|row| row.option == Some(1)), body >= 3);
+                assert!(!screen.contains(action.label()), "{screen}");
+                assert!(!layout.rows.iter().any(|row| row.option == Some(1)), "{screen}");
                 if body >= 2 {
                     assert!(layout.rows[0].line.to_string().contains("hosted"), "{screen}");
                 }
@@ -529,7 +534,7 @@ fn a_long_confirmation_target_yields_to_the_omission_cue() {
         assert!(name.starts_with("a-very"), "{name}");
         assert!(name.ends_with('\u{2026}'), "{name}");
         assert_eq!(name.width(), usize::from(layout.popup.width - 2));
-        assert!(layout.rows.iter().any(|row| row.option == Some(1)));
+        assert!(!layout.rows.iter().any(|row| row.option == Some(1)));
     }
 }
 

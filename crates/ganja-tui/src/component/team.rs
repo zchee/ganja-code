@@ -275,6 +275,8 @@ pub enum Effect {
     },
     /// Ask the named member to shut down.
     Shutdown(String),
+    /// Shut down the selected hosted member after the owner confirmed.
+    ConfirmedShutdown(String),
     /// An explicitly requested hosted lifecycle operation.
     Cloud {
         /// Member selected before opening the action menu.
@@ -564,6 +566,11 @@ impl Team {
         self.rows.get(self.selected)
     }
 
+    /// Opens the owner's shutdown confirmation with Cancel selected.
+    pub(crate) fn confirm_shutdown(&mut self, member: String) {
+        self.step = Step::Confirm { member, action: RowAction::Shutdown, option: 0 };
+    }
+
     /// The row a name belongs to, which is how an action step finds the member
     /// it was opened for however the roster has moved since.
     fn row_named(&self, name: &str) -> Option<&Row> {
@@ -731,7 +738,7 @@ impl Team {
                     None
                 } else {
                     match action {
-                        RowAction::Shutdown => Some(Effect::Shutdown(member.clone())),
+                        RowAction::Shutdown => Some(Effect::ConfirmedShutdown(member.clone())),
                         RowAction::Cloud(action) => {
                             Some(Effect::Cloud { member: member.clone(), action: *action })
                         }
@@ -830,6 +837,11 @@ impl Team {
         if !inner.contains((column, row).into()) {
             return None;
         }
+        if matches!(self.step, Step::Confirm { .. })
+            && !layout.rows.iter().any(|row| row.option == Some(1))
+        {
+            return None;
+        }
         let option = layout.rows.get(usize::from(row - inner.y))?.option?;
         match &mut self.step {
             Step::Members => self.selected = option,
@@ -857,6 +869,19 @@ impl Team {
             .rows
             .iter()
             .any(|row| row.option == Some(selected))
+    }
+
+    /// Enter cannot close or confirm a dialog whose consequences are incomplete.
+    pub(crate) fn can_submit(&self, area: Rect) -> bool {
+        if matches!(self.step, Step::Confirm { .. }) {
+            return !area.is_empty()
+                && self
+                    .visible_layout(area, &Theme::default())
+                    .rows
+                    .iter()
+                    .any(|row| row.option == Some(1));
+        }
+        self.selection_visible(area)
     }
 
     /// Keeps confirmation selection on a control drawn in the current viewport.
@@ -994,10 +1019,13 @@ impl Team {
                 });
             }
         }
-        if let Step::Confirm { member, action: RowAction::Shutdown, .. } = &self.step
-            && MARKER.width() + "Shut down ".width() + member.width() > width
+        if let Step::Confirm { member, action, .. } = &self.step
+            && (budget < len
+                || member.width() > width
+                || action.confirmation().iter().any(|line| line.width() > width)
+                || MARKER.width() + action.affirmative(member).width() > width)
         {
-            // A clipped target cannot grant consent through the keyboard or mouse.
+            // Input and rendering share these rows: a clipped warning cannot authorize an action.
             rows.retain(|row| row.option != Some(1));
         }
         if notice > 0

@@ -2017,6 +2017,28 @@ async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt()
 }
 
 #[tokio::test]
+async fn an_inspection_that_finds_a_crash_deletes_nothing() {
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
+    hosted.provisioner.crash(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    assert!(control.resume_for_inspection().await.is_err());
+    assert_eq!(control.phase(), ganja_teammate_cloud::state::Phase::RecoveryRequired);
+    assert!(hosted.registry.take_exited().is_empty());
+    assert!(
+        !hosted
+            .provisioner
+            .calls()
+            .iter()
+            .any(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_successful_history_reply_after_crash_inspection_cannot_send_a_prompt() {
     use ganja_teammate_cloud::state::Phase;
 

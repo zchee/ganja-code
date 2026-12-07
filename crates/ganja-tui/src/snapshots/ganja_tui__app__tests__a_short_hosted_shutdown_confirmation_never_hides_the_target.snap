@@ -6,8 +6,8 @@ expression: screen
  ┌ teammate ──────────────────────────────────────────────────────────────────┐ 
  │wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww            │ 
  │... +3 lines not shown                                                      │ 
- │  Cancel                                                                    │ 
- │> Shut down wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww│ 
+ │> Cancel                                                                    │ 
+ │                                                                            │ 
  └────────────────────────────────────────────────────────────────────────────┘ 
                                                                                 
 ┌ message ─────────────────────────────────────────────────────────────────────┐

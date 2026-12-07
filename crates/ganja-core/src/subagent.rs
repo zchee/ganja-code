@@ -887,23 +887,20 @@ impl Teammates {
     /// Sequential rather than concurrent: every write takes the same team
     /// directory's lock, so asking at once would only queue in a different
     /// place.
-    pub async fn ask_whole_team_to_stop(&self) -> Vec<(String, Result<Sent, Undelivered>)> {
-        let members: Vec<String> = self
-            .registry
-            .view()
-            .members
-            .into_iter()
-            .filter(|member| !member.is_lead)
-            .map(|member| member.name)
-            .collect();
-
-        let mut outcomes = Vec::with_capacity(members.len());
-        for member in members {
-            let outcome = self.ask_shutdown(&member).await;
-            outcomes.push((member, outcome));
+    pub async fn ask_whole_team_to_stop(
+        &self,
+    ) -> (Vec<(String, Result<Sent, Undelivered>)>, Vec<String>) {
+        let mut outcomes = Vec::new();
+        let mut hosted = Vec::new();
+        for member in self.registry.view().members.into_iter().filter(|member| !member.is_lead) {
+            if member.backend == MemberBackend::Cloud {
+                hosted.push(member.name);
+            } else {
+                let outcome = self.ask_shutdown(&member.name).await;
+                outcomes.push((member.name, outcome));
+            }
         }
-
-        outcomes
+        (outcomes, hosted)
     }
 }
 

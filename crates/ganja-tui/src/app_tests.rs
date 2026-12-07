@@ -10789,6 +10789,98 @@ async fn automatic_answers_do_not_authorize_a_model_to_stop_a_hosted_teammate() 
     }
 }
 
+#[tokio::test]
+async fn a_typed_shutdown_of_a_hosted_teammate_asks_before_anything_happens() {
+    let mut hosted = HostedApp::new().await;
+    let calls = hosted.provisioner.calls();
+    let team = hosted.app.engine.teammates().expect("team");
+    let registry = Arc::clone(team.registry());
+    let path = registry.root().inbox_path(
+        registry.team(),
+        &ganja_core::team::MemberName::parse("hosted").expect("member"),
+    );
+    let before = fs::read(&path).expect("hosted inbox");
+    hosted.app.team_dialog = None;
+    hosted.app.run_team_line(command::Team::Shutdown { member: Some("HOSTED".to_owned()) }).await;
+    let mut display = terminal(100, 32);
+    hosted.app.draw(&mut display).expect("confirmation renders");
+    let visible = screen(&display);
+    assert!(visible.contains("> Cancel") && visible.contains("Shut down hosted"), "{visible}");
+    assert!(hosted.app.cloud_controls.is_empty());
+    assert_eq!(fs::read(&path).expect("hosted inbox"), before);
+    assert_eq!(hosted.provisioner.calls(), calls);
+    hosted.app.handle(key(KeyCode::Down, KeyModifiers::NONE)).await.expect("select affirmative");
+    hosted.app.handle(key(KeyCode::Enter, KeyModifiers::NONE)).await.expect("confirm");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hosted.provisioner.worker("hosted").is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("confirmed worker stops");
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_whole_team_shutdown_leaves_hosted_teammates_for_their_own_confirmation() {
+    let directory = temporary();
+    let lead = Engine::persistent(
+        Arc::new(FakeProvider::default()),
+        fake::MODEL,
+        Arc::new(ganja_tool::Registry::new(Vec::new())),
+        ganja_permission::Permissions::default(),
+        Storage::open(directory.path().join("lead-storage")),
+    );
+    let mut hosted = HostedApp::with_lead(lead).await;
+    let team = hosted.app.engine.teammates().expect("team");
+    let registry = Arc::clone(team.registry());
+    team.start(
+        ganja_testkit::spawn_with_prompt("local", Some("in-process"), "hello"),
+        &ganja_testkit::caller(hosted._home.path()),
+        &ganja_testkit::AllowSpawn,
+    )
+    .await
+    .expect("local teammate joins");
+    let inbox = |name| {
+        registry.root().inbox_path(
+            registry.team(),
+            &ganja_core::team::MemberName::parse(name).expect("member"),
+        )
+    };
+    let before = fs::read(inbox("hosted")).expect("hosted inbox");
+    let calls = hosted.provisioner.calls();
+    hosted.app.team_dialog = None;
+    hosted.app.run_team_line(command::Team::Shutdown { member: None }).await;
+    let mut display = terminal(140, 32);
+    hosted.app.draw(&mut display).expect("notice draws");
+    let visible = screen(&display);
+    assert!(visible.contains("confirm shutdown separately for: hosted"), "{visible}");
+    let local = ganja_core::team::mailbox::read(&inbox("local")).expect("local inbox");
+    assert_eq!(
+        local
+            .valid
+            .iter()
+            .filter(|row| matches!(
+                row.frame(),
+                Some(ganja_protocol::team::Frame::ShutdownRequest(_))
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(inbox("hosted")).expect("hosted inbox"), before);
+    assert_eq!(hosted.provisioner.calls(), calls);
+    hosted.close().await;
+}
+
 fn hosted_dialog() -> component::team::Team {
     component::team::Team::new(
         vec![team_row("hosted", ganja_protocol::MemberBackend::Cloud, false, &[])],
