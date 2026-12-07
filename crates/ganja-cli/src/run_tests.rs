@@ -26,6 +26,7 @@ struct AttachInput {
     disconnect: bool,
     /// Remaining replay events when the established connection is lost.
     recover_at: Option<usize>,
+    pending_replies: Option<Rc<Cell<usize>>>,
 }
 
 impl Default for AttachInput {
@@ -39,6 +40,7 @@ impl Default for AttachInput {
             pauses: Vec::new(),
             disconnect: false,
             recover_at: None,
+            pending_replies: None,
         }
     }
 }
@@ -82,7 +84,9 @@ impl AttachedSource for AttachInput {
         _: &ganja_protocol::PermissionId,
         _: ganja_protocol::PermissionReply,
     ) -> Result<(), ClientError> {
-        panic!("unexpected permission request");
+        let replies = self.pending_replies.as_ref().expect("unexpected permission request");
+        replies.set(replies.get() + 1);
+        std::future::pending().await
     }
 }
 
@@ -207,6 +211,30 @@ fn permission(session: &str) -> Resumed {
         learned: Vec::new(),
         asker: None,
     }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_permission_reply_after_replay_is_not_retried() {
+    let replies = Rc::new(Cell::new(0));
+    let input = AttachInput {
+        events: [permission(SESSION), finished(SESSION, None)].into(),
+        recover_at: Some(2),
+        pending_replies: Some(replies.clone()),
+        ..Default::default()
+    };
+    let prompts = input.prompts.clone();
+    let (result, stdout, _) =
+        tokio::time::timeout(Duration::from_secs(3), attach(input, Format::Json))
+            .await
+            .expect("the driver must bound the pending reply");
+    let message = "The permission reply was not acknowledged; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(message));
+    assert_eq!(prompts.get(), 1);
+    assert_eq!(replies.get(), 1);
+    let errors: Vec<_> =
+        objects(&stdout).into_iter().filter(|row| row["type"] == "error").collect();
+    assert_eq!(errors.len(), 1, "stdout: {stdout}");
+    assert_eq!(errors[0]["error"], message);
 }
 
 #[tokio::test(start_paused = true)]
