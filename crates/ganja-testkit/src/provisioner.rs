@@ -16,6 +16,10 @@ use ganja_teammate_cloud::provisioner::{
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+#[cfg(test)]
+#[path = "provisioner_tests.rs"]
+mod tests;
+
 /// One control-plane operation, recorded independently from worker HTTP requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProvisionOperation {
@@ -43,6 +47,7 @@ struct Control {
     used: BTreeSet<String>,
     calls: Vec<(ProvisionOperation, String)>,
     scripts: BTreeMap<ProvisionOperation, VecDeque<Step>>,
+    state_samples: VecDeque<(Arc<Notify>, Arc<Notify>)>,
 }
 
 /// A deterministic control plane over a test-owned worker endpoint.
@@ -84,6 +89,20 @@ impl FakeProvisioner {
             .or_default()
             .push_back(Step::Wait(Arc::clone(&notify)));
         notify
+    }
+
+    /// Holds the next state reply after sampling, returning sampled and release signals.
+    ///
+    /// The hold is consumed by the sampled read, even if that read is cancelled.
+    pub fn hold_next_state_sample(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let sampled = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        self.control
+            .lock()
+            .expect("fake control lock")
+            .state_samples
+            .push_back((Arc::clone(&sampled), Arc::clone(&release)));
+        (sampled, release)
     }
 
     /// Returns each attempted control-plane call, including failed calls.
@@ -216,7 +235,17 @@ impl Provisioner for FakeProvisioner {
 
     async fn state(&self, worker: &Worker) -> Result<WorkerState, ProvisionError> {
         self.before(ProvisionOperation::State, worker.handle.as_str()).await?;
-        Ok(self.current(worker))
+        let (sample, barrier) = {
+            let mut control = self.control.lock().expect("fake control lock");
+            let sample =
+                control.workers.get(worker.handle.as_str()).cloned().unwrap_or(WorkerState::Gone);
+            (sample, control.state_samples.pop_front())
+        };
+        if let Some((sampled, release)) = barrier {
+            sampled.notify_one();
+            release.notified().await;
+        }
+        Ok(sample)
     }
 
     async fn kill(&self, worker: &Worker) -> Result<(), ProvisionError> {
