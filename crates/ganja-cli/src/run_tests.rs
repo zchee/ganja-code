@@ -306,6 +306,29 @@ fn finished(session: &str, error: Option<&str>) -> Resumed {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_replay_gap_discards_open_text_and_fails_the_turn() {
+    let open = Resumed::Event(Box::new(Event::PartStarted {
+        session_id: SESSION.to_owned().into(),
+        message_id: "msg_reply".to_owned().into(),
+        part: Part {
+            id: "prt_text".to_owned().into(),
+            body: PartBody::Text { text: "unfinished answer".into() },
+        },
+    }));
+    let gap =
+        Resumed::Gap { head: "00000000-0000-7000-8000-000000000000-1".parse().expect("event id") };
+    let input =
+        AttachInput { events: [open, gap, finished(SESSION, None)].into(), ..Default::default() };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let sentence = "Event history was lost; the turn's outcome is unknown.";
+    assert_eq!(result.expect("reported outcome").as_deref(), Some(sentence));
+    let rows = objects(&stdout);
+    assert_eq!(rows.len(), 1, "stdout: {stdout}");
+    assert_eq!(rows[0]["type"], "error");
+    assert_eq!(rows[0]["error"], sentence);
+}
+
+#[tokio::test(start_paused = true)]
 async fn another_sessions_events_do_not_reach_the_report() {
     let other = "ses_other";
     let text = Resumed::Event(Box::new(Event::PartStarted {
