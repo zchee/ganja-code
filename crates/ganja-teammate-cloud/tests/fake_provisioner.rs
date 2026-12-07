@@ -2400,6 +2400,17 @@ async fn shutdown_of_a_suspended_member_delivers_approval_even_if_the_lead_reaps
     hosted.wait_for("acknowledgement survives concurrent retirement", || {
         ganja_team::mailbox::read(&inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(approved)) if approved.request_id == request))
     }).await;
+    let second = lead.poll().await;
+    assert!(second.retired.is_empty() && second.exited.is_empty(), "{second:?}");
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
     hosted.close().await;
 }
 

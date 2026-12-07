@@ -2240,11 +2240,11 @@ impl TeammateRegistry {
             }
             members.remove(name)
         };
-        if let Some(member) = removed {
+        if let Some(member) = &removed {
             member.spawned.kill().await;
         }
-        self.unrecord(name).await?;
-        Ok(true)
+        let unrecorded = self.unrecord(name).await?;
+        Ok(removed.is_some() || unrecorded)
     }
 
     /// [`TeammateRegistry::retire`] over a whole sweep: every surface ended,
