@@ -231,6 +231,38 @@ async fn assert_result_order(published: bool, gap: bool) {
     running.close().await;
 }
 
+#[tokio::test]
+async fn a_revert_clears_the_mark_of_a_result_published_during_invalidation() {
+    let running = Running::new(vec![ganja_testkit::says("published answer")]).await;
+    let member = &running.fixture.member;
+    let finish = Arc::new(tokio::sync::Barrier::new(2));
+    let invalidate = Arc::new(tokio::sync::Barrier::new(2));
+    *member.finish_barrier.lock().expect("finish barrier") = Some((false, finish.clone()));
+    *member.invalidate_barrier.lock().expect("history barrier") = Some(invalidate.clone());
+    let actor = member.clone();
+    let turn = tokio::spawn(async move { actor.turn("team-lead", "request").await });
+    timeout(Duration::from_secs(5), finish.wait()).await.expect("turn ready to commit");
+    let mut revert = CloudControl(member.clone())
+        .admit(ControlAction::ReportExternalRevert)
+        .expect("admit revert");
+    timeout(Duration::from_secs(5), invalidate.wait()).await.expect("revert ready to change phase");
+    finish.wait().await;
+    turn.await.expect("turn joined").expect("publication precedes phase change");
+    assert_eq!(member.terminal.lock().expect("decisions").len(), 1);
+    invalidate.wait().await;
+    assert_eq!(revert.wait().await, ControlOutcome::Completed);
+    assert!(
+        member.terminal.lock().expect("decisions").is_empty(),
+        "a reverted message has no terminal mark"
+    );
+    assert_eq!(member.phase(), Phase::Suspended);
+    let mail = running.mail().await;
+    assert_eq!(mail.len(), 2);
+    assert_eq!(mail[0].text, "published answer");
+    assert!(matches!(serde_json::from_str::<Frame>(&mail[1].text), Ok(Frame::IdleNotification(_))));
+    running.close().await;
+}
+
 mod finish_event {
     #[tokio::test]
     async fn a_turn_that_lost_the_phase_publishes_nothing() {

@@ -363,6 +363,8 @@ pub struct CloudMember {
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
+    #[cfg(test)]
+    invalidate_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     barrier_failed: AtomicBool,
 }
 
@@ -464,6 +466,8 @@ impl CloudMember {
             seal_barrier: Mutex::new(None),
             #[cfg(test)]
             finish_barrier: Mutex::new(None),
+            #[cfg(test)]
+            invalidate_barrier: Mutex::new(None),
             barrier_failed: AtomicBool::new(false),
         })
     }
@@ -673,6 +677,14 @@ impl CloudMember {
         }
         self.observed_text.lock().expect("observed text lock").clear();
         self.needs_resync.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let barrier = self.invalidate_barrier.lock().expect("history barrier").take();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+        }
         {
             let mut state = self.phase.lock().expect("member phase lock");
             self.terminal.lock().expect("terminal decision lock").clear();
