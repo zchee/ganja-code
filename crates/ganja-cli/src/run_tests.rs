@@ -20,11 +20,17 @@ struct AttachInput {
     registered: Result<bool, ClientError>,
     events: VecDeque<Resumed>,
     prompts: Rc<Cell<usize>>,
+    lose_prompt_ack: bool,
 }
 
 impl Default for AttachInput {
     fn default() -> Self {
-        Self { registered: Ok(true), events: VecDeque::new(), prompts: Rc::default() }
+        Self {
+            registered: Ok(true),
+            events: VecDeque::new(),
+            prompts: Rc::default(),
+            lose_prompt_ack: false,
+        }
     }
 }
 
@@ -35,6 +41,9 @@ impl AttachedSource for AttachInput {
 
     async fn prompt(&self, _: &Prompt) -> Result<(), ClientError> {
         self.prompts.set(self.prompts.get() + 1);
+        if self.lose_prompt_ack {
+            return Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() });
+        }
         Ok(())
     }
 
@@ -103,6 +112,16 @@ async fn a_refused_connection_fails_at_once() {
     assert_eq!(prompts.get(), 0, "registration refusal must precede the prompt");
     assert!(result.is_err() || result.unwrap().is_some());
     assert_eq!(tokio::time::Instant::now(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_prompt_acknowledgement_is_not_resent() {
+    let input = AttachInput { lose_prompt_ack: true, ..Default::default() };
+    let prompts = input.prompts.clone();
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    let error = result.expect("driver reported the prompt").expect("prompt failed");
+    assert_eq!(objects(&stdout)[0]["error"], error);
+    assert_eq!(prompts.get(), 1, "a lost acknowledgement leaves the prompt outcome unknown");
 }
 
 /// The session every fixture runs in, distinct from anything a part
