@@ -976,9 +976,14 @@ async fn drive_remote_turn(
                 reporter.rejecting(tool, title);
                 PermissionReply::Reject
             };
-            // A reply nothing is waiting for is defined to be ignored, which
-            // is what a reply racing a cancelled turn becomes.
-            let _ = source.reply(id, reply).await;
+            // A lost acknowledgement does not tell us whether the server acted.
+            // Do not send the decision a second time or wait on an unanswered request.
+            if !matches!(tokio::time::timeout(budget, source.reply(id, reply)).await, Ok(Ok(()))) {
+                reporter.failed(
+                    "The permission reply was not acknowledged; the turn's outcome is unknown.",
+                );
+                break;
+            }
 
             continue;
         }
