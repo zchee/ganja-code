@@ -902,11 +902,17 @@ async fn outage_expired(
         if let Some(start) = start {
             tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(start + budget) => return,
-                changed = outage.changed() => if changed.is_err() { return; },
+                () = tokio::time::sleep_until(start + budget) => {
+                    // A reconnect can clear or replace this outage before the timer is polled.
+                    if outage.borrow().is_some_and(|current| current.elapsed() >= budget) {
+                        return;
+                    }
+                },
+                Ok(()) = outage.changed() => {},
             }
         } else if outage.changed().await.is_err() {
-            return;
+            // Without an active outage or a sender, only the event source can end the turn.
+            return std::future::pending().await;
         }
     }
 }
@@ -939,7 +945,10 @@ async fn drive_remote_turn(
     loop {
         let event = tokio::select! {
             biased;
-            () = outage_expired(&mut outage, budget) => None,
+            () = outage_expired(&mut outage, budget) => {
+                reporter.failed("The event stream did not reconnect before the outage deadline.");
+                break;
+            }
             event = source.next() => event,
         };
         if outage.borrow().is_some_and(|start| start.elapsed() >= budget) {
