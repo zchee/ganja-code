@@ -1286,7 +1286,9 @@ impl CloudMember {
         let mut pending = None;
         let mut settled = false;
         for message in messages.iter().filter(|message| {
-            message.role == Role::Assistant && after.is_none_or(|after| message.id > *after)
+            message.role == Role::Assistant
+                && !message.compaction_summary
+                && after.is_none_or(|after| message.id > *after)
         }) {
             if message.time.completed.is_some() || cold || self.needs_resync.load(Ordering::SeqCst)
             {
