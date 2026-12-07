@@ -1,11 +1,85 @@
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Duration;
+
 use clap::Parser as _;
+use ganja_client::{ClientError, Prompt, Resumed};
 use ganja_protocol::{
     Event, FinishReason, Message, MessageId, Part, PartBody, PartId, Role, SessionId, ToolState,
     Usage,
 };
 use serde_json::Value;
 
-use super::{Format, Kind, Reporter, TYPES, resolve_input};
+use super::{
+    Attached, AttachedSource, Format, Kind, OutageSignal, Reporter, TYPES, drive_remote_turn,
+    resolve_input,
+};
+
+struct AttachInput {
+    registered: Result<bool, ClientError>,
+    events: VecDeque<Resumed>,
+    prompts: Rc<Cell<usize>>,
+}
+
+impl Default for AttachInput {
+    fn default() -> Self {
+        Self { registered: Ok(true), events: VecDeque::new(), prompts: Rc::default() }
+    }
+}
+
+impl AttachedSource for AttachInput {
+    async fn connect(&mut self, _: OutageSignal, _: Duration) -> Result<bool, ClientError> {
+        std::mem::replace(&mut self.registered, Ok(false))
+    }
+
+    async fn prompt(&self, _: &Prompt) -> Result<(), ClientError> {
+        self.prompts.set(self.prompts.get() + 1);
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        self.events.pop_front().map(Ok)
+    }
+
+    async fn reply(
+        &self,
+        _: &ganja_protocol::PermissionId,
+        _: ganja_protocol::PermissionReply,
+    ) -> Result<(), ClientError> {
+        panic!("unexpected permission request");
+    }
+}
+
+async fn attach(
+    input: AttachInput,
+    format: Format,
+) -> (anyhow::Result<Option<String>>, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let run = Attached {
+        address: "http://127.0.0.1:4096".into(),
+        message: "hello".into(),
+        resume_latest: false,
+        session: Some(SESSION.into()),
+        agent: None,
+        model: None,
+        auto: false,
+        format,
+    };
+    let reporter = Reporter::new(format, SESSION.into(), &mut out, &mut err);
+    let result = drive_remote_turn(input, &run, reporter, Duration::from_secs(2)).await;
+    (result, String::from_utf8(out).expect("stdout"), String::from_utf8(err).expect("stderr"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_without_a_finish_is_a_failure() {
+    let (result, stdout, _) = attach(AttachInput::default(), Format::Json).await;
+    assert!(
+        result.expect("driver reported the stream").is_some(),
+        "an unfinished stream succeeded"
+    );
+    assert_eq!(objects(&stdout).iter().filter(|row| row["type"] == "error").count(), 1);
+}
 
 /// The session every fixture runs in, distinct from anything a part
 /// carries so that a stamp read off the wrong place would show.
