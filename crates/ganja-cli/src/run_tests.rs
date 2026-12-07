@@ -24,6 +24,8 @@ struct AttachInput {
     outage: Option<OutageSignal>,
     pauses: Vec<Duration>,
     disconnect: bool,
+    /// Remaining replay events when the established connection is lost.
+    recover_at: Option<usize>,
 }
 
 impl Default for AttachInput {
@@ -36,6 +38,7 @@ impl Default for AttachInput {
             outage: None,
             pauses: Vec::new(),
             disconnect: false,
+            recover_at: None,
         }
     }
 }
@@ -60,6 +63,13 @@ impl AttachedSource for AttachInput {
                 .as_ref()
                 .expect("registered")
                 .send_replace(Some(tokio::time::Instant::now()));
+        }
+        if self.recover_at == Some(self.events.len()) {
+            self.recover_at = None;
+            let outage = self.outage.as_ref().expect("registered");
+            outage.send_replace(Some(tokio::time::Instant::now()));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            outage.send_replace(None);
         }
         for pause in self.pauses.drain(..) {
             tokio::time::sleep(pause).await;
@@ -162,6 +172,27 @@ fn finished(session: &str, error: Option<&str>) -> Resumed {
         error: error.map(str::to_owned),
         completed: 1,
     }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_sessions_events_do_not_reach_the_report() {
+    let other = "ses_other";
+    let text = Resumed::Event(Box::new(Event::PartStarted {
+        session_id: SessionId::from(other.to_owned()),
+        message_id: MessageId::from("msg_other".to_owned()),
+        part: Part {
+            id: PartId::from("prt_other".to_owned()),
+            body: PartBody::Text { text: "other transcript".into() },
+        },
+    }));
+    let input = AttachInput {
+        recover_at: Some(2),
+        events: [text, finished(other, None), finished(SESSION, Some("target turn failed"))].into(),
+        ..Default::default()
+    };
+    let (result, stdout, _) = attach(input, Format::Json).await;
+    assert_eq!(result.expect("driver outcome").as_deref(), Some("target turn failed"));
+    assert!(!stdout.contains("other transcript"), "stdout: {stdout}");
 }
 
 #[tokio::test(start_paused = true)]
