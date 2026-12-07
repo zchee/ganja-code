@@ -180,9 +180,14 @@ async fn a_cut_after_text_does_not_forward_another_frame_in_the_same_chunk() {
         cut: Arc::new(AtomicBool::new(true)),
         counts: Arc::default(),
     };
+    let restart = relay.disconnected.clone();
     let bytes = to_bytes(relay_events(Body::from(frame.repeat(2)), relay), 8192)
         .await
         .expect("relayed events");
+    assert!(
+        futures::poll!(Box::pin(restart.notified())).is_pending(),
+        "the cut alone cannot trigger the restart"
+    );
     assert_eq!(bytes.as_ref(), frame.as_bytes(), "forward exactly the first text delta");
 }
 
