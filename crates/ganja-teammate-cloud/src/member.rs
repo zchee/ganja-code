@@ -142,8 +142,10 @@ impl CloudControl {
 
     /// Records the owner's confirmed shutdown without waiting for the current turn.
     ///
-    /// Returns the identifier carried by the subsequent approval. Refuses if another
-    /// owner action is running or this member is already stopping.
+    /// Returns the request id used for approval after the current turn finishes.
+    /// The owner can still retire the worker without waiting for the turn; if
+    /// retirement wins, the member exits without approving this request.
+    /// Refuses if another owner action is running or the member is already stopping.
     pub fn request_shutdown(&self) -> Result<String, ControlAdmissionError> {
         let task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -186,14 +188,17 @@ impl CloudControl {
     /// the member's cleanup joins the task before deleting the worker.
     ///
     /// # Errors
-    /// Returns a typed refusal when another action is unfinished, shutdown has
-    /// started, or there is no asynchronous runtime to own the task.
+    /// Returns a typed refusal if another action is unfinished, cleanup has
+    /// started, or no asynchronous runtime can own the task. While a confirmed
+    /// shutdown waits for a turn, only [`ControlAction::Retire`] is admitted.
     pub fn admit(&self, action: ControlAction) -> Result<ControlOperation, ControlAdmissionError> {
         let mut task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
             return Err(ControlAdmissionError::Busy);
         }
-        if self.0.lent.cancel.is_cancelled() || self.0.shutdown_id.get().is_some() {
+        if self.0.lent.cancel.is_cancelled()
+            || (action != ControlAction::Retire && self.0.shutdown_id.get().is_some())
+        {
             return Err(ControlAdmissionError::Cancelled);
         }
         let runtime = tokio::runtime::Handle::try_current()
@@ -752,7 +757,7 @@ impl CloudMember {
             }
             ControlAction::Retire => {
                 self.lent.cancel.cancel();
-                self.cleanup_locked().await;
+                self.cleanup_locked(None).await;
                 if self.phase() == Phase::Gone {
                     ControlOutcome::Completed
                 } else {
@@ -1038,10 +1043,10 @@ impl CloudMember {
             *task = None;
         }
         let _transition = self.transition.lock().await;
-        self.cleanup_locked().await;
+        self.cleanup_locked(self.shutdown_id.get().map(String::as_str)).await;
     }
 
-    async fn cleanup_locked(&self) {
+    async fn cleanup_locked(&self, shutdown_request: Option<&str>) {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1071,9 +1076,9 @@ impl CloudMember {
             .await;
         }
         // Retirement can seal outbound as soon as the lead sees the exit.
-        if let Some(request_id) = self.shutdown_id.get() {
+        if let Some(request_id) = shutdown_request {
             self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
-                request_id: request_id.clone(),
+                request_id: request_id.to_owned(),
                 from: self.spec.name.as_str().to_owned(),
                 timestamp: record::now_iso8601(),
                 pane_id: None,

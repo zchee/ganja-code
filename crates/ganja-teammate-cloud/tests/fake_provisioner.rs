@@ -2371,6 +2371,68 @@ async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
 }
 
 #[tokio::test]
+async fn retirement_can_overtake_shutdown_while_a_turn_is_held() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    let request = control.request_shutdown().expect("shutdown confirmed");
+    tokio::time::timeout(std::time::Duration::from_secs(3), control.retire())
+        .await
+        .expect("retirement must not wait for the held turn")
+        .expect("retirement admitted");
+    assert!(hosted.provisioner.worker(&hosted.name).is_none());
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    assert_eq!(
+        hosted.mail_containing(&request),
+        0,
+        "retirement does not approve the superseded shutdown"
+    );
+    let first = lead.poll().await;
+    assert_eq!(first.exited.len(), 1);
+    assert_eq!(first.exited[0].name, hosted.name);
+    assert_eq!(first.retired.len(), 1);
+    assert!(hosted.registry.view().members.iter().all(|row| row.name != hosted.name));
+    release.notify_one();
+    let second = lead.poll().await;
+    assert!(second.exited.is_empty() && second.retired.is_empty());
+    assert_eq!(
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
+        1
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_shutdown_refuses_inspection_and_external_revert() {
+    use ganja_teammate_cloud::{ControlAction, ControlAdmissionError};
+
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    let request = control.request_shutdown().expect("shutdown confirmed");
+    let calls = hosted.provisioner.calls();
+    let phase = control.phase();
+    for action in [ControlAction::ResumeForInspection, ControlAction::ReportExternalRevert] {
+        assert!(
+            matches!(control.admit(action), Err(ControlAdmissionError::Cancelled)),
+            "{action:?} must not start while stopping"
+        );
+        assert_eq!(control.phase(), phase);
+        assert_eq!(hosted.provisioner.calls(), calls);
+    }
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release.notify_one();
+    hosted
+        .wait_for("the original shutdown completes", || hosted.mail_containing(&request) == 1)
+        .await;
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn shutdown_of_a_suspended_member_delivers_approval_even_if_the_lead_reaps_it_first() {
     let hosted = Hosted::new().await;
     hosted.start().await;
