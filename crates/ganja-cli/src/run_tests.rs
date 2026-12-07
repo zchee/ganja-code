@@ -153,6 +153,31 @@ async fn an_outage_longer_than_the_budget_fails_the_run() {
     }
 }
 
+fn finished(session: &str, error: Option<&str>) -> Resumed {
+    Resumed::Event(Box::new(Event::MessageFinished {
+        session_id: SessionId::from(session.to_owned()),
+        message_id: MessageId::from("msg_finish".to_owned()),
+        reason: if error.is_some() { FinishReason::Failed } else { FinishReason::Completed },
+        usage: None,
+        error: error.map(str::to_owned),
+        completed: 1,
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_connected_turn_outlives_the_budget() {
+    let pause = Duration::from_secs(12);
+    let input = AttachInput {
+        pauses: vec![pause],
+        events: [finished(SESSION, None)].into(),
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    let (result, _, _) = attach(input, Format::Default).await;
+    assert_eq!(result.expect("connected turn"), None);
+    assert_eq!(start.elapsed(), pause);
+}
+
 /// The session every fixture runs in, distinct from anything a part
 /// carries so that a stamp read off the wrong place would show.
 const SESSION: &str = "ses_the_runs_own";
