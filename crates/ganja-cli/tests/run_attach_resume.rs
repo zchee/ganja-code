@@ -24,9 +24,25 @@ const PASSWORD: &str = "local-relay-test";
 const FIRST: &str = "first attached response";
 const LAST: &str = "last attached response";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Disconnect,
+    RestartBeforeEvent,
+    RestartDuringText,
+}
+
+impl Fault {
+    fn restarts(self) -> bool {
+        matches!(self, Self::RestartBeforeEvent | Self::RestartDuringText)
+    }
+}
+
 #[derive(Clone)]
 struct Relay {
-    upstream: String,
+    upstream: tokio::sync::watch::Receiver<String>,
+    disconnected: Arc<tokio::sync::Notify>,
+    fault: Fault,
     http: reqwest::Client,
     cut: Arc<AtomicBool>,
 }
@@ -34,9 +50,14 @@ struct Relay {
 async fn forward(State(relay): State<Relay>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let events = parts.uri.path() == "/event";
+    let mut upstream = relay.upstream.clone();
+    if events && relay.fault.restarts() && parts.headers.contains_key("last-event-id") {
+        upstream.changed().await.expect("replacement server announced");
+    }
+    let address = upstream.borrow().clone();
     let response = relay
         .http
-        .request(parts.method, format!("{}{}", relay.upstream, parts.uri))
+        .request(parts.method, format!("{address}{}", parts.uri))
         .headers(parts.headers)
         .body(to_bytes(body, 1024 * 1024).await.expect("small request"))
         .send()
@@ -49,15 +70,30 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
         }
     }
     let mut frames = Frames::new();
+    let mut forwarded_text = false;
     let bytes = response.bytes_stream().take_while(move |chunk| {
         let mut keep = true;
-        if events && relay.cut.load(Ordering::SeqCst) && let Ok(bytes) = chunk {
+        if events
+            && relay.cut.load(Ordering::SeqCst)
+            && let Ok(bytes) = chunk
+        {
             frames.push(bytes);
+            let previously_forwarded_text = forwarded_text;
             while let Some(frame) = frames.pop() {
-                if matches!(frame.expect("server frame"), Frame::Message(_, event) if matches!(*event, Event::PartDelta { .. })) {
+                let Frame::Message(_, event) = frame.expect("server frame") else { continue };
+                let delta = matches!(*event, Event::PartDelta { .. });
+                let sever = match relay.fault {
+                    Fault::None => false,
+                    Fault::Disconnect => delta,
+                    Fault::RestartBeforeEvent => true,
+                    Fault::RestartDuringText => previously_forwarded_text,
+                };
+                if sever {
                     keep = !relay.cut.swap(false, Ordering::SeqCst);
+                    relay.disconnected.notify_one();
                     break;
                 }
+                forwarded_text |= delta;
             }
         }
         futures::future::ready(keep)
@@ -65,7 +101,7 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
     builder.body(Body::from_stream(bytes)).expect("forward response")
 }
 
-async fn run(project: &tempfile::TempDir, format: &str, cut: bool) -> Output {
+async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output {
     let data = ganja_testkit::temp_dir();
     let config = ganja_testkit::temp_dir();
     let script = project.path().join("script.json");
@@ -75,26 +111,39 @@ async fn run(project: &tempfile::TempDir, format: &str, cut: bool) -> Output {
         {"text": LAST}
     ]});
     std::fs::write(&script, turns.to_string()).expect("write script");
-    let mut server = served_child::spawn_with(
-        project.path(),
-        data.path(),
-        config.path(),
-        data.path(),
-        &script,
-        &[
-            ("GANJA_SERVER_PASSWORD", PASSWORD),
-            ("GANJA_DISABLE_MODELS_FETCH", "1"),
-            ("GANJA_PROVIDER", "fake"),
-        ],
-    );
-    let announcement = server.announcement("server address");
-    let port: u16 =
-        announcement.trim().rsplit(':').next().expect("server port").parse().expect("numeric port");
+    let start = || {
+        let mut server = served_child::spawn_with(
+            project.path(),
+            data.path(),
+            config.path(),
+            data.path(),
+            &script,
+            &[
+                ("GANJA_SERVER_PASSWORD", PASSWORD),
+                ("GANJA_DISABLE_MODELS_FETCH", "1"),
+                ("GANJA_PROVIDER", "fake"),
+            ],
+        );
+        let announcement = server.announcement("server address");
+        let port: u16 = announcement
+            .trim()
+            .rsplit(':')
+            .next()
+            .expect("server port")
+            .parse()
+            .expect("numeric port");
+        (server, format!("http://127.0.0.1:{port}"))
+    };
+    let (server, upstream) = start();
+    let (replace, upstream) = tokio::sync::watch::channel(upstream);
+    let disconnected = Arc::new(tokio::sync::Notify::new());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind relay");
     let address = listener.local_addr().expect("relay address");
-    let cut = Arc::new(AtomicBool::new(cut));
+    let cut = Arc::new(AtomicBool::new(fault != Fault::None));
     let app = Router::new().fallback(forward).with_state(Relay {
-        upstream: format!("http://127.0.0.1:{port}"),
+        upstream,
+        disconnected: disconnected.clone(),
+        fault,
         http: reqwest::Client::builder().no_proxy().build().expect("upstream client"),
         cut: cut.clone(),
     });
@@ -121,10 +170,23 @@ async fn run(project: &tempfile::TempDir, format: &str, cut: bool) -> Output {
             "build",
             "hello",
         ]);
-    let output = tokio::time::timeout(served_child::DEADLINE, child.output())
-        .await
-        .expect("attached process exited")
-        .expect("run attached child");
+    let restart = async {
+        if fault.restarts() {
+            disconnected.notified().await;
+            drop(server);
+            let (replacement, address) = start();
+            replace.send_replace(address);
+            Some(replacement)
+        } else {
+            Some(server)
+        }
+    };
+    let (output, _server) = tokio::time::timeout(served_child::DEADLINE, async {
+        tokio::join!(child.output(), restart)
+    })
+    .await
+    .expect("attached process exited");
+    let output = output.expect("run attached child");
     relay.abort();
     assert!(!cut.load(Ordering::SeqCst), "server never delivered the delta that triggers the cut");
     output
@@ -158,11 +220,50 @@ fn normalize(value: &mut Value) {
 }
 
 #[tokio::test]
+async fn an_attached_run_fails_when_event_history_is_lost() {
+    let message = "Event history was lost; the turn's outcome is unknown.";
+    for fault in [Fault::RestartBeforeEvent, Fault::RestartDuringText] {
+        for format in ["default", "json"] {
+            let project = ganja_testkit::temp_dir();
+            let output = run(&project, format, fault).await;
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "lost history must not look like a completed turn"
+            );
+            let stdout = std::str::from_utf8(&output.stdout).expect("text output");
+            if format == "json" {
+                let records = records(&output.stdout);
+                let errors: Vec<_> = records.iter().filter(|row| row["type"] == "error").collect();
+                assert_eq!(errors.len(), 1, "stdout: {stdout}");
+                assert_eq!(errors[0]["error"], message);
+                assert!(
+                    records.iter().all(|row| row["type"] != "text"),
+                    "partial text on stdout: {stdout}"
+                );
+                assert_eq!(records.last(), Some(errors[0]));
+            } else {
+                let stderr = String::from_utf8(output.stderr).expect("text diagnostics");
+                assert_eq!(
+                    stderr.lines().filter(|line| line.contains(message)).count(),
+                    1,
+                    "stderr: {stderr}"
+                );
+                assert!(
+                    !stdout.contains("first") && !stdout.contains("last"),
+                    "partial text on stdout: {stdout}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_attached_run_survives_a_severed_connection() {
     for format in ["default", "json"] {
         let project = ganja_testkit::temp_dir();
-        let baseline = run(&project, format, false).await;
-        let interrupted = run(&project, format, true).await;
+        let baseline = run(&project, format, Fault::None).await;
+        let interrupted = run(&project, format, Fault::Disconnect).await;
         for output in [&baseline, &interrupted] {
             assert!(
                 output.status.success(),
