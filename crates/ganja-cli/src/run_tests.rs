@@ -27,8 +27,10 @@ struct AttachInput {
     /// Remaining replay events when the established connection is lost.
     recover_at: Option<usize>,
     pending_replies: Option<Rc<Cell<usize>>>,
-    read_control:
-        Option<(tokio::sync::oneshot::Sender<OutageSignal>, tokio::sync::oneshot::Receiver<()>)>,
+    read_control: Option<(
+        tokio::sync::oneshot::Sender<OutageSignal>,
+        tokio::sync::oneshot::Receiver<Option<ganja_client::ConnectionPermit>>,
+    )>,
 }
 
 impl Default for AttachInput {
@@ -67,7 +69,9 @@ impl AttachedSource for AttachInput {
             control
                 .send(self.outage.as_ref().expect("registered").clone())
                 .expect("test controller");
-            release.await.expect("test released the event");
+            if let Some(_permit) = release.await.expect("test released the read") {
+                std::future::pending::<()>().await;
+            }
         }
         if std::mem::take(&mut self.disconnect) {
             self.outage
@@ -215,7 +219,7 @@ async fn a_recovered_stream_can_finish_after_its_old_deadline() {
     tokio::time::advance(Duration::from_secs(1)).await;
     signal.send_replace(None);
     tokio::time::advance(Duration::from_secs(2)).await;
-    release.send(()).expect("release finish");
+    assert!(release.send(None).is_ok(), "release finish");
     let (result, stdout, _) = turn.await;
     assert_eq!(result.expect("turn outcome"), None, "stdout: {stdout}");
 }
@@ -240,7 +244,7 @@ async fn retry_permits_preserve_the_first_outage_deadline() {
 
     let budget = Duration::from_secs(2);
     let (give, take) = tokio::sync::oneshot::channel();
-    let (_release, wait) = tokio::sync::oneshot::channel();
+    let (begin_attempt, wait) = tokio::sync::oneshot::channel();
     let turn = attach(
         AttachInput { read_control: Some((give, wait)), ..Default::default() },
         Format::Json,
@@ -265,7 +269,10 @@ async fn retry_permits_preserve_the_first_outage_deadline() {
     assert_eq!(*signal.borrow(), Some(start), "a failed attempt restarted the clock");
     tokio::time::advance(budget / 2 - Duration::from_millis(1)).await;
     let inflight = policy.admit().await.expect("last attempt admitted before deadline");
+    let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+    assert!(begin_attempt.send(Some(Box::new((inflight, held)))).is_ok());
     assert!(futures::poll!(turn.as_mut()).is_pending());
+    assert!(futures::poll!(&mut dropped).is_pending(), "attempt is in flight");
     tokio::time::advance(Duration::from_millis(1)).await;
     let (result, stdout, _) = turn.await;
     assert_eq!(start.elapsed(), budget);
@@ -276,7 +283,10 @@ async fn retry_permits_preserve_the_first_outage_deadline() {
     policy.observe(AttemptOutcome::Connected(ack));
     assert_eq!(*signal.borrow(), Some(start), "late acknowledgement cleared the outage");
     assert!(policy.admit().await.is_none());
-    drop(inflight);
+    assert!(
+        matches!(futures::poll!(&mut dropped), std::task::Poll::Ready(Err(_))),
+        "the deadline must drop the in-flight attempt"
+    );
 }
 
 fn finished(session: &str, error: Option<&str>) -> Resumed {
