@@ -37,7 +37,7 @@ Shared test doubles and builders for the workspace's integration suites. It is d
 cargo build -p ganja-testkit
 cargo test -p ganja-testkit --doc           # the builder examples
 cargo test --workspace --doc                # CI's doc-tests step (.github/workflows/ci.yaml), which runs these examples
-cargo nextest run -p ganja-testkit          # the two sibling unit suites and tests/tmux_scrub.rs
+cargo nextest run -p ganja-testkit          # the sibling unit suites and tests/tmux_scrub.rs
 ```
 
 ## Conventions
@@ -45,7 +45,7 @@ cargo nextest run -p ganja-testkit          # the two sibling unit suites and te
 - **A helper moves here only when two or more test binaries anywhere in the workspace need the identical shape.** A fixture one suite needs stays in that suite's file.
 - **Share values, not shapes.** Provider ids, canned strings and exhaustion policy (`OnExhausted` in `src/provider.rs`) are constructor arguments. A double with a different behaviour, such as a script that never sends `ToolCallEnd`, stays local instead of gaining a flag.
 - **Prefer a doctest for a pure builder.** Builders such as `says`, `tool_call`, `seeded_session_info`, `seed_message`, `temp_dir` and `agent_registry` carry runnable examples; `nextest` does not run doctests, which is why CI has a separate doc-tests step. Items that need a live engine turn carry no example.
-- **A sibling `*_tests.rs` file only for a double a doctest cannot pin.** Two exist: `src/teammate_tests.rs` and `src/fake_claude_tests.rs` (the fake CLI speaks another tool's protocol, so drift in the fake must fail here, not look like wire drift).
+- **A sibling `*_tests.rs` file only for a double a doctest cannot pin.** Three exist: `src/teammate_tests.rs`, `src/fake_claude_tests.rs` (the fake CLI speaks another tool's protocol, so drift in the fake must fail here, not look like wire drift) and `src/provisioner_tests.rs` (it pins that a held state read returns its sample and that cancelling it leaves the next read free).
 - **`ScriptedProvider::new`, `::named` and `::strict` return `(Arc<Self>, Arc<Mutex<Vec<ChatRequest>>>)`**: the provider and its request log.
 
 ## Gotchas
@@ -58,7 +58,7 @@ cargo nextest run -p ganja-testkit          # the two sibling unit suites and te
 
 ## Tests
 
-Unit tests exist only in `src/teammate_tests.rs` and `src/fake_claude_tests.rs`, wired through `#[path]`; no inline test module exists. `tests/tmux_scrub.rs` needs `tmux` on `PATH`. Doctests run through `cargo test --doc`, not nextest.
+Unit tests exist only in `src/teammate_tests.rs`, `src/fake_claude_tests.rs` and `src/provisioner_tests.rs`, wired through `#[path]`; no inline test module exists. `tests/tmux_scrub.rs` needs `tmux` on `PATH`. Doctests run through `cargo test --doc`, not nextest.
 
 ## History
 
