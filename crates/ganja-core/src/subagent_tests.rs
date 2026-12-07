@@ -893,6 +893,31 @@ async fn a_delivered_message_carries_the_name_the_postbox_was_built_with() {
 }
 
 #[tokio::test]
+async fn a_model_can_request_shutdown_of_a_local_teammate() {
+    use crate::tool::send_message::SendMessageTool;
+
+    let team = Team::new().await;
+    let (spawner, _) = ganja_testkit::ScriptedSubagents::new(Vec::new());
+    let mut ctx = ganja_testkit::tool_ctx(spawner);
+    ctx.postbox = Some(Arc::new(Postbox::lead(&team.registry, None)));
+    let message =
+        ganja_protocol::team::Frame::ShutdownRequest(ganja_protocol::team::ShutdownRequest {
+            request_id: crate::protocol::uuidv7(),
+            from: team.registry.lead().as_str().to_owned(),
+            reason: None,
+            timestamp: ganja_team::record::now_iso8601(),
+        });
+    SendMessageTool::new(&[])
+        .run(serde_json::json!({"to":"worker", "message":message}), &ctx)
+        .await
+        .expect("the local teammate receives the model's request");
+    let inbox = team.inbox("worker");
+    let delivered = inbox.last().expect("local delivery");
+    assert_eq!(delivered.from, team.registry.lead().as_str());
+    assert_eq!(delivered.frame(), Some(message));
+}
+
+#[tokio::test]
 async fn a_lead_shutdown_request_still_reaches_the_member() {
     let team = Team::new().await;
     let teammates = Teammates::new(Arc::clone(&team.registry), Backends::new());
