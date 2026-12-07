@@ -40,6 +40,7 @@ async fn a_stale_epoch_cannot_commit_a_result() {
                 Some(FinishReason::Completed),
                 String::from("answer")
             )
+            .await
             .is_err()
     );
     assert!(member.terminal.lock().expect("decisions").is_empty());

@@ -689,12 +689,15 @@ impl CloudMember {
                 barrier.wait().await;
             }
         }
-        {
+        let retired = {
             let mut state = self.phase.lock().expect("member phase lock");
-            self.terminal.lock().expect("terminal decision lock").clear();
+            let retired =
+                std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"));
             state.history.clear();
             state.set(phase);
-        }
+            retired
+        };
+        drop(retired);
         self.remember(reason.to_owned());
     }
 
@@ -1050,38 +1053,48 @@ impl CloudMember {
     }
 
     async fn mail(&self, text: String) {
-        self.enqueue_mail(text);
+        self.enqueue_prepared(self.result_payload(text).prepare());
     }
 
-    fn enqueue_mail(&self, text: String) {
-        self.enqueue(Payload::Write {
+    fn result_payload(&self, text: String) -> Payload {
+        Payload::Write {
             path: self.lent.lead_inbox.clone(),
             envelope: Box::new(MailboxMessage::new(
                 self.spec.name.as_str(),
                 text,
                 record::now_iso8601(),
             )),
-        });
+        }
     }
 
     fn frame(&self, frame: &Frame) {
+        if let Some(payload) = self.frame_payload(frame) {
+            self.enqueue(payload);
+        }
+    }
+
+    fn frame_payload(&self, frame: &Frame) -> Option<Payload> {
         match MailboxMessage::from_frame(self.spec.name.as_str(), frame, record::now_iso8601()) {
-            Ok(envelope) => self.enqueue(Payload::Write {
+            Ok(envelope) => Some(Payload::Write {
                 path: self.lent.lead_inbox.clone(),
                 envelope: Box::new(envelope),
             }),
-            Err(_) => tracing::error!("cloud notification encoding failed"),
+            Err(_) => {
+                tracing::error!("cloud notification encoding failed");
+                None
+            }
         }
     }
 
     fn enqueue(&self, payload: Payload) {
+        self.enqueue_prepared(payload.prepare());
+    }
+
+    fn enqueue_prepared(&self, payload: delivery::Prepared) {
         let mut notifications = self.notifications.lock().expect("notification receipts");
         notifications.retain_mut(|receipt| receipt.take_final().is_none());
-        let lane = match &payload {
-            Payload::Read { .. } | Payload::Prune { .. } => &self.inbound,
-            Payload::Write { .. } => &self.outbound,
-        };
-        match lane.submit(payload) {
+        let lane = if payload.outbound() { &self.outbound } else { &self.inbound };
+        match lane.submit_prepared(payload) {
             Ok(receipt) => notifications.push_back(receipt),
             Err(reason) => tracing::warn!(?reason, "cloud notification dropped before admission"),
         }
@@ -1182,23 +1195,25 @@ impl CloudMember {
                 text.push_str("; turn outcome unknown");
             }
         }
-        #[cfg(test)]
-        self.pause_finish(false).await;
-        self.commit_result(owner, &message.id, reason, text)?;
+        self.commit_result(owner, &message.id, reason, text).await?;
         #[cfg(test)]
         self.pause_finish(true).await;
         Ok(())
     }
 
-    fn commit_result(
+    async fn commit_result(
         &self,
         owner: TurnOwner<'_>,
         id: &MessageId,
         reason: Option<FinishReason>,
         text: String,
     ) -> Result<(), &'static str> {
+        let result = self.result_payload(text).prepare();
+        let idle = self.idle_payload(reason).map(Payload::prepare);
+        #[cfg(test)]
+        self.pause_finish(false).await;
         let permit = publication::Permit::acquire(&self.phase, owner)?;
-        self.publish(permit, id, reason, text);
+        self.publish(permit, id, reason, result, idle);
         Ok(())
     }
 
@@ -1207,7 +1222,8 @@ impl CloudMember {
         _permit: publication::Permit<'_>,
         id: &MessageId,
         reason: Option<FinishReason>,
-        text: String,
+        result: delivery::Prepared,
+        idle: Option<delivery::Prepared>,
     ) {
         {
             let mut terminal = self.terminal.lock().expect("terminal decision lock");
@@ -1224,13 +1240,19 @@ impl CloudMember {
                 }
             }
         }
-        self.enqueue_mail(text);
+        self.enqueue_prepared(result);
+        if let Some(idle) = idle {
+            self.enqueue_prepared(idle);
+        }
+    }
+
+    fn idle_payload(&self, reason: Option<FinishReason>) -> Option<Payload> {
         let idle_reason = match reason {
             Some(FinishReason::Completed) => IdleReason::Available,
             Some(FinishReason::Failed) => IdleReason::Failed,
             Some(FinishReason::Cancelled) | None => IdleReason::Interrupted,
         };
-        self.frame(&Frame::IdleNotification(IdleNotification {
+        self.frame_payload(&Frame::IdleNotification(IdleNotification {
             from: self.spec.name.as_str().to_owned(),
             timestamp: record::now_iso8601(),
             idle_reason: Some(idle_reason),
@@ -1238,7 +1260,7 @@ impl CloudMember {
             completed_task_id: None,
             completed_status: None,
             failure_reason: None,
-        }));
+        }))
     }
 
     #[cfg(test)]
