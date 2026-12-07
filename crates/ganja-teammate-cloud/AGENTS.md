@@ -38,8 +38,8 @@ FIFO applies within each direction only, one executing job per lane; a late head
 be overtaken there. Limits: eight outstanding jobs per lane (eight plus eight per member),
 64 globally including running/unconsumed finals, 1 MiB write/prune payloads, 1 s queued expiry.
 Read/prune observation and standalone event interruption use 250 ms budgets; cancellation
-interrupts observation, not a running syscall. After cleanup, Shutdown submits inbound
-prune then outbound acknowledgement, with no execution order between those directions.
+interrupts observation, not a running syscall. The inbox loop prunes shutdown requests without stopping.
+A confirmed owner shutdown finishes the current turn, cleans up, then acknowledges the owner's request id.
 Both lanes seal, inbound then outbound, before the final-observation early return;
 receipts from both share 250 ms total outside the transition lock.
 Delivered/Failed mean success/error within observation; PendingQueued means observation
