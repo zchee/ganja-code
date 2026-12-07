@@ -2110,8 +2110,8 @@ impl TeammateRegistry {
     /// The lead is always the first row and is always the only row with
     /// [`MemberView::is_lead`] set — the invariant `ganja-tool`'s roster
     /// depends on, held here rather than re-checked per call. A teammate that
-    /// has shut itself down is not listed: its record on disk is the lead's to
-    /// retire when it reads the `shutdown_approved`.
+    /// has shut itself down is not listed. The lead removes a hosted member's
+    /// record on the exit notice for its allocation, not on approval mail.
     #[must_use]
     pub fn view(&self) -> TeamView {
         let mut members = vec![MemberView {

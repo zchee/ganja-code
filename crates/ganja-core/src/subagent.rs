@@ -876,17 +876,11 @@ impl Teammates {
         postbox.deliver(Address::Local(member.to_owned()), Body::Frame(document)).await
     }
 
-    /// Asks every teammate to stop, and says what each one answered.
+    /// Asks non-hosted teammates to stop and skips the lead.
     ///
-    /// The lead is skipped, and not as a special case worth a guard: it is the
-    /// one member of the roster that is not a teammate, and a lead writing a
-    /// shutdown request into its own inbox would read it back as a stranger's.
-    ///
-    /// One outcome per teammate, in roster order, so the caller says **one**
-    /// sentence about the whole fan-out rather than a notice per member that
-    /// the next one overwrites. An empty answer is a team that is only its
-    /// lead — worded by the caller, because "nobody to stop" is a sentence
-    /// about the question somebody asked rather than about the team.
+    /// The first list contains one delivery outcome per teammate asked, in
+    /// roster order. The second contains the hosted names left untouched:
+    /// each needs the owner's individual confirmation.
     ///
     /// Sequential rather than concurrent: every write takes the same team
     /// directory's lock, so asking at once would only queue in a different
