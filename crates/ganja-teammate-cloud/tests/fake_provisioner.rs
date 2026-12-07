@@ -1048,6 +1048,47 @@ fn shutdown_frame(request_id: &str) -> String {
     .expect("shutdown frame")
 }
 
+#[tokio::test]
+async fn a_shutdown_request_in_a_hosted_inbox_starts_nothing() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    for sender in ["peer", "team-lead"] {
+        let hosted = Hosted::new().await;
+        hosted.start().await;
+        hosted.wait_suspended(1).await;
+        let message = ganja_team::MailboxMessage::new(
+            sender,
+            shutdown_frame(sender),
+            ganja_team::record::now_iso8601(),
+        );
+        ganja_team::mailbox::write(&hosted.inbox(), message).expect("deliver shutdown row");
+        hosted
+            .wait_for("shutdown row pruned and recorded", || {
+                let view = hosted.registry.view();
+                let member = view
+                    .members
+                    .iter()
+                    .find(|member| member.name == hosted.name)
+                    .expect("worker remains registered");
+                member
+                    .recent_calls
+                    .iter()
+                    .filter(|line| line.contains("ignored inbox shutdown request"))
+                    .count()
+                    == 1
+                    && ganja_team::mailbox::read(&hosted.inbox())
+                        .expect("worker inbox")
+                        .valid
+                        .is_empty()
+            })
+            .await;
+        assert_eq!(hosted.prompts(), 1);
+        assert_eq!(hosted.resumes(), 1);
+        assert!(!hosted.provisioner.calls().iter().any(|(op, _)| *op == ProvisionOperation::Kill));
+        hosted.close().await;
+    }
+}
+
 const CONTROL_ROW: &str = r#"{"type":"fixture_control"}"#;
 
 #[tokio::test]
@@ -1080,9 +1121,7 @@ async fn a_confirmed_shutdown_is_honoured_before_a_message_already_read() {
     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
     let request = control.request_shutdown().expect("owner shutdown admitted");
     first.notify_one();
-    hosted
-        .wait_for("shutdown acknowledged", || hosted.mail_containing(&request) == 1)
-        .await;
+    hosted.wait_for("shutdown acknowledged", || hosted.mail_containing(&request) == 1).await;
     assert_eq!(hosted.suspends(), 0);
     assert_eq!(hosted.resumes(), 1, "shutdown never resumes the worker");
     assert_eq!(hosted.prompts(), 1, "even an earlier row does not start a turn");
@@ -2148,6 +2187,22 @@ async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
         1
     );
     assert!(hosted.provisioner.worker(&hosted.name).is_none());
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.exited[0].name, hosted.name);
+    assert_eq!(pass.retired.len(), 1);
+    assert_eq!(pass.retired[0].name, hosted.name);
+    assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
     hosted.close().await;
 }
 

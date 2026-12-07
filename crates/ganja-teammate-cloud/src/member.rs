@@ -193,7 +193,7 @@ impl CloudControl {
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
             return Err(ControlAdmissionError::Busy);
         }
-        if self.0.lent.cancel.is_cancelled() {
+        if self.0.lent.cancel.is_cancelled() || self.0.shutdown_id.get().is_some() {
             return Err(ControlAdmissionError::Cancelled);
         }
         let runtime = tokio::runtime::Handle::try_current()
@@ -1622,25 +1622,15 @@ impl CloudMember {
     }
 
     async fn run_inbox(&self) {
-        while self.active() {
+        'inbox: while self.active() {
+            if self.shutdown_id.get().is_some() {
+                break;
+            }
             let mut snapshot = self.read_inbox(None).await;
             let mut debt = None;
             let mut carried = false;
             'snapshots: while let Some(messages) = snapshot {
                 if !self.active() {
-                    return;
-                }
-                if let Some((_, message, request)) = runner::shutdown_ahead(&messages) {
-                    self.cleanup_work().await;
-                    self.enqueue(Payload::prune(self.spec.inbox(), std::slice::from_ref(message)));
-                    self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
-                        request_id: request.request_id,
-                        from: self.spec.name.as_str().to_owned(),
-                        timestamp: record::now_iso8601(),
-                        pane_id: None,
-                        backend_type: Some("cloud".to_owned()),
-                    }));
-                    self.observe_final().await;
                     return;
                 }
                 let mut queued_turns = messages.iter().filter(|row| starts_turn(row)).count();
@@ -1667,7 +1657,16 @@ impl CloudMember {
                     if !self.active() {
                         return;
                     }
+                    if self.shutdown_id.get().is_some() {
+                        break 'inbox;
+                    }
                     if !starts_turn {
+                        if Frame::reserved_kind(&message.text) == Some("shutdown_request") {
+                            self.remember(
+                                "ignored inbox shutdown request; owner confirmation required"
+                                    .to_owned(),
+                            );
+                        }
                         continue;
                     }
                     queued_turns -= 1;
@@ -1704,10 +1703,28 @@ impl CloudMember {
                 snapshot = self.read_inbox(Some(&mut debt)).await;
                 carried = true;
             }
+            if self.shutdown_id.get().is_some() {
+                break;
+            }
             if let Some(epoch) = debt {
                 self.quiesce(epoch).await;
             }
-            tokio::select! { () = self.lent.cancel.cancelled() => break, () = tokio::time::sleep(runner::POLL) => {} }
+            tokio::select! {
+                () = self.lent.cancel.cancelled() => return,
+                () = self.shutdown_wake.notified() => {},
+                () = tokio::time::sleep(runner::POLL) => {},
+            }
+        }
+        if let Some(request_id) = self.shutdown_id.get() {
+            self.cleanup_work().await;
+            self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
+                request_id: request_id.clone(),
+                from: self.spec.name.as_str().to_owned(),
+                timestamp: record::now_iso8601(),
+                pane_id: None,
+                backend_type: Some("cloud".to_owned()),
+            }));
+            self.observe_final().await;
         }
     }
 }
