@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -30,6 +30,8 @@ enum Fault {
     Disconnect,
     RestartBeforeEvent,
     RestartDuringText,
+    RefuseReply,
+    InterruptReply,
 }
 
 impl Fault {
@@ -45,11 +47,43 @@ struct Relay {
     fault: Fault,
     http: reqwest::Client,
     cut: Arc<AtomicBool>,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    prompts: AtomicUsize,
+    replies: AtomicUsize,
+    resumes: AtomicUsize,
 }
 
 async fn forward(State(relay): State<Relay>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let events = parts.uri.path() == "/event";
+    if parts.uri.path().ends_with("/prompt_async") {
+        relay.counts.prompts.fetch_add(1, Ordering::SeqCst);
+    }
+    if events && parts.headers.contains_key("last-event-id") {
+        relay.counts.resumes.fetch_add(1, Ordering::SeqCst);
+    }
+    if parts.uri.path().ends_with("/reply") {
+        relay.counts.replies.fetch_add(1, Ordering::SeqCst);
+        match relay.fault {
+            Fault::RefuseReply => {
+                return Response::builder().status(409).body(Body::empty()).unwrap();
+            }
+            Fault::InterruptReply => {
+                let interrupted = futures::stream::once(async {
+                    Err::<&str, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                });
+                return Response::builder()
+                    .status(503)
+                    .body(Body::from_stream(interrupted))
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
     let mut upstream = relay.upstream.clone();
     if events && relay.fault.restarts() && parts.headers.contains_key("last-event-id") {
         upstream.changed().await.expect("replacement server announced");
@@ -87,6 +121,9 @@ async fn forward(State(relay): State<Relay>, req: Request) -> Response {
                     Fault::Disconnect => delta,
                     Fault::RestartBeforeEvent => true,
                     Fault::RestartDuringText => previously_forwarded_text,
+                    Fault::RefuseReply | Fault::InterruptReply => {
+                        matches!(*event, Event::PermissionRequested { .. })
+                    }
                 };
                 if sever {
                     keep = !relay.cut.swap(false, Ordering::SeqCst);
@@ -106,6 +143,10 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
     let config = ganja_testkit::temp_dir();
     let script = project.path().join("script.json");
     std::fs::write(project.path().join("note.txt"), "contents").expect("write note");
+    if matches!(fault, Fault::RefuseReply | Fault::InterruptReply) {
+        std::fs::write(project.path().join("ganja.toml"), "[permission]\nread = \"ask\"\n")
+            .expect("require permission to read fixture");
+    }
     let turns = serde_json::json!({"cadence_ms": 1, "turns":[
         {"text": FIRST, "tool_calls":[{"name":"read", "args":{"filePath":"note.txt"}}]},
         {"text": LAST}
@@ -140,7 +181,9 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind relay");
     let address = listener.local_addr().expect("relay address");
     let cut = Arc::new(AtomicBool::new(fault != Fault::None));
+    let counts = Arc::new(Counts::default());
     let app = Router::new().fallback(forward).with_state(Relay {
+        counts: counts.clone(),
         upstream,
         disconnected: disconnected.clone(),
         fault,
@@ -189,7 +232,41 @@ async fn run(project: &tempfile::TempDir, format: &str, fault: Fault) -> Output 
     let output = output.expect("run attached child");
     relay.abort();
     assert!(!cut.load(Ordering::SeqCst), "server never delivered the delta that triggers the cut");
+    if matches!(fault, Fault::RefuseReply | Fault::InterruptReply) {
+        assert_eq!(counts.prompts.load(Ordering::SeqCst), 1, "one submitted prompt");
+        assert_eq!(
+            counts.resumes.load(Ordering::SeqCst),
+            1,
+            "the permission must arrive over replay"
+        );
+        assert_eq!(counts.replies.load(Ordering::SeqCst), 1, "the reply is never resent");
+    }
     output
+}
+
+#[tokio::test]
+async fn a_failed_permission_reply_fails_the_run() {
+    let message = "The permission reply was not acknowledged; the turn's outcome is unknown.";
+    for fault in [Fault::RefuseReply, Fault::InterruptReply] {
+        for format in ["json", "default"] {
+            let project = ganja_testkit::temp_dir();
+            let output = run(&project, format, fault).await;
+            assert_eq!(output.status.code(), Some(1));
+            if format == "json" {
+                let records = records(&output.stdout);
+                let errors: Vec<_> = records.iter().filter(|row| row["type"] == "error").collect();
+                assert_eq!(errors.len(), 1, "stdout records: {records:?}");
+                assert_eq!(errors[0]["error"], message);
+            } else {
+                let stderr = std::str::from_utf8(&output.stderr).expect("text diagnostics");
+                assert_eq!(
+                    stderr.lines().filter(|line| line.contains(message)).count(),
+                    1,
+                    "stderr: {stderr}"
+                );
+            }
+        }
+    }
 }
 
 fn records(bytes: &[u8]) -> Vec<Value> {
