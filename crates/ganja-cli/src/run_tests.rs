@@ -195,6 +195,31 @@ async fn another_sessions_events_do_not_reach_the_report() {
     assert!(!stdout.contains("other transcript"), "stdout: {stdout}");
 }
 
+fn permission(session: &str) -> Resumed {
+    Resumed::Event(Box::new(Event::PermissionRequested {
+        session_id: SessionId::from(session.to_owned()),
+        id: ganja_protocol::PermissionId::from("per_read".to_owned()),
+        call_id: "call_read".into(),
+        tool: "read".into(),
+        title: "read the note".into(),
+        args: serde_json::json!({}),
+        directories: Vec::new(),
+        learned: Vec::new(),
+        asker: None,
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permission_request_of_another_session_is_left_alone() {
+    let input = AttachInput {
+        events: [permission("ses_other"), finished(SESSION, None)].into(),
+        ..Default::default()
+    };
+    let (result, _, stderr) = attach(input, Format::Default).await;
+    assert_eq!(result.expect("target turn"), None);
+    assert!(stderr.is_empty(), "foreign request reported: {stderr}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_quiet_connected_turn_outlives_the_budget() {
     let pause = Duration::from_secs(12);
