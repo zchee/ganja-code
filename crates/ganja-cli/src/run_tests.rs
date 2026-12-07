@@ -27,6 +27,8 @@ struct AttachInput {
     /// Remaining replay events when the established connection is lost.
     recover_at: Option<usize>,
     pending_replies: Option<Rc<Cell<usize>>>,
+    read_control:
+        Option<(tokio::sync::oneshot::Sender<OutageSignal>, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 impl Default for AttachInput {
@@ -41,6 +43,7 @@ impl Default for AttachInput {
             disconnect: false,
             recover_at: None,
             pending_replies: None,
+            read_control: None,
         }
     }
 }
@@ -60,6 +63,12 @@ impl AttachedSource for AttachInput {
     }
 
     async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        if let Some((control, release)) = self.read_control.take() {
+            control
+                .send(self.outage.as_ref().expect("registered").clone())
+                .expect("test controller");
+            release.await.expect("test released the event");
+        }
         if std::mem::take(&mut self.disconnect) {
             self.outage
                 .as_ref()
@@ -152,6 +161,42 @@ async fn a_lost_prompt_acknowledgement_is_not_resent() {
     let error = result.expect("driver reported the prompt").expect("prompt failed");
     assert_eq!(objects(&stdout)[0]["error"], error);
     assert_eq!(prompts.get(), 1, "a lost acknowledgement leaves the prompt outcome unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleared_outage_does_not_expire_when_polled_late() {
+    let budget = Duration::from_secs(2);
+    let (signal, mut rx) = tokio::sync::watch::channel(Some(tokio::time::Instant::now()));
+    let waiter = super::outage_expired(&mut rx, budget);
+    tokio::pin!(waiter);
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    tokio::time::advance(budget / 2).await;
+    signal.send_replace(None);
+    tokio::time::advance(budget).await;
+    assert!(futures::poll!(waiter.as_mut()).is_pending(), "a cleared outage expired");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_stream_can_finish_after_its_old_deadline() {
+    let (give, take) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let input = AttachInput {
+        events: [finished(SESSION, None)].into(),
+        read_control: Some((give, wait)),
+        ..Default::default()
+    };
+    let turn = attach(input, Format::Json);
+    tokio::pin!(turn);
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    let signal = take.await.expect("read started");
+    signal.send_replace(Some(tokio::time::Instant::now()));
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    signal.send_replace(None);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    release.send(()).expect("release finish");
+    let (result, stdout, _) = turn.await;
+    assert_eq!(result.expect("turn outcome"), None, "stdout: {stdout}");
 }
 
 #[tokio::test(start_paused = true)]
