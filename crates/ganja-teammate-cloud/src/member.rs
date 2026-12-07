@@ -365,6 +365,8 @@ pub struct CloudMember {
     finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
     #[cfg(test)]
     invalidate_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    gap_snapshot_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     barrier_failed: AtomicBool,
 }
 
@@ -468,6 +470,8 @@ impl CloudMember {
             finish_barrier: Mutex::new(None),
             #[cfg(test)]
             invalidate_barrier: Mutex::new(None),
+            #[cfg(test)]
+            gap_snapshot_barrier: Mutex::new(None),
             barrier_failed: AtomicBool::new(false),
         })
     }
@@ -1304,6 +1308,14 @@ impl CloudMember {
                 settled = true;
             } else {
                 pending = Some(message.id.clone());
+            }
+        }
+        #[cfg(test)]
+        {
+            let barrier = self.gap_snapshot_barrier.lock().expect("gap snapshot barrier").take();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
             }
         }
         *self.epoch.lock().expect("epoch lock") = Some(head.epoch().to_owned());

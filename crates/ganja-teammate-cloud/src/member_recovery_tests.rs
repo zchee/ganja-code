@@ -263,6 +263,79 @@ async fn a_revert_clears_the_mark_of_a_result_published_during_invalidation() {
     running.close().await;
 }
 
+async fn assert_summary_only_gap(revert: bool) {
+    let running = Running::new(vec![ganja_testkit::says("actual reply")]).await;
+    let member = &running.fixture.member;
+    let session = running.engine.session_id();
+    let floor = Message::user("prior request");
+    ganja_testkit::seed_message(&running.storage, &session, &floor);
+    let mut summary = Message::assistant("fake");
+    summary.compaction_summary = true;
+    summary.parts.push(ganja_protocol::Part::text("compacted history"));
+    summary.complete();
+    ganja_testkit::seed_message(&running.storage, &session, &summary);
+    let received = member
+        .client()
+        .expect("client")
+        .messages_after(&session, &floor.id)
+        .await
+        .expect("served history");
+    assert_eq!(received.len(), 1);
+    assert!(received[0].compaction_summary, "the stored mark survives the wire");
+    running.source.gap.store(true, Ordering::SeqCst);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.gap_snapshot_barrier.lock().expect("gap snapshot barrier") = Some(barrier.clone());
+    let epoch = member.set_phase(Phase::Turning);
+    let actor = member.clone();
+    let wait = tokio::spawn(async move {
+        if let Err(reason) =
+            actor.wait_for_terminal_as(TurnOwner::Prompt(epoch), Some(floor.id), None, false).await
+        {
+            actor.report_turn_failure(TurnFailure { reason, epoch, prompt_sent: true }).await;
+        }
+    });
+    timeout(Duration::from_secs(5), barrier.wait()).await.expect("gap history reconciled");
+    if revert {
+        CloudControl(member.clone()).report_external_revert().await;
+    } else {
+        running.engine.send(prompt()).await.expect("start real reply");
+    }
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), wait).await.expect("wait completed").expect("wait joined");
+    let mail = running.mail().await;
+    assert!(
+        !mail.iter().any(|row| row.text.contains("compacted history")),
+        "summary published as a result: {mail:?}"
+    );
+    assert!(!member.terminal.lock().expect("decisions").contains_key(&summary.id));
+    if revert {
+        assert_eq!(mail.len(), 1);
+        assert!(
+            mail[0].text.starts_with("message was not completed (prompt sent; outcome unknown)")
+        );
+    } else {
+        assert_eq!(mail.len(), 2);
+        assert!(mail[0].text.starts_with("actual reply"));
+        assert!(matches!(
+            serde_json::from_str::<Frame>(&mail[1].text),
+            Ok(Frame::IdleNotification(_))
+        ));
+    }
+    running.close().await;
+}
+
+#[tokio::test]
+async fn a_summary_only_gap_waits_for_the_real_reply() {
+    // Seed rather than mint the summary: gap reconciliation reads the stored transcript.
+    assert_summary_only_gap(false).await;
+}
+
+#[tokio::test]
+async fn a_summary_only_gap_followed_by_a_revert_reports_an_unknown_outcome() {
+    // Seed rather than mint the summary: the gap has only the stored transcript to decide from.
+    assert_summary_only_gap(true).await;
+}
+
 mod finish_event {
     #[tokio::test]
     async fn a_turn_that_lost_the_phase_publishes_nothing() {
