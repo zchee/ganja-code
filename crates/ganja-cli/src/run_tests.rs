@@ -17,6 +17,7 @@ use super::{
 };
 
 struct AttachInput {
+    address: &'static str,
     registered: Result<bool, ClientError>,
     events: VecDeque<Resumed>,
     prompts: Rc<Cell<usize>>,
@@ -37,6 +38,7 @@ struct AttachInput {
 impl Default for AttachInput {
     fn default() -> Self {
         Self {
+            address: "http://127.0.0.1:4096",
             registered: Ok(true),
             events: VecDeque::new(),
             prompts: Rc::default(),
@@ -114,7 +116,7 @@ async fn attach(
 ) -> (anyhow::Result<Option<String>>, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let run = Attached {
-        address: "http://127.0.0.1:4096".into(),
+        address: input.address.into(),
         message: "hello".into(),
         resume_latest: false,
         session: Some(SESSION.into()),
@@ -140,15 +142,21 @@ async fn a_stream_that_ends_without_a_finish_is_a_failure() {
 
 #[tokio::test(start_paused = true)]
 async fn a_first_registration_failure_sends_no_prompt() {
-    let address = "http://127.0.0.1:4096";
-    let input = AttachInput {
-        registered: Err(ClientError::Disconnected { address: address.into() }),
-        ..Default::default()
-    };
-    let prompts = input.prompts.clone();
-    let (result, _, _) = attach(input, Format::Default).await;
-    assert!(result.expect_err("registration failed").to_string().contains(address));
-    assert_eq!(prompts.get(), 0);
+    for address in ["http://127.0.0.1:4096", "http://127.0.0.1:4096/"] {
+        let input = AttachInput {
+            address,
+            registered: Err(ClientError::Disconnected { address: "http://127.0.0.1:4096".into() }),
+            ..Default::default()
+        };
+        let prompts = input.prompts.clone();
+        let (result, _, _) = attach(input, Format::Default).await;
+        assert_eq!(
+            format!("{:#}", result.expect_err("registration failed")),
+            "the ganja server at http://127.0.0.1:4096 closed GET /event before registration",
+            "address: {address}"
+        );
+        assert_eq!(prompts.get(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
