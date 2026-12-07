@@ -179,6 +179,18 @@ async fn assert_result_order(published: bool, gap: bool) {
         result = &mut turn => panic!("turn returned before finish barrier: {result:?}"),
         reached = timeout(Duration::from_secs(5), barrier.wait()) => { reached.expect("turn reached finish barrier"); },
     }
+    if published {
+        let messages =
+            running.storage.load_transcript(&running.engine.session_id()).expect("transcript");
+        let answer = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant reply");
+        assert!(
+            member.terminal.lock().expect("decisions").contains_key(&answer.id),
+            "published reply must have its terminal mark before revert"
+        );
+    }
     let control = CloudControl(member.clone());
     running.fixture.provisioner.owner_recover(&running.fixture.worker);
     control.report_external_revert().await;
