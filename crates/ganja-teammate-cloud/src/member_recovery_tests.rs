@@ -336,6 +336,56 @@ async fn a_summary_only_gap_followed_by_a_revert_reports_an_unknown_outcome() {
     assert_summary_only_gap(true).await;
 }
 
+async fn assert_recovery_survives_old_gap(after_snapshot: bool) {
+    let running = Running::new(vec![ganja_testkit::says("saved answer")]).await;
+    let member = &running.fixture.member;
+    let epoch = member.turn("team-lead", "first request").await.expect("first turn");
+    let reply =
+        member.terminal.lock().expect("decisions").keys().next().expect("reply marked").clone();
+    let stale: EventId =
+        format!("{}-1", EventJournal::default().epoch()).parse().expect("old journal head");
+    let observed = BTreeMap::new();
+    let gap = member.recover_gap(TurnOwner::Prompt(epoch), &stale, Some(&reply), &observed);
+    tokio::pin!(gap);
+    let boundary = Arc::new(tokio::sync::Barrier::new(2));
+    if after_snapshot {
+        *member.gap_snapshot_barrier.lock().expect("snapshot barrier") = Some(boundary.clone());
+        tokio::select! {
+            result = &mut gap => panic!("gap already returned: {result:?}"),
+            reached = timeout(Duration::from_secs(5), boundary.wait()) => { reached.expect("snapshot reconciled"); },
+        }
+    }
+    running.fixture.provisioner.owner_recover(&running.fixture.worker);
+    let control = CloudControl(member.clone());
+    control.report_external_revert().await;
+    control.resume_for_inspection().await.expect("owner resumes the worker");
+    assert!(member.terminal.lock().expect("decisions").contains_key(&reply));
+    let result =
+        if after_snapshot { tokio::join!(&mut gap, boundary.wait()).0 } else { (&mut gap).await };
+    assert!(
+        member.terminal.lock().expect("decisions").contains_key(&reply),
+        "stale cold reset discarded a recovered mark"
+    );
+    assert_eq!(
+        member.epoch.lock().expect("epoch").as_deref(),
+        Some(running.journal.epoch()),
+        "stale gap replaced the recovered journal epoch"
+    );
+    assert!(result.is_err(), "stale gap without a settled reply must stop");
+    running.source.hold().await;
+    running.server.shutdown().await.expect("stop serve");
+}
+
+#[tokio::test]
+async fn an_old_gap_cannot_reset_an_owner_recovered_transcript() {
+    assert_recovery_survives_old_gap(false).await;
+}
+
+#[tokio::test]
+async fn an_old_gap_cannot_replace_the_epoch_after_owner_recovery() {
+    assert_recovery_survives_old_gap(true).await;
+}
+
 mod finish_event {
     #[tokio::test]
     async fn a_turn_that_lost_the_phase_publishes_nothing() {

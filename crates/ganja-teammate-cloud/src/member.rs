@@ -1283,16 +1283,26 @@ impl CloudMember {
         after: Option<&MessageId>,
         observed: &BTreeMap<MessageId, usize>,
     ) -> Result<(Option<MessageId>, bool), &'static str> {
-        self.phase.lock().expect("member phase lock").history.clear();
-        let cold = self
-            .epoch
-            .lock()
-            .expect("epoch lock")
-            .as_ref()
-            .is_some_and(|epoch| epoch != head.epoch());
-        if cold {
-            self.terminal.lock().expect("terminal decision lock").clear();
-        }
+        let (cold, retired) = {
+            let mut phase = self.phase.lock().expect("member phase lock");
+            if let TurnOwner::Prompt(expected) = owner
+                && phase.epoch != expected
+            {
+                return Err("worker phase changed before gap recovery");
+            }
+            phase.history.clear();
+            let cold = self
+                .epoch
+                .lock()
+                .expect("epoch lock")
+                .as_ref()
+                .is_some_and(|epoch| epoch != head.epoch());
+            let retired = cold.then(|| {
+                std::mem::take(&mut *self.terminal.lock().expect("terminal decision lock"))
+            });
+            (cold, retired)
+        };
+        drop(retired);
         self.traced(|trace| trace.frame(head, "gap", None));
         let events = self.events()?;
         events
@@ -1342,7 +1352,11 @@ impl CloudMember {
                 barrier.wait().await;
             }
         }
-        *self.epoch.lock().expect("epoch lock") = Some(head.epoch().to_owned());
+        match publication::Permit::acquire(&self.phase, owner) {
+            Ok(_permit) => *self.epoch.lock().expect("epoch lock") = Some(head.epoch().to_owned()),
+            Err(_) if settled && pending.is_none() => {} // The completed publication still stands.
+            Err(reason) => return Err(reason),
+        }
         Ok((pending, settled))
     }
 
