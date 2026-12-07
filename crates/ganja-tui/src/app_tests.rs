@@ -10888,6 +10888,182 @@ fn hosted_dialog() -> component::team::Team {
     )
 }
 
+async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequence: &str) {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let mut hosted = HostedApp::new().await;
+    let registry = Arc::clone(hosted.app.engine.teammates().expect("team").registry());
+    let control = ganja_teammate_cloud::control(&registry, "hosted").expect("live control");
+    let calls = hosted.provisioner.calls();
+    let phase = control.phase();
+    for input in ["cancel", "escape", "enter", "body", "shrink", "narrow", "stale", "confirm"] {
+        let mut display = terminal(100, 32);
+        let mut dialog = component::team::Team::new(
+            ["HOSTED", "hosted"]
+                .map(|name| team_row(name, ganja_protocol::MemberBackend::Cloud, false, &[]))
+                .into(),
+            Vec::new(),
+        );
+        if input != "stale" {
+            dialog.move_selection(1);
+        }
+        hosted.app.team_dialog = Some(dialog);
+        hosted.app.draw(&mut display).expect("draw roster");
+        hosted
+            .app
+            .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("open selected member");
+        for _ in 0..action {
+            hosted.app.handle(key(KeyCode::Down, KeyModifiers::NONE)).await.expect("select action");
+        }
+        hosted
+            .app
+            .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("open confirmation");
+        hosted.app.draw(&mut display).expect("draw confirmation");
+        let visible = screen(&display);
+        assert!(
+            visible.contains("> Cancel") && visible.contains(consequence),
+            "{input}: {visible}"
+        );
+        match input {
+            "cancel" | "body" => {
+                let label = if input == "cancel" { "> Cancel" } else { consequence };
+                let row =
+                    visible.lines().position(|line| line.contains(label)).expect("click target");
+                hosted
+                    .app
+                    .handle(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: 4,
+                        row: row as u16,
+                        modifiers: KeyModifiers::NONE,
+                    })))
+                    .await
+                    .expect("click handled");
+            }
+            "escape" => {
+                hosted.app.handle(key(KeyCode::Esc, KeyModifiers::NONE)).await.expect("cancel");
+            }
+            "enter" => {
+                hosted.app.handle(key(KeyCode::Enter, KeyModifiers::NONE)).await.expect("cancel");
+            }
+            "shrink" | "narrow" => {
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("select affirmative");
+                hosted.app.draw(&mut display).expect("draw selected affirmative");
+                assert!(screen(&display).contains(&format!("> {affirmative}")));
+                let (width, height) = if input == "shrink" { (100, 13) } else { (36, 32) };
+                display.backend_mut().resize(width, height);
+                hosted
+                    .app
+                    .handle(AppEvent::Term(TermEvent::Resize(width, height)))
+                    .await
+                    .expect("handle resize");
+                if input == "shrink" {
+                    hosted
+                        .app
+                        .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                        .await
+                        .expect("immediate key");
+                }
+                hosted.app.draw(&mut display).expect("draw clipped confirmation");
+                let clipped = screen(&display);
+                assert!(
+                    clipped.contains("> Cancel") && !clipped.contains(affirmative),
+                    "{input}: {clipped}"
+                );
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("move while clipped");
+                hosted
+                    .app
+                    .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .expect("enter while clipped");
+            }
+            "stale" | "confirm" => {
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("select affirmative");
+                hosted
+                    .app
+                    .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .expect("confirm selected member");
+            }
+            _ => unreachable!(),
+        }
+        if input != "confirm" {
+            assert!(hosted.app.cloud_controls.is_empty(), "{input} admitted an owner action");
+            assert_eq!(control.phase(), phase, "{input} changed the live member phase");
+            assert_eq!(hosted.provisioner.calls(), calls, "{input} reached the provisioner");
+        }
+    }
+    if action == 4 {
+        assert_eq!(hosted.app.cloud_controls.len(), 1, "one revert report admitted");
+        hosted.settled().await;
+        let mut display = terminal(100, 32);
+        hosted.app.draw(&mut display).expect("draw report outcome");
+        assert!(screen(&display).contains("stored history invalidated"));
+        assert_eq!(hosted.provisioner.calls(), calls, "report-only makes no remote call");
+    } else {
+        hosted.settled().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hosted.provisioner.worker("hosted").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("selected worker deleted");
+        assert_eq!(
+            hosted
+                .provisioner
+                .calls()
+                .iter()
+                .filter(|(op, name)| *op == ProvisionOperation::Kill && name == "hosted")
+                .count(),
+            1
+        );
+    }
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(
+        1,
+        "Shut down hosted",
+        "Finish the current turn, then delete the worker.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retirement_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(3, "Retire", "Deletion is final; absence must still be confirmed.")
+        .await;
+}
+
+#[tokio::test]
+async fn reporting_a_revert_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(
+        4,
+        "Report external revert",
+        "Confirm you have ALREADY reverted this worker outside ganja.",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_hosted_shutdown_confirmation_keeps_the_full_target_visible() {
     let name = "w".repeat(64);
