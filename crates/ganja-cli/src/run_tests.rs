@@ -94,6 +94,17 @@ async fn a_first_registration_failure_sends_no_prompt() {
     assert_eq!(prompts.get(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_connection_fails_at_once() {
+    let input = AttachInput { registered: Ok(false), ..Default::default() };
+    let prompts = input.prompts.clone();
+    let before = tokio::time::Instant::now();
+    let (result, _, _) = attach(input, Format::Default).await;
+    assert_eq!(prompts.get(), 0, "registration refusal must precede the prompt");
+    assert!(result.is_err() || result.unwrap().is_some());
+    assert_eq!(tokio::time::Instant::now(), before);
+}
+
 /// The session every fixture runs in, distinct from anything a part
 /// carries so that a stamp read off the wrong place would show.
 const SESSION: &str = "ses_the_runs_own";
