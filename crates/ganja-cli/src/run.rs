@@ -28,11 +28,9 @@
 //!   than a correctness one, and it is kept for the same reason either way.
 //! * **The session id is a local** (`run.ts:676`, read at `:684`), captured
 //!   once and stamped on every emitted object. Upstream additionally filters
-//!   other sessions out before emitting (`run.ts:717,790,798`); this build has
-//!   nothing to filter, because a subagent's events never reach the subscribed
-//!   stream at all — they go to a private channel, which
-//!   `ganja-core/tests/task.rs` pins (deviation:
-//!   run-needs-no-session-filter).
+//!   other sessions out before emitting (`run.ts:717,790,798`). A local turn
+//!   has a private event stream. An attached turn shares the server's stream
+//!   and checks the session before reporting an event or replying to it.
 //! * **Nothing here waits on a person.** A permission request is answered the
 //!   moment it arrives: `once` under `--auto`, and otherwise a warning and a
 //!   `reject` (`run.ts:800-815`). A headless run that opened a dialog would
@@ -888,6 +886,9 @@ async fn drive_remote_turn(
             }
         };
 
+        if event.session_id().as_str() != reporter.session {
+            continue;
+        }
         if let Event::PermissionRequested { id, tool, title, .. } = &event {
             let reply = if run.auto && !REFUSED.contains(&tool.as_str()) {
                 PermissionReply::Once
