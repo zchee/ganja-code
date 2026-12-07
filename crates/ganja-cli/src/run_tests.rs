@@ -21,6 +21,9 @@ struct AttachInput {
     events: VecDeque<Resumed>,
     prompts: Rc<Cell<usize>>,
     lose_prompt_ack: bool,
+    outage: Option<OutageSignal>,
+    pauses: Vec<Duration>,
+    disconnect: bool,
 }
 
 impl Default for AttachInput {
@@ -30,12 +33,16 @@ impl Default for AttachInput {
             events: VecDeque::new(),
             prompts: Rc::default(),
             lose_prompt_ack: false,
+            outage: None,
+            pauses: Vec::new(),
+            disconnect: false,
         }
     }
 }
 
 impl AttachedSource for AttachInput {
-    async fn connect(&mut self, _: OutageSignal, _: Duration) -> Result<bool, ClientError> {
+    async fn connect(&mut self, signal: OutageSignal, _: Duration) -> Result<bool, ClientError> {
+        self.outage = Some(signal);
         std::mem::replace(&mut self.registered, Ok(false))
     }
 
@@ -48,6 +55,15 @@ impl AttachedSource for AttachInput {
     }
 
     async fn next(&mut self) -> Option<Result<Resumed, ClientError>> {
+        if std::mem::take(&mut self.disconnect) {
+            self.outage
+                .as_ref()
+                .expect("registered")
+                .send_replace(Some(tokio::time::Instant::now()));
+        }
+        for pause in self.pauses.drain(..) {
+            tokio::time::sleep(pause).await;
+        }
         self.events.pop_front().map(Ok)
     }
 
@@ -122,6 +138,19 @@ async fn a_lost_prompt_acknowledgement_is_not_resent() {
     let error = result.expect("driver reported the prompt").expect("prompt failed");
     assert_eq!(objects(&stdout)[0]["error"], error);
     assert_eq!(prompts.get(), 1, "a lost acknowledgement leaves the prompt outcome unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_longer_than_the_budget_fails_the_run() {
+    let budget = Duration::from_secs(2);
+    for pauses in [vec![budget * 3], vec![budget - Duration::from_millis(1), budget]] {
+        let input = AttachInput { disconnect: true, pauses, ..Default::default() };
+        let start = tokio::time::Instant::now();
+        let (result, stdout, _) = attach(input, Format::Json).await;
+        assert_eq!(start.elapsed(), budget, "the deadline must interrupt the pending read");
+        let error = result.expect("driver reported the outcome").expect("outage failed");
+        assert_eq!(objects(&stdout)[0]["error"], error);
+    }
 }
 
 /// The session every fixture runs in, distinct from anything a part
