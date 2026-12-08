@@ -144,7 +144,8 @@ impl CloudControl {
     ///
     /// Returns the request id used for approval after the current turn finishes.
     /// The owner can still retire the worker without waiting for the turn; if
-    /// retirement wins, the member exits without approving this request.
+    /// retirement wins or the member has already found the worker gone, the
+    /// inbox does not approve the request.
     /// Refuses if another owner action is running or the member is already stopping.
     /// A turn or suspend whose admission races confirmation may still start;
     /// the inbox loop starts neither once it observes the request.
@@ -1076,7 +1077,7 @@ impl CloudMember {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.alive.store(false, Ordering::SeqCst);
+        let was_alive = self.alive.swap(false, Ordering::SeqCst);
         self.set_phase(Phase::Unwinding);
         self.gate.close();
         let deadline = Instant::now() + self.runtime.deadlines.cleanup;
@@ -1102,7 +1103,7 @@ impl CloudMember {
             .await;
         }
         // Retirement can seal outbound as soon as the lead sees the exit.
-        if let Some(request_id) = shutdown_request {
+        if was_alive && let Some(request_id) = shutdown_request {
             self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
                 request_id: request_id.to_owned(),
                 from: self.spec.name.as_str().to_owned(),
