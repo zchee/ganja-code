@@ -497,6 +497,16 @@ impl Hosted {
         provider: Arc<dyn ganja_core::provider::Provider>,
         journal: ganja_serve::EventJournal,
     ) -> Self {
+        Self::with_watch(launch, health_fault, provider, journal, false).await
+    }
+
+    async fn with_watch(
+        launch: std::time::Duration,
+        health_fault: Option<LaunchHealthFault>,
+        provider: Arc<dyn ganja_core::provider::Provider>,
+        journal: ganja_serve::EventJournal,
+        liveness_watch: bool,
+    ) -> Self {
         Self::delivery_log();
         let home = tempfile::tempdir().expect("fixture home");
         let storage = ganja_core::Storage::open(home.path().join("storage"));
@@ -538,7 +548,7 @@ impl Hosted {
         ));
         let cloud = ganja_teammate_cloud::CloudBackend::configured(
             ganja_core::config::CloudConfig {
-                liveness_watch: false,
+                liveness_watch,
                 provisioner: "fake".to_owned(),
                 username: "ganja".to_owned(),
                 no_reply_email: "test@example.invalid".to_owned(),
@@ -886,6 +896,36 @@ impl Hosted {
         server_closed.expect("all fake servers stop");
         self.home
     }
+}
+
+#[tokio::test]
+async fn watch_reads_reach_only_the_control_plane() {
+    use std::time::Duration;
+
+    use ganja_teammate_cloud::state::Phase;
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![ganja_testkit::says("answer")]);
+    let hosted =
+        Hosted::with_watch(Duration::from_secs(5), None, provider, Default::default(), true).await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let clock = ManualClock::pause();
+    let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
+    let before = hosted.provisioner.calls().len();
+    let requests = hosted.server.requests().len();
+    for tick in 1..=3 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        hosted.wait_for("watch read", || hosted.provisioner.calls().len() >= before + tick).await;
+        assert_eq!(hosted.phase(), Phase::Suspended);
+        assert_eq!(hosted.provisioner.current(&worker), WorkerState::Suspended);
+    }
+    let calls = hosted.provisioner.calls();
+    assert_eq!(calls[before..].len(), 3);
+    assert!(calls[before..].iter().all(|(op, _)| *op == ProvisionOperation::State));
+    assert_eq!(hosted.server.requests().len(), requests);
+    drop(clock);
+    hosted.close().await;
 }
 
 #[tokio::test]
