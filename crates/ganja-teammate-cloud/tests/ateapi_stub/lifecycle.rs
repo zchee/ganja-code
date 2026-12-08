@@ -962,6 +962,39 @@ async fn cancelling_policy_installation_deletes_the_created_actor_by_uid() {
 }
 
 #[tokio::test]
+async fn a_state_reply_without_an_actor_id_is_not_evidence_of_deletion() {
+    let (_kube, control, provisioner) = fixture().await;
+    let worker = provisioner.spawn(&spec()).await.expect("spawn");
+    for omit_metadata in [false, true] {
+        {
+            let mut state = control.state.lock().expect("state lock");
+            let actor = state.actors.values_mut().next().expect("actor");
+            if omit_metadata {
+                actor.metadata = None;
+            } else {
+                actor.metadata.as_mut().expect("metadata").uid.clear();
+            }
+        }
+        let error = provisioner.state(&worker).await.expect_err("unidentified actor");
+        assert_ne!(error.kind, ProvisionErrorKind::Gone);
+    }
+}
+
+#[tokio::test]
+async fn a_not_found_answer_and_a_different_id_are_still_gone() {
+    let (_kube, control, provisioner) = fixture().await;
+    let worker = provisioner.spawn(&spec()).await.expect("spawn");
+    {
+        let mut state = control.state.lock().expect("state lock");
+        let actor = state.actors.values_mut().next().expect("actor");
+        actor.metadata.as_mut().expect("metadata").uid = uuid::Uuid::now_v7().to_string();
+    }
+    assert_eq!(provisioner.state(&worker).await.expect("replacement"), WorkerState::Gone);
+    control.state.lock().expect("state lock").actors.clear();
+    assert_eq!(provisioner.state(&worker).await.expect("not found"), WorkerState::Gone);
+}
+
+#[tokio::test]
 async fn crashed_reverted_gone_and_unconfirmed_delete_states_remain_distinct() {
     let (_kube, control, provisioner) = fixture().await;
     let worker = provisioner.spawn(&spec()).await.expect("spawn");
