@@ -892,6 +892,48 @@ async fn a_cancelled_inbox_leaves_pending_shutdown_to_teardown_without_approving
     assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
 }
 
+async fn advance_watch_interval() {
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_read() {
+    let mut fixture = Fixture::new().await;
+    fixture.enable_watch();
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let member = &fixture.member;
+    let before = member.outbound.last_sequence();
+    let tasks = Arc::clone(member).start();
+    tokio::task::yield_now().await;
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Idle);
+    assert_eq!(member.outbound.last_sequence(), before);
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Suspended);
+    assert_eq!(member.outbound.last_sequence(), before + 1);
+    member.lent.cancel.cancel();
+    for task in tasks {
+        task.await.expect("member task");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_watch_makes_no_state_call() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let tasks = Arc::clone(member).start();
+    assert_eq!(tasks.len(), 1, "only the inbox task");
+    for _ in 0..4 {
+        advance_watch_interval().await;
+    }
+    member.lent.cancel.cancel();
+    for task in tasks {
+        task.await.expect("member task");
+    }
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn graceful_cleanup_does_not_approve_shutdown_for_a_worker_already_found_gone() {
     let mut fixture = Fixture::new().await;
@@ -1400,6 +1442,11 @@ impl Fixture {
         member.gate.open_rest();
         source.connect().await.expect("connect");
         Self { _home: home, member, source, provisioner, worker }
+    }
+
+    fn enable_watch(&mut self) {
+        let member = Arc::get_mut(&mut self.member).expect("unique member before startup");
+        Arc::get_mut(&mut member.runtime).expect("unique runtime").config.liveness_watch = true;
     }
 
     fn script_terminal_turn(&self) -> MessageId {
