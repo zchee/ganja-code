@@ -919,6 +919,27 @@ async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_rea
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_retirement_can_act_after_the_watch_finds_the_worker_gone() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let control = CloudControl(Arc::clone(member));
+    *fixture.provisioner.state.lock().expect("state") = WorkerState::Gone;
+    Arc::clone(member).watch().await;
+    assert!(!member.alive());
+    assert!(!member.lent.cancel.is_cancelled());
+    let before = fixture.provisioner.calls.lock().expect("calls").len();
+    let mut outcomes = Vec::new();
+    for action in [ControlAction::ReportExternalRevert, ControlAction::ResumeForInspection] {
+        let mut operation = control.admit(action).expect("action admitted for dispatch");
+        outcomes.push((operation.wait().await, control.phase()));
+    }
+    assert_eq!(outcomes, [(ControlOutcome::Cancelled, Phase::Gone); 2]);
+    assert_eq!(fixture.provisioner.calls.lock().expect("calls").len(), before);
+    control.retire().await.expect("retire the allocation");
+    assert_eq!(&fixture.provisioner.calls.lock().expect("calls")[before..], &["kill", "state"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_barrier_that_times_out_is_recorded() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;

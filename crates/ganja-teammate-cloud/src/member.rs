@@ -217,6 +217,8 @@ impl CloudControl {
     /// I/O without awaiting the remote peer. Adding an await under that lock
     /// without racing the notification would break this hand-off invariant.
     ///
+    /// Once the worker is known gone, only retirement can act; an admitted
+    /// inspection or revert report completes as cancelled.
     /// Shutdown cancels an action waiting for the transition lock without side
     /// effects. Once the lock is acquired the action finishes its own budgets;
     /// the member's cleanup joins the task before deleting the worker.
@@ -786,7 +788,9 @@ impl CloudMember {
             () = self.lent.cancel.cancelled() => return ControlOutcome::Cancelled,
             transition = self.transition.lock() => transition,
         };
-        if self.lent.cancel.is_cancelled() {
+        if self.lent.cancel.is_cancelled()
+            || (action != ControlAction::Retire && !self.alive.load(Ordering::SeqCst))
+        {
             return ControlOutcome::Cancelled;
         }
         let outcome = match action {
