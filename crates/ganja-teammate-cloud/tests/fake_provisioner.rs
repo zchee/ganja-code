@@ -904,6 +904,29 @@ impl Hosted {
 }
 
 #[tokio::test]
+async fn a_disabled_watch_makes_no_state_call() {
+    use ganja_testkit::provisioner::ProvisionOperation::{Kill, Resume, Spawn, State, Suspend};
+
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    assert_eq!(hosted.prompts(), 1);
+    let clock = ManualClock::pause();
+    for _ in 0..4 {
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    }
+    drop(clock);
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    control.resume_for_inspection().await.expect("resume for inspection");
+    let request = control.request_shutdown().expect("confirmed shutdown");
+    hosted.wait_for("shutdown acknowledged", || hosted.mail_containing(&request) == 1).await;
+    let provisioner = Arc::clone(&hosted.provisioner);
+    hosted.close().await;
+    let calls: Vec<_> = provisioner.calls().into_iter().map(|(op, _)| op).collect();
+    assert_eq!(calls, [Spawn, Resume, Suspend, State, Resume, Kill, State]);
+}
+
+#[tokio::test]
 async fn watch_reads_reach_only_the_control_plane() {
     use std::time::Duration;
 
