@@ -368,6 +368,16 @@ branch_prefix = "workers"
     let value: toml::Value = toml::from_str(document).expect("valid TOML");
     let value = serde_json::to_value(value).expect("JSON-compatible config");
     assert!(validator.is_valid(&value), "the cloud schema accepts its complete table");
+    for (setting, accepted) in [("true", true), ("false", true), ("\"true\"", false)] {
+        let document = document.replace("[cloud]", &format!("[cloud]\nliveness_watch = {setting}"));
+        let value: toml::Value = toml::from_str(&document).expect("valid TOML");
+        assert_eq!(toml::from_str::<Config>(&document).is_ok(), accepted, "loader: {setting}");
+        assert_eq!(
+            validator.is_valid(&serde_json::to_value(value).unwrap()),
+            accepted,
+            "schema: {setting}"
+        );
+    }
 
     for (table, definition) in [("cloud", "CloudConfig"), ("cloud.bootstrap", "CloudBootstrap")] {
         let message = bogus_key_error(project, &format!("[{table}]\nzzz_schema_probe = 1\n"));
