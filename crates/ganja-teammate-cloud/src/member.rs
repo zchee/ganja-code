@@ -387,6 +387,8 @@ pub struct CloudMember {
     notifications: Mutex<VecDeque<Receipt>>,
     final_observed: AtomicBool,
     #[cfg(test)]
+    outbound_at_exit: Mutex<Option<oneshot::Sender<u64>>>,
+    #[cfg(test)]
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
@@ -493,6 +495,8 @@ impl CloudMember {
             outbound: Lane::new(),
             notifications: Mutex::new(VecDeque::new()),
             final_observed: AtomicBool::new(false),
+            #[cfg(test)]
+            outbound_at_exit: Mutex::new(None),
             #[cfg(test)]
             seal_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1108,6 +1112,10 @@ impl CloudMember {
 
     fn announce_exit(&self) {
         if !self.exited.swap(true, Ordering::SeqCst) {
+            #[cfg(test)]
+            if let Some(witness) = self.outbound_at_exit.lock().expect("exit witness").take() {
+                let _ = witness.send(self.outbound.last_sequence());
+            }
             let _ = self.lent.exits.send(Exited {
                 allocation_id: Some(self.lent.allocation_id),
                 name: self.spec.name.as_str().to_owned(),

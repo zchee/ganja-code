@@ -846,6 +846,23 @@ async fn a_held_member_inbox_does_not_block_shutdown_cleanup() {
 }
 
 #[tokio::test]
+async fn graceful_shutdown_submits_approval_before_publishing_its_exit() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let before = member.outbound.last_sequence();
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("confirmed shutdown");
+    member.run_inbox().await;
+    assert_eq!(at_exit.await.expect("exit was announced"), before + 1);
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead inbox");
+    assert_eq!(mail.valid.len(), 1);
+    assert!(
+        matches!(mail.valid[0].frame(), Some(Frame::ShutdownApproved(approval)) if approval.request_id == request)
+    );
+}
+
+#[tokio::test]
 async fn a_held_lead_inbox_does_not_pin_shutdown_acknowledgement() {
     let fixture = Fixture::new().await;
     mailbox::seed(&fixture.member.lent.lead_inbox).expect("lead");
