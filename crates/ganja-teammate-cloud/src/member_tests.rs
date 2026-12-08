@@ -892,6 +892,26 @@ async fn a_cancelled_inbox_leaves_pending_shutdown_to_teardown_without_approving
     assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
 }
 
+#[tokio::test(start_paused = true)]
+async fn graceful_cleanup_does_not_approve_shutdown_for_a_worker_already_found_gone() {
+    let mut fixture = Fixture::new().await;
+    let (sender, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    Arc::get_mut(&mut fixture.member).expect("unique member").lent.exits = sender;
+    let member = &fixture.member;
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    member.terminal_failure(Phase::Gone, "worker is gone").await;
+    let before = member.outbound.last_sequence();
+    member.cleanup_work(Some(&request)).await;
+    assert_eq!(member.outbound.last_sequence(), before, "no approval for {request}");
+    let calls = fixture.provisioner.calls.lock().expect("calls");
+    assert_eq!(calls.iter().filter(|&&op| op == "kill").count(), 1);
+    assert_eq!(
+        exits.try_recv().expect("worker exit").allocation_id,
+        Some(member.lent.allocation_id)
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+}
+
 #[tokio::test]
 async fn graceful_shutdown_submits_approval_before_publishing_its_exit() {
     let fixture = Fixture::new().await;
