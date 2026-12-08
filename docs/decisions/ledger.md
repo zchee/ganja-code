@@ -1522,8 +1522,9 @@ not retire it. Local exit notices carry no allocation id.
 
 A confirmed shutdown interrupts the wait observing a mailbox receipt and the
 quiesce waits for the transition lock, event hold and REST drain before suspend.
-It does not interrupt settling suspend debt, an active turn or an already-issued
-suspend. Retire remains available. A turn or suspend whose admission races
+It does not interrupt the lock wait after a turn that records whether a
+suspension is owed, a turn already running or an already-issued suspend.
+Retire remains available. A turn or suspend whose admission races
 confirmation can still start; once the inbox observes the request, it starts
 neither another turn nor a suspend.
 
@@ -1570,10 +1571,12 @@ observations other than gone. When an owner action runs under the transition
 lock, a member no longer alive refuses actions other than Retire. If gone wins
 during a confirmed shutdown, cleanup sends no approval.
 
-Reading state does not wake the worker. Applying an observation can interrupt an
-admitted turn, whose outcome is reported unknown except when the worker was
-found gone. Interrupting an admitted stream connection can leave automatic
-suspension disabled for that member. The Substrate provisioner `state` treats
+Reading state does not wake the worker. Applying an observation can interrupt a
+turn; if the prompt had been sent, the interruption is reported as outcome
+unknown, and if it had not, as nothing sent. A member found gone sends no
+interrupted-turn report. Interrupting an admitted stream connection can leave
+automatic suspension disabled for that member. The Substrate provisioner
+`state` treats
 absent metadata or an empty actor id as an error, not as gone; not-found or a
 different nonempty id means gone.
 
