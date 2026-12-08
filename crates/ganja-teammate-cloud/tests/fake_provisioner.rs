@@ -567,7 +567,12 @@ impl Hosted {
                 health: std::time::Duration::from_secs(3),
                 quiesce: std::time::Duration::from_millis(200),
                 cleanup: std::time::Duration::from_secs(1),
-                terminal: std::time::Duration::from_secs(2),
+                // A held turn must outlive the two control-plane observations.
+                terminal: if liveness_watch {
+                    ganja_teammate_cloud::state::TERMINAL_RECONCILE_DEADLINE
+                } else {
+                    std::time::Duration::from_secs(2)
+                },
             },
         );
         let backend = Arc::new(cloud);
@@ -977,6 +982,116 @@ async fn a_stale_state_reply_is_dropped() {
         drop(clock);
         hosted.close().await;
     }
+}
+
+async fn watched_turn() -> Hosted {
+    let hosted = Hosted::with_watch(
+        std::time::Duration::from_secs(5),
+        None,
+        Arc::new(HeldProvider),
+        Default::default(),
+        true,
+    )
+    .await;
+    hosted.start().await;
+    hosted
+        .wait_for("held turn", || hosted.phase() == ganja_teammate_cloud::state::Phase::Turning)
+        .await;
+    hosted
+}
+
+async fn advance_two_watch_reads(hosted: &Hosted) {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let reads = || {
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::State).count()
+    };
+    let before = reads();
+    for _ in 0..61 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        if reads() >= before + 2 {
+            return;
+        }
+    }
+    panic!("watch did not read twice: {}", hosted.boundary_diagnostics());
+}
+
+#[tokio::test]
+async fn a_crash_during_a_turn_ends_the_turn_and_keeps_recovery_required() {
+    use ganja_teammate_cloud::state::Phase;
+    let hosted = watched_turn().await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    let clock = ManualClock::pause();
+    hosted.provisioner.crash(&worker);
+    advance_two_watch_reads(&hosted).await;
+    hosted
+        .wait_for("crash and interrupted turn", || {
+            hosted.mail_containing("worker crashed") == 1
+                && hosted.mail_containing("outcome unknown") == 1
+        })
+        .await;
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    assert_eq!(hosted.idle_count(), 0);
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    hosted.provisioner.owner_recover(&worker);
+    assert!(control.resume_for_inspection().await.is_err());
+    assert_eq!(hosted.phase(), Phase::Suspended);
+    assert_eq!(hosted.mail_containing("outcome unknown"), 1);
+    drop(clock);
+    hosted.close().await;
+}
+
+async fn assert_watch_retires_gone_turn(confirm: bool) {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let (delivery, _capture) = ganja_testkit::LogCapture::install(tracing::Level::DEBUG);
+    let hosted = watched_turn().await;
+    let writes = || {
+        delivery
+            .logged()
+            .lines()
+            .filter(|line| {
+                line.contains("cloud delivery admitted") && line.contains("kind=\"write\"")
+            })
+            .count()
+    };
+    let before_writes = writes();
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = confirm.then(|| control.request_shutdown().expect("confirmed"));
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    let clock = ManualClock::pause();
+    hosted.provisioner.kill(&worker).await.expect("outside deletion");
+    let requests = hosted.server.requests().len();
+    advance_two_watch_reads(&hosted).await;
+    hosted.wait_for("gone notification", || hosted.mail_containing("worker is gone") == 1).await;
+    assert_eq!(hosted.mail_containing("outcome unknown"), 0);
+    assert_eq!(hosted.idle_count(), 0);
+    let before = hosted.provisioner.calls().len();
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.retired.len(), 1);
+    assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
+    assert_eq!(
+        hosted.provisioner.calls()[before..].iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+        [ProvisionOperation::Kill, ProvisionOperation::State]
+    );
+    assert_eq!(hosted.server.requests().len(), requests);
+    assert_eq!(writes() - before_writes, 1, "only the gone notice was submitted");
+    if let Some(id) = request {
+        assert_eq!(hosted.mail_containing(&id), 0);
+    }
+    drop(clock);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_worker_observed_gone_ends_the_member_like_an_inspection_does() {
+    assert_watch_retires_gone_turn(false).await;
+}
+
+#[tokio::test]
+async fn a_worker_found_gone_during_confirmed_shutdown_exits_without_approval() {
+    assert_watch_retires_gone_turn(true).await;
 }
 
 #[tokio::test]
