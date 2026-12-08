@@ -389,6 +389,8 @@ pub struct CloudMember {
     #[cfg(test)]
     outbound_at_exit: Mutex<Option<oneshot::Sender<u64>>>,
     #[cfg(test)]
+    pruned_barrier: Mutex<Option<(String, Arc<tokio::sync::Barrier>)>>,
+    #[cfg(test)]
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     finish_barrier: Mutex<Option<(bool, Arc<tokio::sync::Barrier>)>>,
@@ -497,6 +499,8 @@ impl CloudMember {
             final_observed: AtomicBool::new(false),
             #[cfg(test)]
             outbound_at_exit: Mutex::new(None),
+            #[cfg(test)]
+            pruned_barrier: Mutex::new(None),
             #[cfg(test)]
             seal_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1717,6 +1721,18 @@ impl CloudMember {
                         Some(Value::Prune(Ok(_)))
                     ) {
                         break 'snapshots;
+                    }
+                    #[cfg(test)]
+                    {
+                        let barrier = self
+                            .pruned_barrier
+                            .lock()
+                            .expect("prune barrier")
+                            .take_if(|(text, _)| *text == message.text);
+                        if let Some((_, barrier)) = barrier {
+                            barrier.wait().await;
+                            barrier.wait().await;
+                        }
                     }
                     if !self.active() {
                         return;

@@ -167,6 +167,44 @@ impl Running {
     }
 }
 
+#[tokio::test]
+async fn shutdown_confirmed_after_pruning_the_next_message_sends_no_second_prompt() {
+    let running =
+        Running::new(vec![ganja_testkit::says("first reply"), ganja_testkit::says("second reply")])
+            .await;
+    let member = &running.fixture.member;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.pruned_barrier.lock().expect("prune barrier") =
+        Some(("second task".into(), barrier.clone()));
+    for text in ["first task", "second task"] {
+        mailbox::write(
+            &member.spec.inbox(),
+            MailboxMessage::new("team-lead", text, record::now_iso8601()),
+        )
+        .expect("queue turn");
+    }
+    let task = tokio::spawn(member.clone().run());
+    timeout(Duration::from_secs(5), barrier.wait()).await.expect("second prune acknowledged");
+    assert!(mailbox::read(&member.spec.inbox()).expect("member inbox").valid.is_empty());
+    let request = CloudControl(member.clone()).request_shutdown().expect("owner shutdown");
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), task).await.expect("inbox returned").expect("inbox task");
+    let transcript =
+        running.storage.load_transcript(&running.engine.session_id()).expect("transcript");
+    assert_eq!(transcript.iter().filter(|message| message.role == Role::User).count(), 1);
+    assert_eq!(member.phase(), Phase::Gone);
+    let mail = running.mail().await;
+    let approvals: Vec<_> = mail
+        .iter()
+        .filter_map(|row| match row.frame() {
+            Some(Frame::ShutdownApproved(approved)) => Some(approved.request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals, [request]);
+    running.close().await;
+}
+
 async fn assert_result_order(published: bool, gap: bool) {
     let running = Running::new(vec![ganja_testkit::says("worker response")]).await;
     let member = &running.fixture.member;
