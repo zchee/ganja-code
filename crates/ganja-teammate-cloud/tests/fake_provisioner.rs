@@ -979,7 +979,7 @@ async fn a_stale_state_reply_is_dropped() {
         assert_eq!(control.phase(), Phase::Idle);
         let prompt =
             hosted.server.hold_next(&format!("/session/{}/prompt_async", hosted.session.as_str()));
-        let clock = ManualClock::pause();
+        let mut clock = Some(ManualClock::pause());
         let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
         hosted.provisioner.owner_recover(&worker);
         for second in [false, true] {
@@ -989,9 +989,12 @@ async fn a_stale_state_reply_is_dropped() {
             if second {
                 if begin_prompt {
                     hosted.provisioner.resume(&worker).await.expect("worker running again");
+                    // A native inbox read can finish after a manual clock advance and only
+                    // then arm the next poll. Let the poll run while the state reply is held.
+                    drop(clock.take());
                     hosted.send("next turn");
-                    tokio::time::advance(Duration::from_secs(1)).await;
                     hosted.wait_for("prompt admitted after sample", || hosted.prompts() == 2).await;
+                    assert!(Arc::strong_count(&release) > 1, "state reply is still held");
                     assert_eq!(hosted.phase(), Phase::Prompting);
                 } else {
                     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name)
