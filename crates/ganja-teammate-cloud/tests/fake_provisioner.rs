@@ -929,6 +929,57 @@ async fn watch_reads_reach_only_the_control_plane() {
 }
 
 #[tokio::test]
+async fn a_stale_state_reply_is_dropped() {
+    use std::time::Duration;
+
+    use ganja_teammate_cloud::state::Phase;
+
+    for begin_prompt in [false, true] {
+        let (provider, _) =
+            ganja_testkit::ScriptedProvider::new(vec![ganja_testkit::says("answer")]);
+        let hosted =
+            Hosted::with_watch(Duration::from_secs(5), None, provider, Default::default(), true)
+                .await;
+        hosted.start().await;
+        hosted.wait_suspended(1).await;
+        let control =
+            ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+        control.resume_for_inspection().await.expect("resume idle worker");
+        assert_eq!(control.phase(), Phase::Idle);
+        let prompt =
+            hosted.server.hold_next(&format!("/session/{}/prompt_async", hosted.session.as_str()));
+        let clock = ManualClock::pause();
+        let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
+        hosted.provisioner.owner_recover(&worker);
+        for second in [false, true] {
+            let (sampled, release) = hosted.provisioner.hold_next_state_sample();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            sampled.notified().await;
+            if second {
+                if begin_prompt {
+                    hosted.provisioner.resume(&worker).await.expect("worker running again");
+                    hosted.send("next turn");
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    hosted.wait_for("prompt admitted after sample", || hosted.prompts() == 2).await;
+                    assert_eq!(hosted.phase(), Phase::Prompting);
+                } else {
+                    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name)
+                        .expect("cloud control");
+                    control.report_external_revert().await;
+                }
+            }
+            release.notify_one();
+            hosted.wait_for("held state read returned", || Arc::strong_count(&release) == 1).await;
+        }
+        assert_eq!(hosted.phase(), if begin_prompt { Phase::Prompting } else { Phase::Suspended });
+        assert_eq!(hosted.mail_containing("worker suspended outside ganja"), 0);
+        prompt.notify_one();
+        drop(clock);
+        hosted.close().await;
+    }
+}
+
+#[tokio::test]
 async fn three_queued_turns_suspend_once_without_resuming_between_turns() {
     use ganja_testkit::provisioner::ProvisionOperation;
 
