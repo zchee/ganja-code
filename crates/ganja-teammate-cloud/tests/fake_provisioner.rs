@@ -1134,8 +1134,14 @@ async fn a_crash_during_a_turn_ends_the_turn_and_keeps_recovery_required() {
     assert_eq!(mail_count() - before, 2, "only the crash and interrupted-turn notices");
     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
     hosted.provisioner.owner_recover(&worker);
+    hosted.provisioner.resume(&worker).await.expect("owner restarted the worker");
+    let resumes = hosted.resumes();
     assert!(control.resume_for_inspection().await.is_err());
-    assert_eq!(hosted.phase(), Phase::Suspended);
+    assert_eq!(hosted.phase(), Phase::RecoveryRequired);
+    assert_eq!(hosted.resumes(), resumes, "inspection must report the observed crash first");
+    control.resume_for_inspection().await.expect("explicit recovery retry");
+    assert_eq!(hosted.phase(), Phase::Idle);
+    assert_eq!(hosted.resumes(), resumes + 1);
     assert_eq!(hosted.mail_containing("outcome unknown"), 1);
     drop(clock);
     hosted.close().await;
