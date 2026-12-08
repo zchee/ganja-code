@@ -2317,7 +2317,17 @@ async fn applying_a_row_during_a_stream_connect_sets_the_latch_once() {
     drop(clock);
     for n in 1..=2 {
         hosted.send("a warm request after the gap");
-        hosted.wait_idle(n).await;
+        // Gap recovery can also publish an interrupted idle for the old turn.
+        hosted.wait_for("warm turn completed and became idle", || {
+            use ganja_protocol::team::{Frame, IdleReason};
+
+            let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("lead inbox");
+            let available = mail.valid.iter().filter(|row| matches!(row.frame(),
+                Some(Frame::IdleNotification(idle)) if idle.idle_reason == Some(IdleReason::Available)
+            )).count();
+            available == n && mail.valid.iter().filter(|row| row.text == "warm reply").count() == n
+                && control.phase() == Phase::Idle
+        }).await;
         hosted
             .wait_for("uncertainty notice reached the lead inbox", || {
                 hosted.mail_containing("an earlier request may still wake") != 0
