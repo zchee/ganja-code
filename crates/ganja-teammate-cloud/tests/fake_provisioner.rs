@@ -2174,6 +2174,7 @@ async fn an_ambiguous_prompt_is_found_after_the_turn_floor_without_resending() {
 
 struct HeldFinish {
     text: String,
+    begin: Option<Arc<Notify>>,
     finish: Arc<Notify>,
 }
 
@@ -2198,7 +2199,14 @@ impl ganja_core::provider::Provider for HeldFinish {
             return Ok(futures::stream::iter(ganja_testkit::says("warm reply")).boxed());
         }
         let finish = Arc::clone(&self.finish);
-        let delta = futures::stream::iter([ProviderEvent::TextDelta(self.text.clone())]);
+        let begin = self.begin.clone();
+        let text = self.text.clone();
+        let delta = futures::stream::once(async move {
+            if let Some(begin) = begin {
+                begin.notified().await;
+            }
+            ProviderEvent::TextDelta(text)
+        });
         Ok(delta
             .chain(futures::stream::once(async move {
                 finish.notified().await;
@@ -2206,6 +2214,88 @@ impl ganja_core::provider::Provider for HeldFinish {
             }))
             .boxed())
     }
+}
+
+#[tokio::test]
+async fn applying_a_row_during_a_stream_connect_sets_the_latch_once() {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use ganja_teammate_cloud::state::Phase;
+
+    let begin = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let provider = Arc::new(HeldFinish {
+        text: "evicted delta ".repeat(512),
+        begin: Some(begin.clone()),
+        finish: finish.clone(),
+    });
+    let journal = ganja_serve::EventJournal::with_limits(
+        NonZeroUsize::new(512).unwrap(),
+        NonZeroUsize::new(4096).unwrap(),
+    );
+    let hosted = Hosted::with_watch(Duration::from_secs(5), None, provider, journal, true).await;
+    hosted.start().await;
+    hosted
+        .wait_for("initial stream connected and turn active", || hosted.phase() == Phase::Turning)
+        .await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    let clock = ManualClock::pause();
+    hosted.provisioner.owner_recover(&worker);
+    let (first, release_first) = hosted.provisioner.hold_next_state_sample();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    first.notified().await;
+    release_first.notify_one();
+    hosted.wait_for("first observation processed", || Arc::strong_count(&release_first) == 1).await;
+    let (second, release_second) = hosted.provisioner.hold_next_state_sample();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    second.notified().await;
+
+    let connections =
+        || hosted.server.requests().iter().filter(|request| request.path == "/event").count();
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    assert!(format!("{control:?}").contains("uncertain: false"), "{control:?}");
+    let previous = connections();
+    let reconnect = hosted.server.hold_next("/event");
+    hosted.provisioner.resume(&worker).await.expect("external resume");
+    begin.notify_one();
+    // Drive only reconnect backoff; the held watch reply must not time out.
+    for _ in 0..80 {
+        if connections() > previous {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    hosted.wait_for("reconnect reached the router", || connections() > previous).await;
+    release_second.notify_one();
+    hosted
+        .wait_for("watch interrupted the stream", || {
+            hosted.phase() == Phase::Suspended && hosted.mail_containing("outcome unknown") == 1
+        })
+        .await;
+    assert!(format!("{control:?}").contains("uncertain: true"), "{control:?}");
+    reconnect.notify_one();
+    finish.notify_one();
+    drop(clock);
+    for n in 1..=2 {
+        hosted.send("a warm request after the gap");
+        hosted.wait_idle(n).await;
+        hosted
+            .wait_for("uncertainty notice reached the lead inbox", || {
+                hosted.mail_containing("an earlier request may still wake") != 0
+            })
+            .await;
+        assert_eq!(hosted.mail_containing("an earlier request may still wake"), 1);
+        assert_eq!(hosted.suspends(), 0);
+    }
+    // Approval follows both turns on the ordered outbound queue.
+    let id = control.request_shutdown().expect("confirmed shutdown");
+    hosted
+        .wait_for("shutdown approval reached the lead inbox", || hosted.mail_containing(&id) == 1)
+        .await;
+    assert_eq!(hosted.mail_containing("an earlier request may still wake"), 1);
+    hosted.close().await;
 }
 
 #[tokio::test]
@@ -2219,7 +2309,8 @@ async fn a_finish_after_a_gap_recovers_the_assistant_already_found_by_resync() {
     // A delta too large to enter the journal forces a gap while the assistant is still open.
     let text = "recover the exact assistant ".repeat(512);
     let finish = Arc::new(Notify::new());
-    let provider = Arc::new(HeldFinish { text: text.clone(), finish: Arc::clone(&finish) });
+    let provider =
+        Arc::new(HeldFinish { text: text.clone(), begin: None, finish: Arc::clone(&finish) });
     let hosted =
         Hosted::with_provider(std::time::Duration::from_secs(5), None, provider, journal).await;
     hosted.server.count_message_records();
