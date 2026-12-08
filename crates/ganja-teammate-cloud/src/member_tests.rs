@@ -1038,6 +1038,30 @@ async fn a_claim_closes_admission_before_the_phase_is_visible() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_advisory_sampled_before_retirement_cannot_publish_afterwards() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    let state = fixture.provisioner.state(&fixture.worker).await.expect("worker state");
+    let observation = WatchObservation::contradiction(member.phase(), state).expect("advisory");
+    assert_eq!(observation, WatchObservation::AdvisoryRunning);
+
+    let sequence = member.outbound.last_sequence();
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    CloudControl(Arc::clone(member)).retire().await.expect("retire the worker");
+    assert_eq!(at_exit.await.expect("exit was announced"), sequence);
+    let retired_epoch = member.phase_epoch();
+    let recent = member.recent();
+    let mut advised = None;
+    member.claim_observation(epoch, observation, &mut advised).await;
+    assert_eq!(advised, None);
+    assert_eq!(member.phase(), Phase::Gone);
+    assert_eq!(member.phase_epoch(), retired_epoch);
+    assert_eq!(member.recent(), recent);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_running_report_for_a_suspended_worker_is_advisory() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
@@ -1133,7 +1157,11 @@ async fn the_first_watch_read_is_delayed_but_not_beyond_one_interval() {
     let member = &fixture.member;
     let provisioner = &fixture.provisioner;
     let start = Instant::now();
-    let task = tokio::spawn(Arc::clone(member).watch());
+    let mut watch = Box::pin(Arc::clone(member).watch());
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert_eq!(Instant::now(), start);
+    assert!(!provisioner.calls.lock().expect("calls").contains(&"state"));
+    let task = tokio::spawn(watch);
     while !provisioner.calls.lock().expect("calls").contains(&"state") {
         provisioner.called.notified().await;
     }
