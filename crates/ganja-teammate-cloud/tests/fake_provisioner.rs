@@ -1090,6 +1090,32 @@ async fn a_worker_observed_gone_ends_the_member_like_an_inspection_does() {
 }
 
 #[tokio::test]
+async fn a_crash_that_interrupts_a_held_turn_allows_confirmed_shutdown_to_finish() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = watched_turn().await;
+    let clock = ManualClock::pause();
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("confirmed shutdown");
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+    hosted.provisioner.crash(&worker);
+    advance_two_watch_reads(&hosted).await;
+    hosted.wait_for("graceful shutdown approval", || hosted.mail_containing(&request) == 1).await;
+    assert_eq!(hosted.mail_containing("outcome unknown"), 1);
+    assert_eq!(hosted.mail_containing("worker crashed"), 1);
+    let pass =
+        ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry)).poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.retired.len(), 1);
+    assert_eq!(
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
+        1
+    );
+    drop(clock);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_worker_found_gone_during_confirmed_shutdown_exits_without_approval() {
     assert_watch_retires_gone_turn(true).await;
 }
