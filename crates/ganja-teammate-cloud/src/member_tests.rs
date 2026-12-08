@@ -1051,8 +1051,26 @@ async fn assert_fresh_pair_required(interruption: StreakInterruption) {
     let provisioner = &fixture.provisioner;
     provisioner.owner_recover(&fixture.worker);
     let watch = tokio::spawn(Arc::clone(member).watch());
-    tokio::task::yield_now().await;
-    advance_watch_interval().await;
+    // The first tick is staggered. Wait on actual reads, not multiples of a
+    // period measured from test startup: a timeout can cross another tick.
+    let wait_for_reads = async |count: usize| {
+        timeout(WATCH_INTERVAL * 2, async {
+            while provisioner
+                .calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .filter(|&&op| op == "state")
+                .count()
+                < count
+            {
+                provisioner.called.notified().await;
+            }
+        })
+        .await
+        .expect("watch state read");
+    };
+    wait_for_reads(1).await;
     assert_eq!(member.phase(), Phase::Idle);
     let mut transition = None;
     match interruption {
@@ -1073,19 +1091,15 @@ async fn assert_fresh_pair_required(interruption: StreakInterruption) {
             member.set_phase(Phase::Idle);
         }
     }
-    advance_watch_interval().await;
-    if matches!(interruption, StreakInterruption::Timeout) {
-        tokio::time::advance(WATCH_READ_BUDGET).await;
-        tokio::task::yield_now().await;
-    }
+    wait_for_reads(2).await;
     drop(transition);
     assert_eq!(member.phase(), Phase::Idle);
     provisioner.owner_recover(&fixture.worker);
+    wait_for_reads(3).await;
     if !matches!(interruption, StreakInterruption::NewEpoch) {
-        advance_watch_interval().await;
         assert_eq!(member.phase(), Phase::Idle, "one fresh sample is insufficient");
+        wait_for_reads(4).await;
     }
-    advance_watch_interval().await;
     assert_eq!(member.phase(), Phase::Suspended);
     member.lent.cancel.cancel();
     watch.await.expect("watch stopped");
