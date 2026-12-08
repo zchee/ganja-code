@@ -468,6 +468,30 @@ fn a_short_action_window_follows_selection_and_maps_the_drawn_row() {
 }
 
 #[test]
+fn a_clipped_target_prevents_retirement_and_reporting_an_external_revert() {
+    let name = "w".repeat(64);
+    for (index, action) in [(3, CloudAction::Retire), (4, CloudAction::ReportRevert)] {
+        let area = Rect::new(0, 0, 68, 20);
+        let mut dialog = Team::new(vec![row(&name, MemberBackend::Cloud, &[])], Vec::new());
+        dialog.submit();
+        dialog.move_selection(index);
+        assert_eq!(dialog.submit(), None);
+        dialog.move_selection(1);
+        let layout = dialog.visible_layout(area, &Theme::default());
+        let width = usize::from(layout.popup.width - 2);
+        assert!(name.width() > width);
+        assert!(super::MARKER.width() + action.label().width() <= width);
+        let screen = rendered(&dialog, area);
+        for line in action.confirmation() {
+            assert!(screen.contains(line), "{screen}");
+        }
+        assert!(!layout.rows.iter().any(|row| row.option == Some(1)), "{screen}");
+        dialog.clamp_selection(area);
+        assert_eq!(dialog.submit(), None, "Enter cannot dispatch {action:?}");
+    }
+}
+
+#[test]
 fn short_confirmations_keep_the_target_visible_before_offering_consent() {
     for action in [CloudAction::Retire, CloudAction::ReportRevert] {
         for notice in [false, true] {
