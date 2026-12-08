@@ -2258,6 +2258,37 @@ async fn a_held_receipt_cannot_force_quiesce_before_its_full_observation_period(
 }
 
 #[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_remains_visible_to_later_waiters() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    for _ in 0..2 {
+        timeout(Duration::from_millis(1), member.confirmed_shutdown())
+            .await
+            .expect("the confirmation survives an earlier waiter");
+    }
+}
+
+#[tokio::test]
+async fn confirmed_shutdown_interrupts_quiescence_waiting_for_the_transition_lock() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let transition = member.transition.lock().await;
+    let mut quiesce = std::pin::pin!(member.quiesce_current());
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(quiesce.as_mut()).is_ready(), "lock is still held");
+    drop(transition);
+    member.run_inbox().await;
+    assert_eq!(fixture.suspends(), 0);
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead mail");
+    assert_eq!(mail.valid.len(), 1, "only shutdown approval, not a deferred suspend");
+    assert!(
+        matches!(mail.valid[0].frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn confirmed_shutdown_interrupts_both_pre_suspend_waits() {
     for hold_stream in [true, false] {
         let fixture = Fixture::new().await;
@@ -2288,6 +2319,7 @@ async fn confirmed_shutdown_interrupts_both_pre_suspend_waits() {
         tokio::time::resume();
         member.run_inbox().await;
         let mail = mailbox::read(&member.lent.lead_inbox).expect("lead mail");
+        assert_eq!(mail.valid.len(), 1, "only the approval is expected; hold_stream={hold_stream}");
         assert!(!mail.valid.iter().any(|row| row.text.contains("suspend deferred")));
         assert!(mail.valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)));
         tokio::time::pause();
