@@ -919,6 +919,77 @@ async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_rea
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_claim_closes_admission_before_the_phase_is_visible() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let admitted = member.gate.admit(Door::Rest).expect("admitted before suspension");
+    let observer = tokio::spawn({
+        let member = Arc::clone(member);
+        async move {
+            while member.phase() != Phase::Suspended {
+                tokio::task::yield_now().await;
+            }
+            assert!(member.gate.admit(Door::Rest).is_none());
+        }
+    });
+    member.claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None).await;
+    observer.await.expect("phase observer");
+    assert_eq!(member.gate.state().rest, 1);
+    admitted.finish(AttemptOutcome::Serve);
+    assert_eq!(member.gate.state().rest, 0);
+    assert!(!member.gate.state().uncertain);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_report_for_a_suspended_worker_is_advisory() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    let generation = member.phase.lock().expect("phase").history.generation;
+    let before = member.outbound.last_sequence();
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    for _ in 0..4 {
+        advance_watch_interval().await;
+    }
+    assert_eq!(member.phase(), Phase::Suspended);
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation);
+    assert_eq!(member.outbound.last_sequence(), before + 1);
+    assert_eq!(member.recent().iter().filter(|line| line.contains("reported running")).count(), 1);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), 0);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticks_missed_while_the_runtime_was_busy_are_not_replayed() {
+    let fixture = Fixture::new().await;
+    let watch = tokio::spawn(Arc::clone(&fixture.member).watch());
+    tokio::task::yield_now().await;
+    tokio::time::advance(WATCH_INTERVAL * 5).await;
+    tokio::task::yield_now().await;
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume", "state"]);
+    advance_watch_interval().await;
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume", "state", "state"]);
+    fixture.member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watch_stops_with_the_member() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    member.terminal_failure(Phase::Gone, "worker is gone").await;
+    let stopped = Instant::now();
+    watch.await.expect("watch stopped");
+    assert_eq!(Instant::now(), stopped, "did not wait for the next tick");
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_disabled_watch_makes_no_state_call() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
