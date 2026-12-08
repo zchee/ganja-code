@@ -1051,6 +1051,13 @@ async fn an_advisory_held_past_a_retire_or_resume_is_not_published() {
             if second {
                 if retire {
                     control.retire().await.expect("retire during held watch read");
+                    // The reply is still held: retirement, not its delivery, ends the watch.
+                    hosted
+                        .wait_for("retirement drops the held state read", || {
+                            Arc::strong_count(&release) == 1
+                        })
+                        .await;
+                    hosted.registry.shutdown().await; // Joins the registered watch and inbox tasks.
                 } else {
                     hosted.provisioner.owner_recover(&worker);
                     control.resume_for_inspection().await.expect("resume during held watch read");
