@@ -15,8 +15,8 @@ use ganja_teammate_cloud::provisioner::substrate::identity::AteapiIdentity;
 use ganja_teammate_cloud::provisioner::substrate::settings::Settings;
 use ganja_teammate_cloud::provisioner::substrate::tunnel::{Tunnel, TunnelIo};
 use ganja_teammate_cloud::provisioner::{
-    Author, Bootstrap, ProvisionError, ProvisionErrorKind, Provisioner, SuspendOutcome, WorkerSpec,
-    WorkerState,
+    Author, Bootstrap, ProvisionError, ProvisionErrorKind, Provisioner, Resumed, SuspendOutcome,
+    Worker, WorkerSpec, WorkerState,
 };
 use secrecy::SecretString;
 use tokio::net::TcpListener;
@@ -980,7 +980,42 @@ struct AllocatedMember {
     exits: tokio::sync::mpsc::UnboundedReceiver<ganja_core::teammate::Exited>,
 }
 
-async fn allocate_member(provisioner: SubstrateProvisioner) -> AllocatedMember {
+#[derive(Debug)]
+struct ObservedReads {
+    inner: SubstrateProvisioner,
+    completed: tokio::sync::mpsc::UnboundedSender<Result<WorkerState, ProvisionError>>,
+}
+
+#[async_trait]
+impl Provisioner for ObservedReads {
+    async fn spawn(&self, spec: &WorkerSpec) -> Result<Worker, ProvisionError> {
+        self.inner.spawn(spec).await
+    }
+
+    async fn resume(&self, worker: &Worker) -> Result<Resumed, ProvisionError> {
+        self.inner.resume(worker).await
+    }
+
+    async fn suspend(&self, worker: &Worker) -> Result<SuspendOutcome, ProvisionError> {
+        self.inner.suspend(worker).await
+    }
+
+    async fn state(&self, worker: &Worker) -> Result<WorkerState, ProvisionError> {
+        let result = self.inner.state(worker).await;
+        self.completed.send(result.clone()).expect("state observer");
+        result
+    }
+
+    async fn kill(&self, worker: &Worker) -> Result<(), ProvisionError> {
+        self.inner.kill(worker).await
+    }
+
+    fn describe(&self, worker: &Worker) -> String {
+        self.inner.describe(worker)
+    }
+}
+
+async fn allocate_member(provisioner: impl Provisioner + 'static) -> AllocatedMember {
     use ganja_core::config::{CloudBootstrap, CloudConfig};
     use ganja_core::teammate::{Lent, SpawnSpec, TeammateBackend, TeammateRegistry};
     use ganja_team::{TeamName, TeamsRoot};
@@ -1051,7 +1086,8 @@ async fn two_actor_reads_without_an_id_end_nothing() {
     let _clock = super::inhibit_clock_auto_advance().await;
     for empty_id in [false, true] {
         let (_kube, stub, provisioner) = fixture().await;
-        let mut allocated = allocate_member(provisioner).await;
+        let (completed, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let mut allocated = allocate_member(ObservedReads { inner: provisioner, completed }).await;
         allocated.control.report_external_revert().await;
         assert_eq!(allocated.control.phase(), Phase::Suspended);
         let (before, saved) = {
@@ -1062,15 +1098,14 @@ async fn two_actor_reads_without_an_id_end_nothing() {
         };
         let tasks = Arc::clone(&allocated.member).start();
         tokio::task::yield_now().await;
-        // Reaching the third read proves both earlier replies finished processing.
-        for tick in 1..=3 {
+        // Keep the clock still until the client has classified each reply.
+        for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(30)).await;
-            super::watchdog("watch reaches actor lookup", async {
-                while stub.state.lock().expect("control lock").calls.len() < before + tick {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
+            let error = super::watchdog("watch receives actor lookup", results.recv())
+                .await
+                .expect("watch result")
+                .expect_err("unidentified actor");
+            assert_ne!(error.kind, ProvisionErrorKind::Gone);
         }
         assert!(allocated.member.alive());
         assert_eq!(allocated.control.phase(), Phase::Suspended);
