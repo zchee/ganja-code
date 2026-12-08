@@ -1141,6 +1141,31 @@ async fn a_consistent_suspended_sample_preserves_the_epoch_and_uncertainty_latch
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiesce_resume_and_cleanup_during_a_held_read_are_unaffected() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let hold = Arc::new(Notify::new());
+    fixture.provisioner.holds.lock().expect("holds").insert("state", Arc::clone(&hold));
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    advance_watch_interval().await;
+    assert!(Arc::strong_count(&hold) > 1);
+    member.quiesce_current().await;
+    assert_eq!(member.phase(), Phase::Suspended);
+    member.resume().await.1.expect("resume while watch is reading");
+    assert_eq!(member.phase(), Phase::Idle);
+    assert!(Arc::strong_count(&hold) > 1, "watch has not returned");
+    Spawned::kill(member.as_ref()).await;
+    watch.await.expect("watch joined");
+    assert_eq!(member.phase(), Phase::Gone);
+    assert_eq!(Arc::strong_count(&hold), 1);
+    assert_eq!(
+        &*fixture.provisioner.calls.lock().expect("calls"),
+        &["resume", "state", "suspend", "resume", "kill", "state"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_disabled_watch_makes_no_state_call() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
