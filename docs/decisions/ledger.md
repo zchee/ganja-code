@@ -1498,3 +1498,60 @@ before it polls the event stream or attempts to reconnect; the reply's bound is
 a fresh budget from the start of the reply, not the remainder of an outage.
 Lost history is reported, not rebuilt; no server, client-library or protocol
 change is made.
+
+## D601 — a hosted shutdown requires visible confirmation (2026-12-08)
+
+Crates: ganja-core, ganja-teammate-cloud, ganja-tui
+Amends: D585 (unconfirmed shutdown routes and clipped consequences), D594 (inbox shutdown rows)
+
+The person confirms a hosted shutdown in the product. `CloudControl::request_shutdown`
+records a sticky request and wakes the inbox loop; a shutdown row in the inbox
+is pruned without starting shutdown. Model postboxes refuse hosted shutdown
+delivery, and `Teammates::ask_shutdown` directs the person to confirmation.
+A reply shaped like a reserved protocol frame gets a leading line, while other
+text remains unchanged. A hosted member is retired by an exit notice only when
+its allocation id matches; approval mail alone does not retire it.
+
+A confirmed shutdown interrupts mailbox waits and waits before suspension; it
+does not interrupt an active turn or an already-issued suspend. Retire remains
+available. Only the inbox path completing graceful shutdown sends approval;
+teardown, a crash during resume, or a winning Retire does not. A turn or suspend
+whose admission races confirmation can still start. Once the inbox observes the
+request, it starts neither another turn nor a suspend.
+
+The in-memory owner control was chosen over trusting a sender name or a
+model-reachable confirmation flag. Allocation identity prevents a stale exit
+from retiring a reused name. This does not prevent another process running as
+the same user from forging lifecycle mail in the lead inbox. If deletion cannot
+be confirmed, the member still ends and mails the owner to act on the named
+worker; the product offers no retry through Retire after that exit.
+
+## D602 — a hosted member can notice a worker that stopped on its own (2026-12-08)
+
+Crates: ganja-core, ganja-teammate-cloud
+Amends: D577 (a worker found crashed or gone)
+
+`CloudConfig::liveness_watch` is an opt-in boolean, default off. When enabled,
+`CloudMember::watch` reads the control plane at most once per member per 30-second
+interval, with a staggered start, a 10-second read timeout and skipped missed
+ticks. Two matching contradictions at the same phase and epoch are needed;
+errors, timeouts and non-contradictions reset the streak. State reads hold no
+lifecycle lock. `CloudMember::claim_observation` tries the transition lock and
+checks the epoch under the phase lock; it closes admission and updates the phase
+under that lock before the stream barrier. A stale or contended claim is dropped.
+
+In idle, prompting or turning, confirmed suspension closes admission and
+invalidates history; a confirmed crash holds the stream and requires owner
+recovery. For a recorded suspension, running or crashed produces one advisory
+per epoch without reopening admission or changing history. A confirmed gone
+worker marks the member not alive and sends its allocation-specific exit.
+Recovery-required stays so for observations other than gone. A member no longer
+alive refuses owner actions other than Retire. If gone wins during a confirmed
+shutdown, cleanup sends no approval.
+
+The Substrate provisioner `state` treats absent metadata or an empty actor id
+as an error, not as gone; not-found or a different nonempty id means gone.
+The unlocked read avoids holding owner actions behind the control plane, and
+opt-in avoids treating two observations as proof of freshness. A shared
+scheduler and default-on polling were not chosen. These checks do not establish
+behavior on a live cluster or the sustainable member count for a control plane.
