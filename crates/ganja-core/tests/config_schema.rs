@@ -362,6 +362,13 @@ branch_prefix = "workers"
     let config: Config = toml::from_str(document).expect("the complete cloud table decodes");
     assert!(!config.cloud.as_ref().expect("cloud settings").liveness_watch);
     assert_eq!(
+        schema
+            .pointer("/$defs/CloudConfig/properties/liveness_watch/default")
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "the schema must advertise polling as opt-in"
+    );
+    assert_eq!(
         config.cloud.as_ref().expect("cloud settings").no_reply_email,
         "worker@example.invalid"
     );
