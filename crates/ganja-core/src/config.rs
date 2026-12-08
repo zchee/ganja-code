@@ -1313,6 +1313,9 @@ impl Default for CompactThreshold {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CloudConfig {
+    /// Periodically check the control plane for workers that stopped outside ganja.
+    #[serde(default)]
+    pub liveness_watch: bool,
     /// Which provisioner reads its settings from the cloud configuration directory.
     pub provisioner: String,
     /// Basic-auth user sent to the worker; must match its GANJA_SERVER_USERNAME (default: ganja).

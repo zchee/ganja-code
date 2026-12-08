@@ -1337,6 +1337,7 @@ impl Fixture {
         provisioner.resume(&worker).await.expect("running worker");
         let runtime = Arc::new(Runtime {
             config: ganja_core::config::CloudConfig {
+                liveness_watch: false,
                 provisioner: "fake".to_owned(),
                 username: "ganja".to_owned(),
                 no_reply_email: "worker@example.invalid".to_owned(),

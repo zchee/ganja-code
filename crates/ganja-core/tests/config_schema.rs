@@ -360,6 +360,7 @@ reference = "main"
 branch_prefix = "workers"
 "#;
     let config: Config = toml::from_str(document).expect("the complete cloud table decodes");
+    assert!(!config.cloud.as_ref().expect("cloud settings").liveness_watch);
     assert_eq!(
         config.cloud.as_ref().expect("cloud settings").no_reply_email,
         "worker@example.invalid"

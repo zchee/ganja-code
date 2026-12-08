@@ -10500,6 +10500,7 @@ impl HostedApp {
         ));
         let cloud = ganja_teammate_cloud::CloudBackend::configured(
             ganja_core::config::CloudConfig {
+                liveness_watch: false,
                 provisioner: "fake".into(),
                 username: "ganja".into(),
                 no_reply_email: "fixture@example.invalid".into(),
