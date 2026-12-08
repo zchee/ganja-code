@@ -904,14 +904,20 @@ async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_rea
     fixture.provisioner.owner_recover(&fixture.worker);
     let member = &fixture.member;
     let before = member.outbound.last_sequence();
+    let generation = member.phase.lock().expect("phase").history.generation;
+    let invalidations = fixture.source.invalidations.load(Ordering::SeqCst);
     let tasks = Arc::clone(member).start();
     tokio::task::yield_now().await;
     advance_watch_interval().await;
     assert_eq!(member.phase(), Phase::Idle);
     assert_eq!(member.outbound.last_sequence(), before);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), invalidations);
     advance_watch_interval().await;
     assert_eq!(member.phase(), Phase::Suspended);
     assert_eq!(member.outbound.last_sequence(), before + 1);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation + 1);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), invalidations + 1);
     member.lent.cancel.cancel();
     for task in tasks {
         task.await.expect("member task");
@@ -1068,6 +1074,20 @@ async fn ticks_missed_while_the_runtime_was_busy_are_not_replayed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancellation_refuses_even_a_current_suspension_claim() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let phase = member.phase();
+    let epoch = member.phase_epoch();
+    let recent = member.recent();
+    member.lent.cancel.cancel();
+    member.claim_observation(epoch, WatchObservation::Suspended, &mut None).await;
+    assert_eq!(member.phase(), phase);
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.recent(), recent);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_watch_stops_with_the_member() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
@@ -1078,6 +1098,49 @@ async fn the_watch_stops_with_the_member() {
     watch.await.expect("watch stopped");
     assert_eq!(Instant::now(), stopped, "did not wait for the next tick");
     assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_watch_interrupts_its_tick_and_its_state_read() {
+    for during_read in [false, true] {
+        let fixture = Fixture::new().await;
+        let member = &fixture.member;
+        let provisioner = &fixture.provisioner;
+        let held = Arc::new(Notify::new());
+        if during_read {
+            provisioner.holds.lock().expect("holds").insert("state", Arc::clone(&held));
+        }
+        let mut watching = Box::pin(Arc::clone(member).watch());
+        assert!(futures::poll!(&mut watching).is_pending());
+        let task = tokio::spawn(watching);
+        if during_read {
+            advance_watch_interval().await;
+        }
+        let before = provisioner.calls.lock().expect("calls").clone();
+        assert_eq!(before.iter().filter(|&&op| op == "state").count(), usize::from(during_read));
+        let cancelled = Instant::now();
+        member.lent.cancel.cancel();
+        task.await.expect("watch stopped");
+        assert_eq!(Instant::now(), cancelled, "cancellation must not wait for a timer");
+        assert_eq!(Arc::strong_count(&held), 1, "no state read remains held");
+        assert_eq!(*provisioner.calls.lock().expect("calls"), before);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_watch_read_is_delayed_but_not_beyond_one_interval() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let provisioner = &fixture.provisioner;
+    let start = Instant::now();
+    let task = tokio::spawn(Arc::clone(member).watch());
+    while !provisioner.calls.lock().expect("calls").contains(&"state") {
+        provisioner.called.notified().await;
+    }
+    // Every randomized offset adds one millisecond, even when the hash remainder is zero.
+    assert!((Duration::from_millis(1)..=WATCH_INTERVAL).contains(&start.elapsed()));
+    member.lent.cancel.cancel();
+    task.await.expect("watch stopped");
 }
 
 #[derive(Clone, Copy)]
