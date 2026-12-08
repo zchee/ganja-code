@@ -27,6 +27,35 @@ use crate::state::{LaunchFailure, Phase};
 use crate::trace::TraceLog;
 use crate::transport::{ClientSource, EventSource};
 
+const WATCH_INTERVAL: Duration = Duration::from_secs(30);
+const WATCH_READ_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchObservation {
+    Suspended,
+    Crashed,
+    Gone,
+    AdvisoryRunning,
+    AdvisoryCrashed,
+}
+
+impl WatchObservation {
+    fn contradiction(phase: Phase, observed: WorkerState) -> Option<Self> {
+        match (phase, observed) {
+            (_, WorkerState::Gone) => Some(Self::Gone),
+            (Phase::Idle | Phase::Prompting | Phase::Turning, WorkerState::Suspended) => {
+                Some(Self::Suspended)
+            }
+            (Phase::Idle | Phase::Prompting | Phase::Turning, WorkerState::Crashed) => {
+                Some(Self::Crashed)
+            }
+            (Phase::Suspended, WorkerState::Running) => Some(Self::AdvisoryRunning),
+            (Phase::Suspended, WorkerState::Crashed) => Some(Self::AdvisoryCrashed),
+            _ => None,
+        }
+    }
+}
+
 type ControlKey = (usize, String);
 
 static CONTROLS: LazyLock<Mutex<BTreeMap<ControlKey, Weak<CloudMember>>>> =
@@ -173,7 +202,9 @@ impl CloudControl {
     /// or no remote work for a revert report.
     ///
     /// Let `H = 2 * launch + 2 * quiesce + cleanup + 4 * B`, where
-    /// `B` is the 250 ms event-barrier budget. Including preceding holders,
+    /// `B` is the 250 ms event-barrier budget. With liveness checks enabled,
+    /// add `2 * B` to `H` for a watch applying an observation. Its state read
+    /// runs outside the transition lock. Including preceding holders,
     /// inspection takes at most `H + 2 * launch + 4 * B`, retirement takes
     /// `H + cleanup + F`, and a revert report takes `H + B`. `F` is a shared
     /// 250 ms final-delivery observation outside the transition lock.
@@ -369,6 +400,7 @@ pub struct CloudMember {
     control_task: AsyncMutex<Option<JoinHandle<()>>>,
     shutdown_id: std::sync::OnceLock<String>,
     shutdown_wake: tokio::sync::Notify,
+    watch_exit: tokio::sync::Notify,
     phase: Mutex<PhaseVersion>,
     session: Mutex<Option<SessionId>>,
     recent: Mutex<VecDeque<String>>,
@@ -476,6 +508,7 @@ impl CloudMember {
             control_task: AsyncMutex::new(None),
             shutdown_id: std::sync::OnceLock::new(),
             shutdown_wake: tokio::sync::Notify::new(),
+            watch_exit: tokio::sync::Notify::new(),
             phase: Mutex::new(PhaseVersion {
                 phase: Phase::Creating,
                 epoch: PhaseEpoch(0),
@@ -1117,6 +1150,7 @@ impl CloudMember {
 
     fn announce_exit(&self) {
         if !self.exited.swap(true, Ordering::SeqCst) {
+            self.watch_exit.notify_one();
             #[cfg(test)]
             if let Some(witness) = self.outbound_at_exit.lock().expect("exit witness").take() {
                 let _ = witness.send(self.outbound.last_sequence());
@@ -1683,6 +1717,143 @@ impl CloudMember {
         }
     }
 
+    async fn watch(self: Arc<Self>) {
+        use std::hash::{BuildHasher as _, RandomState};
+
+        let offset = RandomState::new().hash_one(self.worker.handle.as_str())
+            % WATCH_INTERVAL.as_millis() as u64;
+        let mut ticks = tokio::time::interval_at(
+            Instant::now() + Duration::from_millis(offset + 1),
+            WATCH_INTERVAL,
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = None;
+        let mut advised = None;
+        while self.active() {
+            tokio::select! {
+                biased;
+                () = self.lent.cancel.cancelled() => return,
+                () = self.watch_exit.notified() => return,
+                _ = ticks.tick() => {},
+            }
+            let (phase, epoch) = {
+                let state = self.phase.lock().expect("member phase lock");
+                (state.phase, state.epoch)
+            };
+            if !matches!(
+                phase,
+                Phase::Idle
+                    | Phase::Prompting
+                    | Phase::Turning
+                    | Phase::Suspended
+                    | Phase::RecoveryRequired
+            ) {
+                previous = None;
+                continue;
+            }
+            let sample = tokio::select! {
+                biased;
+                () = self.lent.cancel.cancelled() => return,
+                () = self.watch_exit.notified() => return,
+                sample = timeout(WATCH_READ_BUDGET, self.runtime.provisioner.state(&self.worker)) => sample,
+            };
+            let Some(observation) = sample
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|state| WatchObservation::contradiction(phase, state))
+            else {
+                previous = None;
+                continue;
+            };
+            let key = (epoch, phase, observation);
+            if previous.replace(key) == Some(key) {
+                previous = None;
+                self.claim_observation(epoch, observation, &mut advised).await;
+            }
+        }
+    }
+
+    async fn claim_observation(
+        &self,
+        epoch: PhaseEpoch,
+        observation: WatchObservation,
+        advised: &mut Option<PhaseEpoch>,
+    ) {
+        let Ok(_transition) = self.transition.try_lock() else { return };
+        let (phase, message) = match observation {
+            WatchObservation::Suspended => {
+                (Phase::Suspended, "worker suspended outside ganja; history invalidated")
+            }
+            WatchObservation::Crashed => {
+                (Phase::RecoveryRequired, "worker crashed; owner recovery is required")
+            }
+            WatchObservation::Gone => (Phase::Gone, "worker is gone"),
+            WatchObservation::AdvisoryRunning => {
+                (Phase::Suspended, "suspended worker reported running; inspect before resuming")
+            }
+            WatchObservation::AdvisoryCrashed => {
+                (Phase::Suspended, "suspended worker reported crashed; inspect before resuming")
+            }
+        };
+        let retired = {
+            let mut state = self.phase.lock().expect("member phase lock");
+            if !self.active() || state.epoch != epoch {
+                return;
+            }
+            if matches!(
+                observation,
+                WatchObservation::AdvisoryRunning | WatchObservation::AdvisoryCrashed
+            ) {
+                if *advised != Some(epoch) {
+                    *advised = Some(epoch);
+                    self.remember(message.to_owned());
+                    self.enqueue_prepared(self.result_payload(message.to_owned()).prepare());
+                }
+                return;
+            }
+            self.close_observed_gate();
+            let retired = self.detach_terminal_marks(&mut state);
+            state.history.clear();
+            if observation == WatchObservation::Gone {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+            state.set(phase);
+            retired
+        };
+        drop(retired);
+        if let Some(events) = &self.events {
+            let barrier = async {
+                if observation == WatchObservation::Crashed {
+                    events.hold().await;
+                } else {
+                    events.invalidate().await;
+                }
+            };
+            if timeout(delivery::OBSERVATION, barrier).await.is_err() {
+                self.barrier_failed.store(true, Ordering::SeqCst);
+            }
+        }
+        self.observed_text.lock().expect("observed text lock").clear();
+        self.needs_resync.store(true, Ordering::SeqCst);
+        if observation == WatchObservation::Crashed {
+            self.observed_crash.store(true, Ordering::SeqCst);
+        }
+        self.remember(message.to_owned());
+        self.mail(message.to_owned()).await;
+        if observation == WatchObservation::Gone {
+            self.announce_exit();
+        }
+    }
+
+    fn close_observed_gate(&self) {
+        #[cfg(test)]
+        assert!(
+            matches!(self.phase.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "the phase must remain locked until admission is closed"
+        );
+        self.gate.close();
+    }
+
     async fn run(self: Arc<Self>) {
         self.run_inbox().await;
         if !self.lent.cancel.is_cancelled() {
@@ -1846,7 +2017,11 @@ impl Spawned for CloudMember {
     }
 
     fn start(self: Arc<Self>) -> Vec<JoinHandle<()>> {
-        vec![tokio::spawn(self.run())]
+        if self.runtime.config.liveness_watch {
+            vec![tokio::spawn(Arc::clone(&self).watch()), tokio::spawn(self.run())]
+        } else {
+            vec![tokio::spawn(self.run())]
+        }
     }
     fn alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
