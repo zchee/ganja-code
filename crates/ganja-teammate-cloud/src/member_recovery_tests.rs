@@ -205,6 +205,51 @@ async fn shutdown_confirmed_after_pruning_the_next_message_sends_no_second_promp
     running.close().await;
 }
 
+#[tokio::test]
+async fn the_idle_inbox_starts_cleanup_after_another_waiter_consumes_the_shutdown_wake() {
+    let running = Running::new(vec![ganja_testkit::says("reply")]).await;
+    let member = Arc::clone(&running.fixture.member);
+    let provisioner = &running.fixture.provisioner;
+    let release = Arc::new(Notify::new());
+    provisioner.holds.lock().expect("holds").insert("suspend", release.clone());
+    mailbox::write(
+        &member.spec.inbox(),
+        MailboxMessage::new("team-lead", "task", record::now_iso8601()),
+    )
+    .expect("queue turn");
+    let mut inbox = std::pin::pin!(member.run_inbox());
+    let suspending = async {
+        while !provisioner.calls.lock().expect("calls").contains(&"suspend") {
+            provisioner.called.notified().await;
+        }
+    };
+    tokio::select! {
+        () = &mut inbox => panic!("inbox returned before suspend"),
+        result = timeout(Duration::from_secs(5), suspending) => result.expect("suspend reached"),
+    }
+    tokio::time::pause();
+    let before = Instant::now();
+    let mut earlier = std::pin::pin!(member.confirmed_shutdown());
+    assert!(futures::poll!(earlier.as_mut()).is_pending());
+    let request = CloudControl(member.clone()).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(earlier.as_mut()).is_ready());
+    assert_eq!(member.shutdown_id.get(), Some(&request));
+    assert!(
+        futures::poll!(std::pin::pin!(member.shutdown_wake.notified())).is_pending(),
+        "no unconsumed wake"
+    );
+    release.notify_one();
+    // Finishing the suspend leads directly into the final idle wait.
+    let result = futures::poll!(inbox.as_mut());
+    assert!(member.lent.cancel.is_cancelled(), "cleanup must start without waiting for a poll");
+    assert_eq!(Instant::now(), before);
+    tokio::time::resume();
+    if result.is_pending() {
+        timeout(Duration::from_secs(5), inbox).await.expect("cleanup finished");
+    }
+    running.close().await;
+}
+
 async fn assert_result_order(published: bool, gap: bool) {
     let running = Running::new(vec![ganja_testkit::says("worker response")]).await;
     let member = &running.fixture.member;

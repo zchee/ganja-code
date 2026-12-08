@@ -834,17 +834,7 @@ fn a_delivered_entry_derives_the_identity_it_will_be_pruned_by() {
     );
 }
 
-/// **D541.** An exit retires under the `backendType` the roster already holds
-/// for that member, and the field the surface is rebuilt from is what says
-/// which: a `ganja` pane posts no CLI and comes back a
-/// [`Surface::Pane`] — `tmux`, the word its own record was written with and
-/// the word its own `shutdown_approved` would have carried — while an exit
-/// naming a CLI comes back exactly what it came back before that field became
-/// an [`Option`], the CLI's own name beside its pane.
-///
-/// Both rows in one pass, because the thing worth pinning is that they differ:
-/// one arm reporting the other's word would put a member on the roster under a
-/// surface it never ran on, and nothing downstream would notice.
+/// A failed team-file edit must not publish a retirement unless a live handle was removed.
 #[tokio::test]
 async fn an_unreadable_team_file_only_reports_removal_of_a_live_handle() {
     for exit_notice in [false, true] {
@@ -907,6 +897,17 @@ async fn an_unreadable_team_file_only_reports_removal_of_a_live_handle() {
     }
 }
 
+/// An exit retires under the `backendType` the roster already holds
+/// for that member, and the field the surface is rebuilt from is what says
+/// which: a `ganja` pane posts no CLI and comes back a
+/// [`Surface::Pane`] — `tmux`, the word its own record was written with and
+/// the word its own `shutdown_approved` would have carried — while an exit
+/// naming a CLI comes back exactly what it came back before that field became
+/// an [`Option`], the CLI's own name beside its pane.
+///
+/// Both rows in one pass, because the thing worth pinning is that they differ:
+/// one arm reporting the other's word would put a member on the roster under a
+/// surface it never ran on, and nothing downstream would notice.
 #[tokio::test]
 async fn an_exit_retires_under_the_backend_type_its_own_surface_records() {
     let home = tempfile::tempdir().expect("a temporary home");

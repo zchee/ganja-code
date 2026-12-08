@@ -2378,6 +2378,7 @@ async fn lead_teardown_does_not_approve_shutdown_of_a_held_turn() {
     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
     let request = control.request_shutdown().expect("shutdown admitted");
     hosted.registry.shutdown().await;
+    assert_eq!(hosted.mail_containing(&request), 0, "teardown did not enqueue an approval");
     assert_eq!(hosted.registry.take_exited().len(), 1);
     assert_eq!(
         hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
@@ -2406,6 +2407,7 @@ async fn a_crash_during_resume_does_not_approve_pending_shutdown() {
         .wait_for("terminal crash reported", || hosted.mail_containing("worker crashed") == 1)
         .await;
     let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    assert_eq!(hosted.mail_containing(&request), 0, "no approval before the lead prunes mail");
     let pass = lead.poll().await;
     assert_eq!(pass.exited.len(), 1);
     assert_eq!(hosted.mail_containing(&request), 0);
