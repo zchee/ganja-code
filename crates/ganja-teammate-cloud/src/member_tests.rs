@@ -973,15 +973,19 @@ async fn an_owner_action_completes_within_bwatch_of_its_own_bound() {
     let before = Instant::now();
     let control = CloudControl(Arc::clone(member));
     let mut action = control.admit(ControlAction::Retire).expect("retirement admitted");
+    let watch_deadline = before + 2 * delivery::OBSERVATION;
     let action_bound = member.runtime.deadlines.cleanup + delivery::OBSERVATION;
+    timeout_at(watch_deadline, claim)
+        .await
+        .expect("watch released the transition lock within its own budget")
+        .expect("claim joined");
     assert_eq!(
-        timeout(action_bound + 2 * delivery::OBSERVATION, action.wait())
+        timeout_at(watch_deadline + action_bound, action.wait())
             .await
             .expect("outcome within retirement and watch budgets"),
         ControlOutcome::Completed
     );
     assert!(before.elapsed() >= delivery::OBSERVATION, "retirement waited for the claim");
-    claim.await.expect("claim joined");
     assert_eq!(member.phase(), Phase::Gone);
 }
 
