@@ -989,6 +989,111 @@ async fn the_watch_stops_with_the_member() {
     assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
 }
 
+#[derive(Clone, Copy)]
+enum StreakInterruption {
+    Failure,
+    Timeout,
+    Transitioning,
+    Consistent,
+    BusyTransition,
+    NewEpoch,
+}
+
+async fn assert_fresh_pair_required(interruption: StreakInterruption) {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let provisioner = &fixture.provisioner;
+    provisioner.owner_recover(&fixture.worker);
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Idle);
+    let mut transition = None;
+    match interruption {
+        StreakInterruption::Failure => {
+            provisioner.failures.lock().expect("failures").insert("state", "read refused");
+        }
+        StreakInterruption::Timeout => {
+            provisioner.holds.lock().expect("holds").insert("state", Arc::new(Notify::new()));
+        }
+        StreakInterruption::Transitioning => {
+            *provisioner.state.lock().expect("state") = WorkerState::Transitioning;
+        }
+        StreakInterruption::Consistent => {
+            *provisioner.state.lock().expect("state") = WorkerState::Running;
+        }
+        StreakInterruption::BusyTransition => transition = Some(member.transition.lock().await),
+        StreakInterruption::NewEpoch => {
+            member.set_phase(Phase::Idle);
+        }
+    }
+    advance_watch_interval().await;
+    if matches!(interruption, StreakInterruption::Timeout) {
+        tokio::time::advance(WATCH_READ_BUDGET).await;
+        tokio::task::yield_now().await;
+    }
+    drop(transition);
+    assert_eq!(member.phase(), Phase::Idle);
+    provisioner.owner_recover(&fixture.worker);
+    if !matches!(interruption, StreakInterruption::NewEpoch) {
+        advance_watch_interval().await;
+        assert_eq!(member.phase(), Phase::Idle, "one fresh sample is insufficient");
+    }
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Suspended);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Failure).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_read_requires_two_fresh_observations() {
+    assert_fresh_pair_required(StreakInterruption::Timeout).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transitioning_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Transitioning).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consistent_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Consistent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_transition_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::BusyTransition).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_epoch_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::NewEpoch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consistent_suspended_sample_preserves_the_epoch_and_uncertainty_latch() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let gate_before = member.gate.state();
+    assert!(!gate_before.uncertain);
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    for _ in 0..3 {
+        advance_watch_interval().await;
+    }
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.gate.state(), gate_before);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_disabled_watch_makes_no_state_call() {
     let fixture = Fixture::new().await;
