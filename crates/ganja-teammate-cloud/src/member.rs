@@ -146,6 +146,8 @@ impl CloudControl {
     /// The owner can still retire the worker without waiting for the turn; if
     /// retirement wins, the member exits without approving this request.
     /// Refuses if another owner action is running or the member is already stopping.
+    /// A turn or suspend whose admission races confirmation may still start;
+    /// the inbox loop starts neither once it observes the request.
     pub fn request_shutdown(&self) -> Result<String, ControlAdmissionError> {
         let task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -1028,11 +1030,11 @@ impl CloudMember {
     }
 
     async fn cleanup(&self) {
-        self.cleanup_work().await;
+        self.cleanup_work(None).await;
         self.observe_final().await;
     }
 
-    async fn cleanup_work(&self) {
+    async fn cleanup_work(&self, shutdown_request: Option<&str>) {
         self.lent.cancel.cancel();
         {
             let mut task = self.control_task.lock().await;
@@ -1043,7 +1045,7 @@ impl CloudMember {
             *task = None;
         }
         let _transition = self.transition.lock().await;
-        self.cleanup_locked(self.shutdown_id.get().map(String::as_str)).await;
+        self.cleanup_locked(shutdown_request).await;
     }
 
     async fn cleanup_locked(&self, shutdown_request: Option<&str>) {
@@ -1753,8 +1755,11 @@ impl CloudMember {
                 () = tokio::time::sleep(runner::POLL) => {},
             }
         }
-        if self.shutdown_id.get().is_some() {
-            self.cleanup().await;
+        if self.active()
+            && let Some(request) = self.shutdown_id.get()
+        {
+            self.cleanup_work(Some(request)).await;
+            self.observe_final().await;
         }
     }
 }

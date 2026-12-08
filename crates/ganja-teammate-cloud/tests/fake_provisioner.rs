@@ -2371,6 +2371,48 @@ async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
 }
 
 #[tokio::test]
+async fn lead_teardown_does_not_approve_shutdown_of_a_held_turn() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("shutdown admitted");
+    hosted.registry.shutdown().await;
+    assert_eq!(hosted.registry.take_exited().len(), 1);
+    assert_eq!(
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
+        1
+    );
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release.notify_one();
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_crash_during_resume_does_not_approve_pending_shutdown() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker allocated");
+    let release = hosted.provisioner.hold_next(ProvisionOperation::Resume);
+    hosted.send("second turn");
+    hosted.wait_for("resume is held", || hosted.resumes() == 2).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("shutdown admitted");
+    hosted.provisioner.crash(&worker);
+    release.notify_one();
+    hosted
+        .wait_for("terminal crash reported", || hosted.mail_containing("worker crashed") == 1)
+        .await;
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(hosted.mail_containing(&request), 0);
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn retirement_can_overtake_shutdown_while_a_turn_is_held() {
     use ganja_testkit::provisioner::ProvisionOperation;
 
