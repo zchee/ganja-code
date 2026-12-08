@@ -2240,6 +2240,67 @@ async fn a_held_receipt_cannot_force_quiesce_before_its_full_observation_period(
     assert!(matches!(observation.await, Some(Value::Prune(Ok(_)))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_interrupts_both_pre_suspend_waits() {
+    for hold_stream in [true, false] {
+        let fixture = Fixture::new().await;
+        let member = &fixture.member;
+        let permit = if hold_stream {
+            *fixture.source.hold_release.lock().expect("hold release") =
+                Some(Arc::new(Notify::new()));
+            None
+        } else {
+            Some(member.gate.admit(Door::Rest).expect("REST open"))
+        };
+        let mut quiesce = std::pin::pin!(member.quiesce_current());
+        assert!(futures::poll!(quiesce.as_mut()).is_pending());
+        assert!(fixture.source.held.load(Ordering::SeqCst));
+        let before = Instant::now();
+        let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+        assert!(
+            futures::poll!(quiesce.as_mut()).is_ready(),
+            "shutdown must interrupt quiescence without a clock advance; hold_stream={hold_stream}"
+        );
+        assert_eq!(Instant::now(), before);
+        let state = member.gate.state();
+        assert!(!state.rest_open && !state.stream_open);
+        assert!(!fixture.provisioner.calls.lock().expect("calls").contains(&"suspend"));
+        if let Some(permit) = permit {
+            permit.finish(AttemptOutcome::Serve);
+        }
+        tokio::time::resume();
+        member.run_inbox().await;
+        let mail = mailbox::read(&member.lent.lead_inbox).expect("lead mail");
+        assert!(!mail.valid.iter().any(|row| row.text.contains("suspend deferred")));
+        assert!(mail.valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)));
+        tokio::time::pause();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_awaits_an_already_issued_suspend() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let release = Arc::new(Notify::new());
+    fixture.provisioner.holds.lock().expect("holds").insert("suspend", release.clone());
+    let mut quiesce = std::pin::pin!(member.quiesce_current());
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    assert!(fixture.provisioner.calls.lock().expect("calls").contains(&"suspend"));
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    release.notify_one();
+    quiesce.await;
+    assert_eq!(fixture.suspends(), 1);
+    let calls_before = fixture.provisioner.calls.lock().expect("calls").len();
+    tokio::time::resume();
+    member.run_inbox().await;
+    assert_eq!(
+        &fixture.provisioner.calls.lock().expect("calls")[calls_before..],
+        &["kill", "state"]
+    );
+    assert!(mailbox::read(&member.lent.lead_inbox).expect("lead mail").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)));
+}
+
 #[tokio::test]
 async fn a_healthy_stream_is_actively_ended_before_suspend() {
     let fixture = Fixture::new().await;

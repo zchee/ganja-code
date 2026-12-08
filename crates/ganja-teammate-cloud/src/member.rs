@@ -959,10 +959,18 @@ impl CloudMember {
         }
         self.set_phase(Phase::Quiescing);
         self.gate.close();
-        if let Some(events) = &self.events
-            && timeout(delivery::OBSERVATION, events.hold()).await.is_err()
-        {
-            self.barrier_failed.store(true, Ordering::SeqCst);
+        if let Some(events) = &self.events {
+            let held = tokio::select! {
+                biased;
+                () = self.confirmed_shutdown() => return,
+                result = timeout(delivery::OBSERVATION, events.hold()) => result,
+            };
+            if held.is_err() {
+                self.barrier_failed.store(true, Ordering::SeqCst);
+            }
+        }
+        if self.shutdown_id.get().is_some() {
+            return;
         }
         if self.barrier_failed.load(Ordering::SeqCst) {
             self.reopen();
@@ -972,7 +980,15 @@ impl CloudMember {
             .await;
             return;
         }
-        if self.gate.drain_rest(self.runtime.deadlines.quiesce).await == Drain::Deferred {
+        let drain = tokio::select! {
+            biased;
+            () = self.confirmed_shutdown() => return,
+            result = self.gate.drain_rest(self.runtime.deadlines.quiesce) => result,
+        };
+        if self.shutdown_id.get().is_some() {
+            return;
+        }
+        if drain == Drain::Deferred {
             self.set_phase(Phase::SuspendDeferred);
             self.reopen();
             self.mail("a request to the worker is still outstanding; suspend deferred".to_owned())
@@ -1751,7 +1767,7 @@ impl CloudMember {
             }
             tokio::select! {
                 () = self.lent.cancel.cancelled() => return,
-                () = self.shutdown_wake.notified() => {},
+                () = self.confirmed_shutdown() => {},
                 () = tokio::time::sleep(runner::POLL) => {},
             }
         }
