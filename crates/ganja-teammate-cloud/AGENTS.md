@@ -39,7 +39,7 @@ be overtaken there. Limits: eight outstanding jobs per lane (eight plus eight pe
 64 globally including running/unconsumed finals, 1 MiB write/prune payloads, 1 s queued expiry.
 Read/prune observation and standalone event interruption use 250 ms budgets; cancellation
 interrupts observation, not a running syscall. The inbox loop prunes shutdown requests without stopping.
-A confirmed owner shutdown finishes the current turn, cleans up, then acknowledges the owner's request id.
+A confirmed owner shutdown waits for the current turn, cleans up, then acknowledges the request id. If the worker was already found gone, cleanup does not acknowledge shutdown.
 Both lanes seal, inbound then outbound, before the final-observation early return;
 receipts from both share 250 ms total outside the transition lock.
 Delivered/Failed mean success/error within observation; PendingQueued means observation
@@ -52,9 +52,9 @@ bootstrap/health 180/90 s are inside launch. Preceding-holder formulas: `CloudCo
 synchronous calls, not arbitrary-kernel-stall exit guarantees. Native payload work retains
 no member/registry; delivery, runner return, ordinary Tokio shutdown and Gone are separate.
 
-Reported reverts and state contradictions clear the cursor and history mark.
-Read all on a missing mark, empty suffix or gap. Keep the turn floor fixed.
-Report worker reverts: a transcript read cannot detect an unannounced restore.
+With `[cloud] liveness_watch = true`, each member reads only the control plane once per 30-second interval, staggered by member. The default is off. Two matching contradictions in the same phase epoch can interrupt a turn: outside suspension invalidates history, a crash requires recovery, and absence ends the member through its exit notice. A suspended worker reported running or crashed gets one advisory per epoch.
+A state read cannot wake the worker. Applying an observation closes admission before publishing the phase; interrupting an already admitted stream connection can set the uncertainty latch. A failed or unidentified read does not establish absence.
+Report worker reverts: a transcript read cannot detect an unannounced restore. Reverts clear the cursor and history mark; read all on a missing mark, empty suffix or gap and keep the turn floor fixed.
 
 ## The Substrate provisioner
 
