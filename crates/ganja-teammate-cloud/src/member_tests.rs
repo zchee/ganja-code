@@ -846,6 +846,53 @@ async fn a_held_member_inbox_does_not_block_shutdown_cleanup() {
 }
 
 #[tokio::test]
+async fn a_cancelled_inbox_leaves_pending_shutdown_to_teardown_without_approving_it() {
+    let mut fixture = Fixture::new().await;
+    let (sender, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    Arc::get_mut(&mut fixture.member).expect("unique member").lent.exits = sender;
+    let member = &fixture.member;
+    let path = member.spec.inbox();
+    mailbox::write(&path, MailboxMessage::new("team-lead", "queued turn", record::now_iso8601()))
+        .expect("queue turn");
+    let (release, holder) = hold_inbox(path);
+    let mut inbox = std::pin::pin!(member.run_inbox());
+    tokio::select! {
+        () = &mut inbox => panic!("inbox ended before the prune"),
+        () = wait_local_call(member, "prune") => {},
+    }
+    let before = member.outbound.last_sequence();
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    member.lent.cancel.cancel();
+    timeout(Duration::from_secs(2), inbox).await.expect("inbox exits while prune is held");
+    release.send(()).expect("release prune");
+    holder.join().expect("holder");
+
+    let kills = || {
+        fixture.provisioner.calls.lock().expect("calls").iter().filter(|&&op| op == "kill").count()
+    };
+    assert_eq!(
+        (member.outbound.last_sequence(), kills()),
+        (before, 0),
+        "cancelled inbox must neither approve {request} nor delete"
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    Spawned::kill(member.as_ref()).await;
+    assert_eq!(
+        (at_exit.await.expect("exit was announced"), kills()),
+        (before, 1),
+        "teardown deletes without approving {request}"
+    );
+    assert_eq!(
+        exits.try_recv().expect("teardown exit").allocation_id,
+        Some(member.lent.allocation_id)
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+}
+
+#[tokio::test]
 async fn graceful_shutdown_submits_approval_before_publishing_its_exit() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
