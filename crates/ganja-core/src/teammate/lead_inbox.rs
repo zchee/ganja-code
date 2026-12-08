@@ -485,15 +485,8 @@ impl LeadInbox {
                     exited.backend == MemberBackend::Cloud,
                 )
                 .await;
-            if matches!(retirement, Ok(false)) {
+            if !retirement {
                 continue;
-            }
-            if let Err(error) = retirement {
-                tracing::warn!(
-                    teammate = exited.name,
-                    %error,
-                    "a teammate's TUI exited but its record could not be taken out of the team file"
-                );
             }
             tracing::info!(
                 teammate = exited.name,
@@ -852,19 +845,8 @@ impl LeadInbox {
     /// there could retire a teammate that is still running, and the envelope is
     /// the half [`crate::teammate::TeammateRegistry`] wrote the inbox path from.
     async fn retire(&self, message: &MailboxMessage, approved: ShutdownApproved, pass: &mut Pass) {
-        let retirement = self.registry.retire_notice(&message.from, None, false).await;
-        if matches!(retirement, Ok(false)) {
+        if !self.registry.retire_notice(&message.from, None, false).await {
             return;
-        }
-        if let Err(error) = retirement {
-            // Not fatal and not retried: the member is out of the roster
-            // either way, and a team file that would not be rewritten is a
-            // stale row in a listing rather than a teammate that keeps running.
-            tracing::warn!(
-                teammate = message.from,
-                %error,
-                "a teammate shut down but its record could not be taken out of the team file"
-            );
         }
         tracing::info!(
             teammate = message.from,

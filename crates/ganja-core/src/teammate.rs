@@ -2219,7 +2219,7 @@ impl TeammateRegistry {
         name: &str,
         allocation: Option<usize>,
         hosted_exit: bool,
-    ) -> Result<bool, SpawnError> {
+    ) -> bool {
         let removed = {
             let mut members = self.members();
             let current = members.get(name);
@@ -2236,15 +2236,20 @@ impl TeammateRegistry {
                     ?allocation,
                     "ignoring lifecycle notification for a different or unconfirmed allocation"
                 );
-                return Ok(false);
+                return false;
             }
             members.remove(name)
         };
         if let Some(member) = &removed {
             member.spawned.kill().await;
         }
-        let unrecorded = self.unrecord(name).await?;
-        Ok(removed.is_some() || unrecorded)
+        match self.unrecord(name).await {
+            Ok(unrecorded) => removed.is_some() || unrecorded,
+            Err(error) => {
+                tracing::warn!(teammate = name, %error, "could not remove the teammate's record from the team file");
+                removed.is_some()
+            }
+        }
     }
 
     /// [`TeammateRegistry::retire`] over a whole sweep: every surface ended,

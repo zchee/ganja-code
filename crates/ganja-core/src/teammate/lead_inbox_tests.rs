@@ -520,7 +520,7 @@ impl TeammateBackend for RosterBackend {
     }
 
     async fn spawn(&self, _spec: &SpawnSpec, _lent: Lent) -> Result<Arc<dyn Spawned>, Unsupported> {
-        Ok(Arc::new(AsPane))
+        Ok(Arc::new(AsPane::default()))
     }
 
     fn delivery(&self) -> Delivery {
@@ -529,8 +529,10 @@ impl TeammateBackend for RosterBackend {
 }
 
 /// A surface with no external process, independent of its registered backend.
-#[derive(Debug)]
-struct AsPane;
+#[derive(Debug, Default)]
+struct AsPane {
+    killed: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl Spawned for AsPane {
@@ -543,14 +545,16 @@ impl Spawned for AsPane {
     }
 
     fn alive(&self) -> bool {
-        true
+        !self.killed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn recent(&self) -> Vec<String> {
         Vec::new()
     }
 
-    async fn kill(&self) {}
+    async fn kill(&self) {
+        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Puts a claude-backed `w1` in the roster.
@@ -841,6 +845,68 @@ fn a_delivered_entry_derives_the_identity_it_will_be_pruned_by() {
 /// Both rows in one pass, because the thing worth pinning is that they differ:
 /// one arm reporting the other's word would put a member on the roster under a
 /// surface it never ran on, and nothing downstream would notice.
+#[tokio::test]
+async fn an_unreadable_team_file_only_reports_removal_of_a_live_handle() {
+    for exit_notice in [false, true] {
+        for (persisted, live) in [(false, false), (true, false), (true, true)] {
+            let home = tempfile::tempdir().expect("team home");
+            let registry = registry(home.path());
+            register_member(&registry, home.path(), "other", MemberBackend::Ganja).await;
+            let handle = if persisted {
+                register_member(&registry, home.path(), "worker", MemberBackend::Ganja).await;
+                let mut members = registry.members();
+                if live { members.get("worker").cloned() } else { members.remove("worker") }
+            } else {
+                None
+            };
+            let path = registry.root().config_path(registry.team());
+            let mut bytes = std::fs::read(&path).expect("persisted team");
+            bytes.push(b'!');
+            std::fs::write(&path, &bytes)
+                .expect("make the document malformed without losing its rows");
+            if exit_notice {
+                registry
+                    .lend()
+                    .exits
+                    .send(MemberExited {
+                        allocation_id: None,
+                        name: "worker".into(),
+                        cli: None,
+                        backend: MemberBackend::Ganja,
+                        pane_id: "%17".into(),
+                        pane: PaneFate::Closed,
+                        last_words: None,
+                    })
+                    .expect("send exit");
+            } else {
+                write_frame(
+                    &registry.lead_inbox(),
+                    "worker",
+                    &Frame::ShutdownApproved(ShutdownApproved {
+                        request_id: "confirmed".into(),
+                        from: "worker".into(),
+                        timestamp: record::now_iso8601(),
+                        pane_id: None,
+                        backend_type: None,
+                    }),
+                );
+            }
+            let pass = LeadInbox::new(Arc::clone(&registry)).poll().await;
+            assert_eq!(
+                pass.retired.len(),
+                usize::from(live),
+                "exit={exit_notice}, persisted={persisted}, live={live}: {pass:?}"
+            );
+            assert_eq!(pass.exited.len(), usize::from(live && exit_notice));
+            assert!(!registry.members().contains_key("worker"));
+            if let Some(handle) = handle {
+                assert_eq!(handle.spawned.alive(), !live);
+            }
+            assert_eq!(std::fs::read(path).expect("unchanged file"), bytes);
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_exit_retires_under_the_backend_type_its_own_surface_records() {
     let home = tempfile::tempdir().expect("a temporary home");
