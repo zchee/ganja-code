@@ -919,6 +919,52 @@ async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_rea
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_barrier_that_times_out_is_recorded() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    member.claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None).await;
+    assert!(member.barrier_failed.load(Ordering::SeqCst));
+    let epoch = member.set_phase(Phase::Idle);
+    let before = member.outbound.last_sequence();
+    member.quiesce(epoch).await;
+    assert_eq!(fixture.suspends(), 0);
+    assert_eq!(member.outbound.last_sequence(), before + 1, "quiesce must submit the refusal");
+    member.outbound.watch_sequence(before + 1).settled().await;
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead inbox");
+    assert!(mail.valid.iter().any(|row| row.text.contains("event barrier is unconfirmed")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_action_completes_within_bwatch_of_its_own_bound() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    let claim = tokio::spawn({
+        let member = Arc::clone(member);
+        async move {
+            member
+                .claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None)
+                .await;
+        }
+    });
+    fixture.source.hold_started.notified().await;
+    let before = Instant::now();
+    let control = CloudControl(Arc::clone(member));
+    let mut action = control.admit(ControlAction::Retire).expect("retirement admitted");
+    let action_bound = member.runtime.deadlines.cleanup + delivery::OBSERVATION;
+    assert_eq!(
+        timeout(action_bound + 2 * delivery::OBSERVATION, action.wait())
+            .await
+            .expect("outcome within retirement and watch budgets"),
+        ControlOutcome::Completed
+    );
+    assert!(before.elapsed() >= delivery::OBSERVATION, "retirement waited for the claim");
+    claim.await.expect("claim joined");
+    assert_eq!(member.phase(), Phase::Gone);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_claim_closes_admission_before_the_phase_is_visible() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
