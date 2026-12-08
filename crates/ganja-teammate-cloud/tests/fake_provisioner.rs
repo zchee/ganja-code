@@ -984,6 +984,75 @@ async fn a_stale_state_reply_is_dropped() {
     }
 }
 
+#[tokio::test]
+async fn an_advisory_held_past_a_retire_or_resume_is_not_published() {
+    use std::time::Duration;
+
+    use ganja_teammate_cloud::state::Phase;
+
+    for retire in [false, true] {
+        let (provider, _) =
+            ganja_testkit::ScriptedProvider::new(vec![ganja_testkit::says("answer")]);
+        let hosted =
+            Hosted::with_watch(Duration::from_secs(5), None, provider, Default::default(), true)
+                .await;
+        hosted.start().await;
+        hosted.wait_suspended(1).await;
+        let control =
+            ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("cloud control");
+        let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
+        let clock = ManualClock::pause();
+        hosted.provisioner.resume(&worker).await.expect("external resume");
+        for second in [false, true] {
+            let (sampled, release) = hosted.provisioner.hold_next_state_sample();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            sampled.notified().await;
+            if second {
+                if retire {
+                    control.retire().await.expect("retire during held watch read");
+                } else {
+                    hosted.provisioner.owner_recover(&worker);
+                    control.resume_for_inspection().await.expect("resume during held watch read");
+                }
+            }
+            release.notify_one();
+            hosted.wait_for("watch drops sampled reply", || Arc::strong_count(&release) == 1).await;
+        }
+        assert_eq!(control.phase(), if retire { Phase::Gone } else { Phase::Idle });
+        assert_eq!(hosted.mail_containing("suspended worker reported running"), 0);
+        let view = hosted.registry.view();
+        assert!(!view.members.iter().any(|m| {
+            m.recent_calls.iter().any(|line| line.contains("suspended worker reported running"))
+        }));
+        drop(clock);
+        hosted.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_held_state_read_does_not_delay_an_owner_action() {
+    use std::time::Duration;
+
+    let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![ganja_testkit::says("answer")]);
+    let hosted =
+        Hosted::with_watch(Duration::from_secs(5), None, provider, Default::default(), true).await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let clock = ManualClock::pause();
+    let (sampled, release) = hosted.provisioner.hold_next_state_sample();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    sampled.notified().await;
+    let before = tokio::time::Instant::now();
+    control.resume_for_inspection().await.expect("owner receives outcome with watch held");
+    assert_eq!(control.phase(), ganja_teammate_cloud::state::Phase::Idle);
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    assert!(Arc::strong_count(&release) > 1, "read is still held");
+    release.notify_one();
+    drop(clock);
+    hosted.close().await;
+}
+
 async fn watched_turn() -> Hosted {
     let hosted = Hosted::with_watch(
         std::time::Duration::from_secs(5),
