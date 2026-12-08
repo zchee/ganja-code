@@ -942,6 +942,8 @@ async fn watch_reads_reach_only_the_control_plane() {
     let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
     let before = hosted.provisioner.calls().len();
     let requests = hosted.server.requests().len();
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    assert!(format!("{control:?}").contains("uncertain: false"), "{control:?}");
     for tick in 1..=3 {
         tokio::time::advance(Duration::from_secs(30)).await;
         hosted.wait_for("watch read", || hosted.provisioner.calls().len() >= before + tick).await;
@@ -951,6 +953,7 @@ async fn watch_reads_reach_only_the_control_plane() {
     let calls = hosted.provisioner.calls();
     assert_eq!(calls[before..].len(), 3);
     assert!(calls[before..].iter().all(|(op, _)| *op == ProvisionOperation::State));
+    assert!(format!("{control:?}").contains("uncertain: false"), "{control:?}");
     assert_eq!(hosted.server.requests().len(), requests);
     drop(clock);
     hosted.close().await;
@@ -1112,6 +1115,10 @@ async fn advance_two_watch_reads(hosted: &Hosted) {
 async fn a_crash_during_a_turn_ends_the_turn_and_keeps_recovery_required() {
     use ganja_teammate_cloud::state::Phase;
     let hosted = watched_turn().await;
+    let mail_count = || {
+        ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("lead inbox").valid.len()
+    };
+    let before = mail_count();
     let worker = hosted.provisioner.worker(&hosted.name).expect("worker");
     let clock = ManualClock::pause();
     hosted.provisioner.crash(&worker);
@@ -1124,6 +1131,7 @@ async fn a_crash_during_a_turn_ends_the_turn_and_keeps_recovery_required() {
         .await;
     assert_eq!(hosted.phase(), Phase::RecoveryRequired);
     assert_eq!(hosted.idle_count(), 0);
+    assert_eq!(mail_count() - before, 2, "only the crash and interrupted-turn notices");
     let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
     hosted.provisioner.owner_recover(&worker);
     assert!(control.resume_for_inspection().await.is_err());
