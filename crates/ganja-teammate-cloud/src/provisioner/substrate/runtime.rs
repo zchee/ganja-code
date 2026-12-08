@@ -658,11 +658,17 @@ impl Provisioner for SubstrateProvisioner {
 
     async fn state(&self, worker: &Worker) -> Result<WorkerState, ProvisionError> {
         let (actor, uid) = self.worker_ref(worker)?;
-        match self.checked_actor(&actor, &uid).await {
-            Ok(actor) => Ok(actor_state(&actor)),
-            Err(error) if error.kind == ProvisionErrorKind::Gone => Ok(WorkerState::Gone),
-            Err(error) => Err(error),
-        }
+        let observed = match self.read_actor(&actor).await {
+            Ok(value) => value,
+            Err(error) if error.kind == ProvisionErrorKind::Gone => return Ok(WorkerState::Gone),
+            Err(error) => return Err(error),
+        };
+        let identity = observed
+            .metadata
+            .as_ref()
+            .filter(|metadata| !metadata.uid.is_empty())
+            .ok_or_else(|| failure("state", ProvisionErrorKind::Ambiguous))?;
+        Ok(if identity.uid == uid { actor_state(&observed) } else { WorkerState::Gone })
     }
 
     async fn kill(&self, worker: &Worker) -> Result<(), ProvisionError> {
