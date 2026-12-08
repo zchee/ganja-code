@@ -1002,6 +1002,21 @@ async fn a_stale_state_reply_is_dropped() {
             release.notify_one();
             hosted.wait_for("held state read returned", || Arc::strong_count(&release) == 1).await;
         }
+        if !begin_prompt {
+            // The next read cannot start until the watch has disposed of the stale reply.
+            let (sampled, release) = hosted.provisioner.hold_next_state_sample();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            sampled.notified().await;
+            let view = hosted.registry.view();
+            let member = view.members.iter().find(|m| m.name == hosted.name).expect("member");
+            assert!(
+                !member
+                    .recent_calls
+                    .iter()
+                    .any(|line| line.contains("worker suspended outside ganja"))
+            );
+            release.notify_one();
+        }
         assert_eq!(hosted.phase(), if begin_prompt { Phase::Prompting } else { Phase::Suspended });
         assert_eq!(hosted.mail_containing("worker suspended outside ganja"), 0);
         prompt.notify_one();

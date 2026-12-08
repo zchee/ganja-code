@@ -990,6 +990,26 @@ async fn an_owner_action_completes_within_bwatch_of_its_own_bound() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stale_suspension_claim_preserves_the_epoch_of_an_owner_revert() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let sampled_epoch = member.phase_epoch();
+    let state = fixture.provisioner.state(&fixture.worker).await.expect("worker state");
+    let observation =
+        WatchObservation::contradiction(member.phase(), state).expect("contradiction");
+
+    CloudControl(Arc::clone(member)).report_external_revert().await;
+    let reverted_epoch = member.phase_epoch();
+    assert_ne!(sampled_epoch, reverted_epoch);
+    assert_eq!(member.phase(), Phase::Suspended);
+
+    member.claim_observation(sampled_epoch, observation, &mut None).await;
+    assert_eq!(member.phase_epoch(), reverted_epoch);
+    assert_eq!(member.phase(), Phase::Suspended);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_claim_closes_admission_before_the_phase_is_visible() {
     let fixture = Fixture::new().await;
     let member = &fixture.member;
