@@ -1501,57 +1501,85 @@ change is made.
 
 ## D601 — a hosted shutdown requires visible confirmation (2026-12-08)
 
-Crates: ganja-core, ganja-teammate-cloud, ganja-tui
-Amends: D585 (unconfirmed shutdown routes and clipped consequences), D594 (inbox shutdown rows)
+Crates: ganja-core, ganja-teammate-cloud, ganja-teammate-local, ganja-tui
+Amends: D585 (unconfirmed shutdown routes and clipped consequences),
+D594 (inbox shutdown rows)
 
-The person confirms a hosted shutdown in the product. `CloudControl::request_shutdown`
-records a sticky request and wakes the inbox loop; a shutdown row in the inbox
-is pruned without starting shutdown. Model postboxes refuse hosted shutdown
-delivery, and `Teammates::ask_shutdown` directs the person to confirmation.
-A reply shaped like a reserved protocol frame gets a leading line, while other
-text remains unchanged. A hosted member is retired by an exit notice only when
-its allocation id matches; approval mail alone does not retire it.
+The product's graceful shutdown of a hosted member requires confirmation;
+Retire and teardown are separate deletion paths. A named shutdown command opens
+a confirmation with Cancel selected. Whole-team shutdown lists hosted members
+for separate confirmation. No affirmative is offered if the full target, a
+consequence or the affirmative itself cannot be shown. The target is resolved
+by name, not bound to an allocation by the confirmation.
 
-A confirmed shutdown interrupts mailbox waits and waits before suspension; it
-does not interrupt an active turn or an already-issued suspend. Retire remains
-available. Only the inbox path completing graceful shutdown sends approval;
-teardown, a crash during resume, or a winning Retire does not. A turn or suspend
-whose admission races confirmation can still start. Once the inbox observes the
-request, it starts neither another turn nor a suspend.
+`CloudControl::request_shutdown` records a sticky request and wakes the inbox
+loop; a shutdown row in the inbox is pruned without starting shutdown. Model
+postboxes refuse hosted shutdown delivery, and `Teammates::ask_shutdown` directs
+the person to confirmation. A reply shaped like a reserved protocol frame gets
+a leading line, while other text remains unchanged. A hosted member is retired
+by an exit notice only when its allocation id matches; approval mail alone does
+not retire it. Local exit notices carry no allocation id.
+
+A confirmed shutdown interrupts the wait observing a mailbox receipt and the
+quiesce waits for the transition lock, event hold and REST drain before suspend.
+It does not interrupt settling suspend debt, an active turn or an already-issued
+suspend. Retire remains available. A turn or suspend whose admission races
+confirmation can still start; once the inbox observes the request, it starts
+neither another turn nor a suspend.
+
+Only the inbox path completing graceful shutdown sends approval, best effort,
+after the deletion attempt ends; approval is not proof that the worker is gone.
+Teardown, a crash during resume, or a winning Retire does not send approval.
+If deletion cannot be confirmed, the member attempts to notify the owner and
+still exits; even if the notice is dropped, the exit removes any retry inside
+the product.
 
 The in-memory owner control was chosen over trusting a sender name or a
 model-reachable confirmation flag. Allocation identity prevents a stale exit
 from retiring a reused name. This does not prevent another process running as
-the same user from forging lifecycle mail in the lead inbox. If deletion cannot
-be confirmed, the member still ends and mails the owner to act on the named
-worker; the product offers no retry through Retire after that exit.
+the same user from forging lifecycle mail in the lead inbox.
 
-## D602 — a hosted member can notice a worker that stopped on its own (2026-12-08)
+## D602 — a hosted member can notice an externally stopped worker (2026-12-08)
 
 Crates: ganja-core, ganja-teammate-cloud
-Amends: D577 (a worker found crashed or gone)
+Amends: D577 (a crash confirmed by the watch does not end the member)
 
 `CloudConfig::liveness_watch` is an opt-in boolean, default off. When enabled,
-`CloudMember::watch` reads the control plane at most once per member per 30-second
-interval, with a staggered start, a 10-second read timeout and skipped missed
-ticks. Two matching contradictions at the same phase and epoch are needed;
-errors, timeouts and non-contradictions reset the streak. State reads hold no
-lifecycle lock. `CloudMember::claim_observation` tries the transition lock and
-checks the epoch under the phase lock; it closes admission and updates the phase
-under that lock before the stream barrier. A stale or contended claim is dropped.
+`CloudMember::watch` makes at most one control-plane state read per scheduled
+tick in a watched phase. Ticks are 30 seconds apart, with a randomized first
+tick and missed ticks skipped; first ticks are not guaranteed unique. This is
+not a throttle measured from the last read. Each read has a 10-second timeout
+and holds no lifecycle lock. Two matching contradictions at the same phase
+and epoch are needed; errors, timeouts and non-contradictions reset the streak.
 
-In idle, prompting or turning, confirmed suspension closes admission and
-invalidates history; a confirmed crash holds the stream and requires owner
-recovery. For a recorded suspension, running or crashed produces one advisory
-per epoch without reopening admission or changing history. A confirmed gone
-worker marks the member not alive and sends its allocation-specific exit.
-Recovery-required stays so for observations other than gone. A member no longer
-alive refuses owner actions other than Retire. If gone wins during a confirmed
-shutdown, cleanup sends no approval.
+`CloudMember::claim_observation` tries the transition lock without waiting and,
+under the phase lock, requires the member to be active and its epoch unchanged.
+A contended, inactive or stale claim is dropped. Only confirmed suspended,
+crashed and gone observations close admission and change the phase under that
+lock, before the stream barrier. For a recorded suspension, running or crashed
+produces an advisory without changing the gate, phase, history or stream. The
+advisory is attempted at most once per epoch across both kinds; delivery is
+best effort.
 
-The Substrate provisioner `state` treats absent metadata or an empty actor id
-as an error, not as gone; not-found or a different nonempty id means gone.
-The unlocked read avoids holding owner actions behind the control plane, and
-opt-in avoids treating two observations as proof of freshness. A shared
-scheduler and default-on polling were not chosen. These checks do not establish
-behavior on a live cluster or the sustainable member count for a control plane.
+In idle, prompting or turning, confirmed suspension invalidates history. A
+confirmed crash requests a stream hold, waits one bounded barrier budget, and
+requires owner recovery even if that barrier times out; the timeout is recorded
+as an unconfirmed barrier. A confirmed gone worker marks the member not alive
+and sends its allocation-specific exit. Recovery-required stays so for
+observations other than gone. When an owner action runs under the transition
+lock, a member no longer alive refuses actions other than Retire. If gone wins
+during a confirmed shutdown, cleanup sends no approval.
+
+Reading state does not wake the worker. Applying an observation can interrupt an
+admitted turn, whose outcome is reported unknown except when the worker was
+found gone. Interrupting an admitted stream connection can leave automatic
+suspension disabled for that member. The Substrate provisioner `state` treats
+absent metadata or an empty actor id as an error, not as gone; not-found or a
+different nonempty id means gone.
+
+The unlocked read avoids holding owner actions behind the control plane. Two
+matching observations are the threshold for acting, not proof of freshness.
+With the default off there is no polling or automatic action from the watch.
+A shared scheduler and default-on polling were not chosen. These checks do not
+establish behavior on a live cluster or the sustainable member count for a
+control plane.
