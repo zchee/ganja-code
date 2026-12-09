@@ -167,6 +167,89 @@ impl Running {
     }
 }
 
+#[tokio::test]
+async fn shutdown_confirmed_after_pruning_the_next_message_sends_no_second_prompt() {
+    let running =
+        Running::new(vec![ganja_testkit::says("first reply"), ganja_testkit::says("second reply")])
+            .await;
+    let member = &running.fixture.member;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *member.pruned_barrier.lock().expect("prune barrier") =
+        Some(("second task".into(), barrier.clone()));
+    for text in ["first task", "second task"] {
+        mailbox::write(
+            &member.spec.inbox(),
+            MailboxMessage::new("team-lead", text, record::now_iso8601()),
+        )
+        .expect("queue turn");
+    }
+    let task = tokio::spawn(member.clone().run());
+    timeout(Duration::from_secs(5), barrier.wait()).await.expect("second prune acknowledged");
+    assert!(mailbox::read(&member.spec.inbox()).expect("member inbox").valid.is_empty());
+    let request = CloudControl(member.clone()).request_shutdown().expect("owner shutdown");
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), task).await.expect("inbox returned").expect("inbox task");
+    let transcript =
+        running.storage.load_transcript(&running.engine.session_id()).expect("transcript");
+    assert_eq!(transcript.iter().filter(|message| message.role == Role::User).count(), 1);
+    assert_eq!(member.phase(), Phase::Gone);
+    let mail = running.mail().await;
+    let approvals: Vec<_> = mail
+        .iter()
+        .filter_map(|row| match row.frame() {
+            Some(Frame::ShutdownApproved(approved)) => Some(approved.request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals, [request]);
+    running.close().await;
+}
+
+#[tokio::test]
+async fn the_idle_inbox_starts_cleanup_after_another_waiter_consumes_the_shutdown_wake() {
+    let running = Running::new(vec![ganja_testkit::says("reply")]).await;
+    let member = Arc::clone(&running.fixture.member);
+    let provisioner = &running.fixture.provisioner;
+    let release = Arc::new(Notify::new());
+    provisioner.holds.lock().expect("holds").insert("suspend", release.clone());
+    mailbox::write(
+        &member.spec.inbox(),
+        MailboxMessage::new("team-lead", "task", record::now_iso8601()),
+    )
+    .expect("queue turn");
+    let mut inbox = std::pin::pin!(member.run_inbox());
+    let suspending = async {
+        while !provisioner.calls.lock().expect("calls").contains(&"suspend") {
+            provisioner.called.notified().await;
+        }
+    };
+    tokio::select! {
+        () = &mut inbox => panic!("inbox returned before suspend"),
+        result = timeout(Duration::from_secs(5), suspending) => result.expect("suspend reached"),
+    }
+    tokio::time::pause();
+    let before = Instant::now();
+    let mut earlier = std::pin::pin!(member.confirmed_shutdown());
+    assert!(futures::poll!(earlier.as_mut()).is_pending());
+    let request = CloudControl(member.clone()).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(earlier.as_mut()).is_ready());
+    assert_eq!(member.shutdown_id.get(), Some(&request));
+    assert!(
+        futures::poll!(std::pin::pin!(member.shutdown_wake.notified())).is_pending(),
+        "no unconsumed wake"
+    );
+    release.notify_one();
+    // Finishing the suspend leads directly into the final idle wait.
+    let result = futures::poll!(inbox.as_mut());
+    assert!(member.lent.cancel.is_cancelled(), "cleanup must start without waiting for a poll");
+    assert_eq!(Instant::now(), before);
+    tokio::time::resume();
+    if result.is_pending() {
+        timeout(Duration::from_secs(5), inbox).await.expect("cleanup finished");
+    }
+    running.close().await;
+}
+
 async fn assert_result_order(published: bool, gap: bool) {
     let running = Running::new(vec![ganja_testkit::says("worker response")]).await;
     let member = &running.fixture.member;
@@ -437,7 +520,6 @@ enum DebtEnd {
 
 #[cfg(unix)]
 async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
-    use std::io::Write as _;
     use std::task::Poll;
 
     let running = Running::new(vec![ganja_testkit::says("first answer")]).await;
@@ -486,19 +568,14 @@ async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
         assert_eq!(running.fixture.suspends(), 0, "settlement is held by the extra read");
         let calls_before = running.fixture.provisioner.calls.lock().expect("calls").len();
 
-        let mut writer = Some(writer);
+        let mut request = None;
         match action {
             DebtEnd::Cancel => member.lent.cancel.cancel(),
             DebtEnd::Retire => CloudControl(Arc::clone(member)).retire().await.expect("retired"),
             DebtEnd::Shutdown => {
-                std::fs::remove_file(&inbox).expect("unlink paired FIFO");
-                mailbox::write(&inbox, shutdown_mail()).expect("shutdown inbox row");
-                let contents = std::fs::read(&inbox).expect("shutdown snapshot");
-                writer
-                    .take()
-                    .expect("held read writer")
-                    .write_all(&contents)
-                    .expect("deliver shutdown snapshot");
+                assert!(member.inbound.running("read"));
+                request =
+                    Some(CloudControl(Arc::clone(member)).request_shutdown().expect("confirmed"));
             }
         }
         let runner_completed = if matches!(action, DebtEnd::Shutdown) {
@@ -536,8 +613,9 @@ async fn assert_held_suspend_debt_is_voided(action: DebtEnd) {
         );
         assert_eq!(member.phase(), phase);
         assert_eq!(running.fixture.provisioner.current(&running.fixture.worker), worker);
-        if matches!(action, DebtEnd::Shutdown) {
-            assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(ref approved)) if approved.request_id == "held-inbox-shutdown")));
+        if let Some(request) = request {
+            assert!(mailbox::read(&member.lent.lead_inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(ref approved)) if approved.request_id == request)));
+            assert_eq!(member.terminal.lock().expect("terminal decisions").len(), 1);
         }
     }
     running.close().await;

@@ -132,7 +132,7 @@ use crate::protocol::{
 use crate::provider::Provider;
 use crate::session::{ChildParts, Persist, SessionState, Turn, TurnKind, run_turn};
 use crate::storage::{self, SessionId, SessionInfo};
-use crate::teammate::postbox::LEADS;
+use crate::teammate::postbox::{LEADS, Recipient};
 use crate::teammate::{
     DEFAULT_BACKEND, SpawnRequest, Teammate, TeammateBackend, TeammateRegistry, backend_name,
     identity, parse_backend, posture, posture_line,
@@ -855,6 +855,12 @@ impl Teammates {
     pub async fn ask_shutdown(&self, member: &str) -> Result<Sent, Undelivered> {
         use team::Postbox as _;
 
+        let postbox = Postbox::lead(&self.registry, None);
+        if postbox.recipient(&self.registry, member).is_some_and(|recipient| recipient.hosted) {
+            return Err(Undelivered::Failed {
+                reason: "Confirm Shutdown in the hosted teammate's actions.".to_owned(),
+            });
+        }
         let request = Frame::ShutdownRequest(ShutdownRequest {
             request_id: crate::protocol::uuidv7(),
             // The team's own lead name rather than a constant spelled here: it
@@ -867,43 +873,32 @@ impl Teammates {
         let document = serde_json::to_value(&request)
             .map_err(|error| Undelivered::Failed { reason: format!("{UNENCODABLE} {error}") })?;
 
-        Postbox::lead(&self.registry, None)
-            .deliver(Address::Local(member.to_owned()), Body::Frame(document))
-            .await
+        postbox.deliver(Address::Local(member.to_owned()), Body::Frame(document)).await
     }
 
-    /// Asks every teammate to stop, and says what each one answered.
+    /// Asks non-hosted teammates to stop and skips the lead.
     ///
-    /// The lead is skipped, and not as a special case worth a guard: it is the
-    /// one member of the roster that is not a teammate, and a lead writing a
-    /// shutdown request into its own inbox would read it back as a stranger's.
-    ///
-    /// One outcome per teammate, in roster order, so the caller says **one**
-    /// sentence about the whole fan-out rather than a notice per member that
-    /// the next one overwrites. An empty answer is a team that is only its
-    /// lead — worded by the caller, because "nobody to stop" is a sentence
-    /// about the question somebody asked rather than about the team.
+    /// The first list contains one delivery outcome per teammate asked, in
+    /// roster order. The second contains the hosted names left untouched:
+    /// each needs the owner's individual confirmation.
     ///
     /// Sequential rather than concurrent: every write takes the same team
     /// directory's lock, so asking at once would only queue in a different
     /// place.
-    pub async fn ask_whole_team_to_stop(&self) -> Vec<(String, Result<Sent, Undelivered>)> {
-        let members: Vec<String> = self
-            .registry
-            .view()
-            .members
-            .into_iter()
-            .filter(|member| !member.is_lead)
-            .map(|member| member.name)
-            .collect();
-
-        let mut outcomes = Vec::with_capacity(members.len());
-        for member in members {
-            let outcome = self.ask_shutdown(&member).await;
-            outcomes.push((member, outcome));
+    pub async fn ask_whole_team_to_stop(
+        &self,
+    ) -> (Vec<(String, Result<Sent, Undelivered>)>, Vec<String>) {
+        let mut outcomes = Vec::new();
+        let mut hosted = Vec::new();
+        for member in self.registry.view().members.into_iter().filter(|member| !member.is_lead) {
+            if member.backend == MemberBackend::Cloud {
+                hosted.push(member.name);
+            } else {
+                let outcome = self.ask_shutdown(&member.name).await;
+                outcomes.push((member.name, outcome));
+            }
         }
-
-        outcomes
+        (outcomes, hosted)
     }
 }
 
@@ -1049,7 +1044,7 @@ impl Postbox {
     /// Takes the registry rather than reaching for it, so a call that has to
     /// both resolve a recipient and write to it upgrades exactly once and
     /// cannot get two different answers about whether the team exists.
-    fn peers(&self, registry: &TeammateRegistry) -> Vec<Peer> {
+    fn peers(&self, registry: &TeammateRegistry) -> impl Iterator<Item = Recipient> {
         registry
             .view()
             .members
@@ -1059,16 +1054,18 @@ impl Postbox {
             // into your own inbox is one you read back as if somebody else had
             // sent it.
             .filter(|member| !member.name.eq_ignore_ascii_case(&self.sender))
-            .map(|member| Peer {
-                description: Some(if member.is_lead {
-                    LEADS.to_owned()
-                } else {
-                    crate::teammate::postbox::peer_description(backend_name(member.backend))
-                }),
-                lead: member.is_lead,
-                name: member.name,
+            .map(|member| Recipient {
+                hosted: member.backend == MemberBackend::Cloud,
+                peer: Peer {
+                    description: Some(if member.is_lead {
+                        LEADS.to_owned()
+                    } else {
+                        crate::teammate::postbox::peer_description(backend_name(member.backend))
+                    }),
+                    lead: member.is_lead,
+                    name: member.name,
+                },
             })
-            .collect()
     }
 
     /// The member `name` names, as the team's own names are matched.
@@ -1078,8 +1075,8 @@ impl Postbox {
     /// case-insensitive filesystem reads the inbox file it resolves to. So the
     /// canonical spelling comes back from the roster rather than from the
     /// arguments, and [`Sent::to`] reports what was really written to.
-    fn recipient(&self, registry: &TeammateRegistry, name: &str) -> Option<Peer> {
-        self.peers(registry).into_iter().find(|peer| peer.name.eq_ignore_ascii_case(name))
+    fn recipient(&self, registry: &TeammateRegistry, name: &str) -> Option<Recipient> {
+        self.peers(registry).find(|recipient| recipient.peer.name.eq_ignore_ascii_case(name))
     }
 
     /// A postbox speaking for **another session**, stamped with the identity
@@ -2018,10 +2015,13 @@ pub(crate) async fn deliver_to_lead(
     // The lead resolved directly rather than through the roster walk: the
     // ladder already held `to` to this one name, and the lead is the member
     // that cannot leave its own team.
-    let recipient = Peer {
-        name: message.lead.clone(),
-        description: Some(crate::teammate::postbox::LEADS.to_owned()),
-        lead: true,
+    let recipient = Recipient {
+        peer: Peer {
+            name: message.lead.clone(),
+            description: Some(crate::teammate::postbox::LEADS.to_owned()),
+            lead: true,
+        },
+        hosted: false,
     };
     let (sent, identity) = crate::teammate::postbox::write_to_peer(
         &message.from,
@@ -2165,7 +2165,9 @@ impl team::Postbox for Postbox {
         // answers "who may I address", and the honest answer is nobody. The
         // sentence explaining why belongs to the call that tried to send —
         // `deliver` — where there is something to explain.
-        self.registry.upgrade().map_or_else(Vec::new, |registry| self.peers(&registry))
+        self.registry.upgrade().map_or_else(Vec::new, |registry| {
+            self.peers(&registry).map(|recipient| recipient.peer).collect()
+        })
     }
 }
 

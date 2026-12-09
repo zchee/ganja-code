@@ -477,12 +477,16 @@ impl LeadInbox {
     /// ever held the latter.
     async fn retire_exited(&self, pass: &mut Pass) {
         for exited in self.registry.take_exited() {
-            if let Err(error) = self.registry.retire(&exited.name).await {
-                tracing::warn!(
-                    teammate = exited.name,
-                    %error,
-                    "a teammate's TUI exited but its record could not be taken out of the team file"
-                );
+            let retirement = self
+                .registry
+                .retire_notice(
+                    &exited.name,
+                    exited.allocation_id,
+                    exited.backend == MemberBackend::Cloud,
+                )
+                .await;
+            if !retirement {
+                continue;
             }
             tracing::info!(
                 teammate = exited.name,
@@ -490,13 +494,19 @@ impl LeadInbox {
                 last = ?exited.last_words,
                 "a teammate's TUI exited and the lead has forgotten it"
             );
-            let surface = match exited.cli {
-                Some(cli) => Surface::Shim { cli, pane: Some(exited.pane_id.clone()) },
-                None => Surface::Pane { id: exited.pane_id.clone() },
+            let (surface, pane_id) = match (exited.backend, exited.cli) {
+                (MemberBackend::Cloud, _) => (Surface::Cloud, None),
+                (_, Some(cli)) => (
+                    Surface::Shim { cli, pane: Some(exited.pane_id.clone()) },
+                    Some(exited.pane_id.clone()),
+                ),
+                (_, None) => {
+                    (Surface::Pane { id: exited.pane_id.clone() }, Some(exited.pane_id.clone()))
+                }
             };
             pass.retired.push(Retired {
                 name: exited.name.clone(),
-                pane_id: Some(exited.pane_id.clone()),
+                pane_id,
                 backend_type: Some(surface.backend_type().to_owned()),
             });
             pass.exited.push(exited);
@@ -835,15 +845,8 @@ impl LeadInbox {
     /// there could retire a teammate that is still running, and the envelope is
     /// the half [`crate::teammate::TeammateRegistry`] wrote the inbox path from.
     async fn retire(&self, message: &MailboxMessage, approved: ShutdownApproved, pass: &mut Pass) {
-        if let Err(error) = self.registry.retire(&message.from).await {
-            // Not fatal and not retried: the member is out of the roster
-            // either way, and a team file that would not be rewritten is a
-            // stale row in a listing rather than a teammate that keeps running.
-            tracing::warn!(
-                teammate = message.from,
-                %error,
-                "a teammate shut down but its record could not be taken out of the team file"
-            );
+        if !self.registry.retire_notice(&message.from, None, false).await {
+            return;
         }
         tracing::info!(
             teammate = message.from,

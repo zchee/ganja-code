@@ -85,6 +85,16 @@ async fn wait_local_call(member: &CloudMember, kind: &str) {
     .expect("native mailbox call starts");
 }
 
+async fn wait_for_inbox_poll(member: &CloudMember) {
+    timeout(Duration::from_secs(2), async {
+        while member.inbound.last_read_sequence() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("member started polling its inbox");
+}
+
 fn shutdown_mail() -> MailboxMessage {
     MailboxMessage::from_frame(
         "team-lead",
@@ -654,14 +664,12 @@ async fn a_blocked_outbound_write_does_not_delay_noticing_shutdown() {
             holder.join().expect("lead holder");
             panic!("held outbound notice must be running: {initial:?}");
         }
-        if let Err(error) = mailbox::write(&fixture.member.spec.inbox(), shutdown_mail()) {
-            release.send(()).expect("release lead after shutdown setup failure");
-            holder.join().expect("lead holder");
-            panic!("shutdown after blocked write: {error}");
-        }
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         *fixture.member.seal_barrier.lock().expect("seal barrier") = Some(Arc::clone(&barrier));
         let mut runner = tokio::spawn(Arc::clone(&fixture.member).run());
+        wait_for_inbox_poll(&fixture.member).await;
+        let request =
+            CloudControl(fixture.member.clone()).request_shutdown().expect("owner shutdown");
         let bound = runner::POLL + delivery::OBSERVATION + cleanup_budget(&fixture.member);
         let deadline = Instant::now() + bound;
         let reached = timeout_at(deadline, barrier.wait()).await;
@@ -732,7 +740,7 @@ async fn a_blocked_outbound_write_does_not_delay_noticing_shutdown() {
                 assert_eq!(messages.len(), 2);
                 assert!(matches!(
                     serde_json::from_str::<Frame>(&messages[1].text),
-                    Ok(Frame::ShutdownApproved(_))
+                    Ok(Frame::ShutdownApproved(approval)) if approval.request_id == request
                 ));
             }
             Some("Dropped") => {
@@ -813,9 +821,15 @@ async fn a_blocked_inbound_read_does_not_delay_an_outbound_notice() {
 #[tokio::test]
 async fn a_held_member_inbox_does_not_block_shutdown_cleanup() {
     let fixture = Fixture::new().await;
-    mailbox::write(&fixture.member.spec.inbox(), shutdown_mail()).expect("shutdown");
+    mailbox::write(
+        &fixture.member.spec.inbox(),
+        MailboxMessage::new("team-lead", "queued turn", record::now_iso8601()),
+    )
+    .expect("queue a turn");
     let (release, holder) = hold_inbox(fixture.member.spec.inbox());
     let runner = tokio::spawn(Arc::clone(&fixture.member).run());
+    wait_local_call(&fixture.member, "prune").await;
+    let request = CloudControl(fixture.member.clone()).request_shutdown().expect("owner shutdown");
     timeout(Duration::from_secs(2), runner)
         .await
         .expect("runner returns while prune is blocked")
@@ -824,17 +838,85 @@ async fn a_held_member_inbox_does_not_block_shutdown_cleanup() {
     assert_eq!(fixture.provisioner.current(&fixture.worker), WorkerState::Gone);
     assert!(fixture.provisioner.calls.lock().expect("calls").contains(&"kill"));
     assert_eq!(mailbox::read(&fixture.member.spec.inbox()).expect("read").valid.len(), 1);
+    assert_eq!(fixture.suspends(), 0);
+    assert!(fixture.member.terminal.lock().expect("terminal decisions").is_empty());
+    assert!(mailbox::read(&fixture.member.lent.lead_inbox).expect("acknowledgement").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approval)) if approval.request_id == request)));
     release.send(()).expect("release");
     holder.join().expect("holder");
+}
+
+#[tokio::test]
+async fn a_cancelled_inbox_leaves_pending_shutdown_to_teardown_without_approving_it() {
+    let mut fixture = Fixture::new().await;
+    let (sender, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    Arc::get_mut(&mut fixture.member).expect("unique member").lent.exits = sender;
+    let member = &fixture.member;
+    let path = member.spec.inbox();
+    mailbox::write(&path, MailboxMessage::new("team-lead", "queued turn", record::now_iso8601()))
+        .expect("queue turn");
+    let (release, holder) = hold_inbox(path);
+    let mut inbox = std::pin::pin!(member.run_inbox());
+    tokio::select! {
+        () = &mut inbox => panic!("inbox ended before the prune"),
+        () = wait_local_call(member, "prune") => {},
+    }
+    let before = member.outbound.last_sequence();
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    member.lent.cancel.cancel();
+    timeout(Duration::from_secs(2), inbox).await.expect("inbox exits while prune is held");
+    release.send(()).expect("release prune");
+    holder.join().expect("holder");
+
+    let kills = || {
+        fixture.provisioner.calls.lock().expect("calls").iter().filter(|&&op| op == "kill").count()
+    };
+    assert_eq!(
+        (member.outbound.last_sequence(), kills()),
+        (before, 0),
+        "cancelled inbox must neither approve {request} nor delete"
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    Spawned::kill(member.as_ref()).await;
+    assert_eq!(
+        (at_exit.await.expect("exit was announced"), kills()),
+        (before, 1),
+        "teardown deletes without approving {request}"
+    );
+    assert_eq!(
+        exits.try_recv().expect("teardown exit").allocation_id,
+        Some(member.lent.allocation_id)
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_submits_approval_before_publishing_its_exit() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let before = member.outbound.last_sequence();
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("confirmed shutdown");
+    member.run_inbox().await;
+    assert_eq!(at_exit.await.expect("exit was announced"), before + 1);
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead inbox");
+    assert_eq!(mail.valid.len(), 1);
+    assert!(
+        matches!(mail.valid[0].frame(), Some(Frame::ShutdownApproved(approval)) if approval.request_id == request)
+    );
 }
 
 #[tokio::test]
 async fn a_held_lead_inbox_does_not_pin_shutdown_acknowledgement() {
     let fixture = Fixture::new().await;
     mailbox::seed(&fixture.member.lent.lead_inbox).expect("lead");
-    mailbox::write(&fixture.member.spec.inbox(), shutdown_mail()).expect("shutdown");
     let (release, holder) = hold_inbox(fixture.member.lent.lead_inbox.clone());
     let runner = tokio::spawn(Arc::clone(&fixture.member).run());
+    wait_for_inbox_poll(&fixture.member).await;
+    let request = CloudControl(fixture.member.clone()).request_shutdown().expect("owner shutdown");
     timeout(Duration::from_secs(2), runner)
         .await
         .expect("runner returns with held ack")
@@ -851,7 +933,7 @@ async fn a_held_lead_inbox_does_not_pin_shutdown_acknowledgement() {
                 assert_eq!(messages.len(), 1);
                 assert!(matches!(
                     serde_json::from_str::<Frame>(&messages[0].text),
-                    Ok(Frame::ShutdownApproved(_))
+                    Ok(Frame::ShutdownApproved(approval)) if approval.request_id == request
                 ));
                 break;
             }
@@ -1269,6 +1351,7 @@ impl Fixture {
         };
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
         let lent = Lent {
+            allocation_id: 1,
             lead_inbox: home.path().join("lead.json"),
             cancel: tokio_util::sync::CancellationToken::new(),
             dialogs: None,
@@ -2219,6 +2302,99 @@ async fn a_held_receipt_cannot_force_quiesce_before_its_full_observation_period(
     release.send(()).expect("release prune");
     holder.join().expect("inbox lock holder joins");
     assert!(matches!(observation.await, Some(Value::Prune(Ok(_)))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_remains_visible_to_later_waiters() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    for _ in 0..2 {
+        timeout(Duration::from_millis(1), member.confirmed_shutdown())
+            .await
+            .expect("the confirmation survives an earlier waiter");
+    }
+}
+
+#[tokio::test]
+async fn confirmed_shutdown_interrupts_quiescence_waiting_for_the_transition_lock() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let transition = member.transition.lock().await;
+    let mut quiesce = std::pin::pin!(member.quiesce_current());
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(quiesce.as_mut()).is_ready(), "lock is still held");
+    drop(transition);
+    member.run_inbox().await;
+    assert_eq!(fixture.suspends(), 0);
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead mail");
+    assert_eq!(mail.valid.len(), 1, "only shutdown approval, not a deferred suspend");
+    assert!(
+        matches!(mail.valid[0].frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_interrupts_both_pre_suspend_waits() {
+    for hold_stream in [true, false] {
+        let fixture = Fixture::new().await;
+        let member = &fixture.member;
+        let permit = if hold_stream {
+            *fixture.source.hold_release.lock().expect("hold release") =
+                Some(Arc::new(Notify::new()));
+            None
+        } else {
+            Some(member.gate.admit(Door::Rest).expect("REST open"))
+        };
+        let mut quiesce = std::pin::pin!(member.quiesce_current());
+        assert!(futures::poll!(quiesce.as_mut()).is_pending());
+        assert!(fixture.source.held.load(Ordering::SeqCst));
+        let before = Instant::now();
+        let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+        assert!(
+            futures::poll!(quiesce.as_mut()).is_ready(),
+            "shutdown must interrupt quiescence without a clock advance; hold_stream={hold_stream}"
+        );
+        assert_eq!(Instant::now(), before);
+        let state = member.gate.state();
+        assert!(!state.rest_open && !state.stream_open);
+        assert!(!fixture.provisioner.calls.lock().expect("calls").contains(&"suspend"));
+        if let Some(permit) = permit {
+            permit.finish(AttemptOutcome::Serve);
+        }
+        tokio::time::resume();
+        member.run_inbox().await;
+        let mail = mailbox::read(&member.lent.lead_inbox).expect("lead mail");
+        assert_eq!(mail.valid.len(), 1, "only the approval is expected; hold_stream={hold_stream}");
+        assert!(!mail.valid.iter().any(|row| row.text.contains("suspend deferred")));
+        assert!(mail.valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)));
+        tokio::time::pause();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_shutdown_awaits_an_already_issued_suspend() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let release = Arc::new(Notify::new());
+    fixture.provisioner.holds.lock().expect("holds").insert("suspend", release.clone());
+    let mut quiesce = std::pin::pin!(member.quiesce_current());
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    assert!(fixture.provisioner.calls.lock().expect("calls").contains(&"suspend"));
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    assert!(futures::poll!(quiesce.as_mut()).is_pending());
+    release.notify_one();
+    quiesce.await;
+    assert_eq!(fixture.suspends(), 1);
+    let calls_before = fixture.provisioner.calls.lock().expect("calls").len();
+    tokio::time::resume();
+    member.run_inbox().await;
+    assert_eq!(
+        &fixture.provisioner.calls.lock().expect("calls")[calls_before..],
+        &["kill", "state"]
+    );
+    assert!(mailbox::read(&member.lent.lead_inbox).expect("lead mail").valid.iter().any(|row| matches!(row.frame(), Some(Frame::ShutdownApproved(approved)) if approved.request_id == request)));
 }
 
 #[tokio::test]

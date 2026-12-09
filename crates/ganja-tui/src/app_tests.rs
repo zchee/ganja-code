@@ -10460,6 +10460,10 @@ struct HostedApp {
 
 impl HostedApp {
     async fn new() -> Self {
+        Self::with_lead(engine()).await
+    }
+
+    async fn with_lead(lead: Engine) -> Self {
         let home = TempDir::new().expect("fixture home");
         let storage = Storage::open(home.path().join("worker-storage"));
         let session = ganja_testkit::seed_session(&storage, 0);
@@ -10517,7 +10521,7 @@ impl HostedApp {
                 terminal: Duration::from_secs(2),
             },
         );
-        let engine = engine().with_teammates(
+        let engine = lead.with_teammates(
             Arc::clone(&registry),
             ganja_core::Backends::new().with(Arc::new(cloud)),
         );
@@ -10740,11 +10744,366 @@ async fn quitting_during_a_control_action_remains_bounded() {
         .expect("member-owned action is joined within the cleanup budget");
 }
 
+#[tokio::test]
+async fn automatic_answers_do_not_authorize_a_model_to_stop_a_hosted_teammate() {
+    for auto in [false, true] {
+        let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![
+            ganja_testkit::tool_call(
+                "send_message",
+                serde_json::json!({"to":"hosted", "message":{"type":"shutdown_request", "requestId":"example", "from":"team-lead", "timestamp":ganja_core::team::record::now_iso8601()}}),
+            ),
+            ganja_testkit::says("finished"),
+        ]);
+        let lead = Engine::new(
+            provider,
+            fake::MODEL,
+            Arc::new(ganja_tool::Registry::new(Vec::new())),
+            ganja_permission::Permissions::default(),
+        );
+        let mut hosted = HostedApp::with_lead(lead).await;
+        hosted.app = hosted.app.with_yolo(auto);
+        let registry = hosted.app.engine.teammates().expect("team").registry();
+        let inbox = registry.root().inbox_path(
+            registry.team(),
+            &ganja_core::team::MemberName::parse("hosted").expect("member"),
+        );
+        let before = fs::read(&inbox).expect("hosted inbox");
+        let mut events = hosted.app.engine.subscribe().await.expect("subscribe");
+        hosted
+            .app
+            .engine
+            .send(ganja_protocol::Command::SendPrompt {
+                text: "ask the teammate".into(),
+                mentions: vec![],
+                skills: vec![],
+                session_mentions: vec![],
+                peers: vec![],
+            })
+            .await
+            .expect("start model turn");
+        let seen = pump_turn(&mut hosted.app, &mut events).await;
+        assert!(seen.iter().any(|event| matches!(event, CoreEvent::PartUpdated {part, ..} if matches!(&part.body, PartBody::Tool {tool,state:ToolState::Error {error,..},..} if tool == "send_message" && error.contains("requires the owner's confirmation")))), "auto={auto}: {seen:?}");
+        assert!(!seen.iter().any(|event| matches!(event, CoreEvent::PermissionRequested { .. })));
+        assert_eq!(fs::read(&inbox).expect("hosted inbox"), before);
+        hosted.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_typed_shutdown_of_a_hosted_teammate_asks_before_anything_happens() {
+    let mut hosted = HostedApp::new().await;
+    let calls = hosted.provisioner.calls();
+    let team = hosted.app.engine.teammates().expect("team");
+    let registry = Arc::clone(team.registry());
+    let path = registry.root().inbox_path(
+        registry.team(),
+        &ganja_core::team::MemberName::parse("hosted").expect("member"),
+    );
+    let before = fs::read(&path).expect("hosted inbox");
+    hosted.app.team_dialog = None;
+    hosted.app.run_team_line(command::Team::Shutdown { member: Some("HOSTED".to_owned()) }).await;
+    let mut display = terminal(100, 32);
+    hosted.app.draw(&mut display).expect("confirmation renders");
+    let visible = screen(&display);
+    assert!(visible.contains("> Cancel") && visible.contains("Shut down hosted"), "{visible}");
+    assert!(hosted.app.cloud_controls.is_empty());
+    assert_eq!(fs::read(&path).expect("hosted inbox"), before);
+    assert_eq!(hosted.provisioner.calls(), calls);
+    hosted.app.handle(key(KeyCode::Down, KeyModifiers::NONE)).await.expect("select affirmative");
+    hosted.app.handle(key(KeyCode::Enter, KeyModifiers::NONE)).await.expect("confirm");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hosted.provisioner.worker("hosted").is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("confirmed worker stops");
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_whole_team_shutdown_leaves_hosted_teammates_for_their_own_confirmation() {
+    let directory = temporary();
+    let lead = Engine::persistent(
+        Arc::new(FakeProvider::default()),
+        fake::MODEL,
+        Arc::new(ganja_tool::Registry::new(Vec::new())),
+        ganja_permission::Permissions::default(),
+        Storage::open(directory.path().join("lead-storage")),
+    );
+    let mut hosted = HostedApp::with_lead(lead).await;
+    let team = hosted.app.engine.teammates().expect("team");
+    let registry = Arc::clone(team.registry());
+    team.start(
+        ganja_testkit::spawn_with_prompt("local", Some("in-process"), "hello"),
+        &ganja_testkit::caller(hosted._home.path()),
+        &ganja_testkit::AllowSpawn,
+    )
+    .await
+    .expect("local teammate joins");
+    let inbox = |name| {
+        registry.root().inbox_path(
+            registry.team(),
+            &ganja_core::team::MemberName::parse(name).expect("member"),
+        )
+    };
+    let before = fs::read(inbox("hosted")).expect("hosted inbox");
+    let calls = hosted.provisioner.calls();
+    hosted.app.team_dialog = None;
+    hosted.app.run_team_line(command::Team::Shutdown { member: None }).await;
+    let mut display = terminal(140, 32);
+    hosted.app.draw(&mut display).expect("notice draws");
+    let visible = screen(&display);
+    assert!(visible.contains("confirm shutdown separately for: hosted"), "{visible}");
+    let local = ganja_core::team::mailbox::read(&inbox("local")).expect("local inbox");
+    assert_eq!(
+        local
+            .valid
+            .iter()
+            .filter(|row| matches!(
+                row.frame(),
+                Some(ganja_protocol::team::Frame::ShutdownRequest(_))
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(inbox("hosted")).expect("hosted inbox"), before);
+    assert_eq!(hosted.provisioner.calls(), calls);
+    hosted.close().await;
+}
+
 fn hosted_dialog() -> component::team::Team {
     component::team::Team::new(
         vec![team_row("hosted", ganja_protocol::MemberBackend::Cloud, false, &[])],
         Vec::new(),
     )
+}
+
+fn click_rendered_text(rendered: &str, label: &str) -> AppEvent {
+    let (column, row) = rendered
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let (prefix, _) = line.split_once(label)?;
+            Some((unicode_width::UnicodeWidthStr::width(prefix), row))
+        })
+        .expect("click target is visible");
+    AppEvent::Term(TermEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: column.try_into().expect("terminal column"),
+        row: row.try_into().expect("terminal row"),
+        modifiers: KeyModifiers::NONE,
+    }))
+}
+
+async fn hosted_confirmation_checks(action: isize, affirmative: &str, consequence: &str) {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let mut hosted = HostedApp::new().await;
+    let registry = Arc::clone(hosted.app.engine.teammates().expect("team").registry());
+    let control = ganja_teammate_cloud::control(&registry, "hosted").expect("live control");
+    let calls = hosted.provisioner.calls();
+    let phase = control.phase();
+    for input in
+        ["cancel", "escape", "enter", "body", "outside", "shrink", "narrow", "stale", "confirm"]
+    {
+        let mut display = terminal(100, 32);
+        let mut dialog = component::team::Team::new(
+            ["HOSTED", "hosted"]
+                .map(|name| team_row(name, ganja_protocol::MemberBackend::Cloud, false, &[]))
+                .into(),
+            Vec::new(),
+        );
+        if input != "stale" {
+            dialog.move_selection(1);
+        }
+        hosted.app.team_dialog = Some(dialog);
+        hosted.app.draw(&mut display).expect("draw roster");
+        hosted
+            .app
+            .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("open selected member");
+        for _ in 0..action {
+            hosted.app.handle(key(KeyCode::Down, KeyModifiers::NONE)).await.expect("select action");
+        }
+        hosted
+            .app
+            .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("open confirmation");
+        hosted.app.draw(&mut display).expect("draw confirmation");
+        let visible = screen(&display);
+        assert!(
+            visible.contains("> Cancel") && visible.contains(consequence),
+            "{input}: {visible}"
+        );
+        match input {
+            "cancel" | "body" => {
+                let label = if input == "cancel" { "> Cancel" } else { consequence };
+                hosted
+                    .app
+                    .handle(click_rendered_text(&visible, label))
+                    .await
+                    .expect("click handled");
+                hosted.app.draw(&mut display).expect("draw click result");
+                let after = screen(&display);
+                if input == "cancel" {
+                    assert!(
+                        after.contains("Spawn teammate") && !after.contains(consequence),
+                        "{after}"
+                    );
+                } else {
+                    assert!(after.contains("> Cancel") && after.contains(consequence), "{after}");
+                }
+            }
+            "outside" => {
+                hosted
+                    .app
+                    .handle(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: 0,
+                        row: 0,
+                        modifiers: KeyModifiers::NONE,
+                    })))
+                    .await
+                    .expect("outside click handled");
+                assert!(hosted.app.team_dialog.is_none());
+            }
+            "escape" => {
+                hosted.app.handle(key(KeyCode::Esc, KeyModifiers::NONE)).await.expect("cancel");
+            }
+            "enter" => {
+                hosted.app.handle(key(KeyCode::Enter, KeyModifiers::NONE)).await.expect("cancel");
+            }
+            "shrink" | "narrow" => {
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("select affirmative");
+                hosted.app.draw(&mut display).expect("draw selected affirmative");
+                assert!(screen(&display).contains(&format!("> {affirmative}")));
+                let (width, height) = if input == "shrink" { (100, 13) } else { (36, 32) };
+                display.backend_mut().resize(width, height);
+                hosted
+                    .app
+                    .handle(AppEvent::Term(TermEvent::Resize(width, height)))
+                    .await
+                    .expect("handle resize");
+                if input == "shrink" {
+                    hosted
+                        .app
+                        .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                        .await
+                        .expect("immediate key");
+                }
+                hosted.app.draw(&mut display).expect("draw clipped confirmation");
+                let clipped = screen(&display);
+                assert!(
+                    clipped.contains("> Cancel") && !clipped.contains(affirmative),
+                    "{input}: {clipped}"
+                );
+                hosted
+                    .app
+                    .handle(click_rendered_text(&clipped, "> Cancel"))
+                    .await
+                    .expect("interior click while clipped");
+                hosted.app.draw(&mut display).expect("draw after clipped click");
+                assert_eq!(screen(&display), clipped, "a clipped dialog ignores interior clicks");
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("move while clipped");
+                hosted
+                    .app
+                    .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .expect("enter while clipped");
+            }
+            "stale" | "confirm" => {
+                hosted
+                    .app
+                    .handle(key(KeyCode::Down, KeyModifiers::NONE))
+                    .await
+                    .expect("select affirmative");
+                hosted
+                    .app
+                    .handle(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .expect("confirm selected member");
+            }
+            _ => unreachable!(),
+        }
+        if input != "confirm" {
+            assert!(hosted.app.cloud_controls.is_empty(), "{input} admitted an owner action");
+            assert_eq!(control.phase(), phase, "{input} changed the live member phase");
+            assert_eq!(hosted.provisioner.calls(), calls, "{input} reached the provisioner");
+        }
+    }
+    if action == 4 {
+        assert_eq!(hosted.app.cloud_controls.len(), 1, "one revert report admitted");
+        hosted.settled().await;
+        let mut display = terminal(100, 32);
+        hosted.app.draw(&mut display).expect("draw report outcome");
+        assert!(screen(&display).contains("stored history invalidated"));
+        assert_eq!(hosted.provisioner.calls(), calls, "report-only makes no remote call");
+    } else {
+        hosted.settled().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hosted.provisioner.worker("hosted").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("selected worker deleted");
+        assert_eq!(
+            hosted
+                .provisioner
+                .calls()
+                .iter()
+                .filter(|(op, name)| *op == ProvisionOperation::Kill && name == "hosted")
+                .count(),
+            1
+        );
+    }
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(
+        1,
+        "Shut down hosted",
+        "Finish the current turn, then delete the worker.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retirement_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(3, "Retire", "Deletion is final; absence must still be confirmed.")
+        .await;
+}
+
+#[tokio::test]
+async fn reporting_a_revert_requires_visible_consent_for_the_exact_hosted_row() {
+    hosted_confirmation_checks(
+        4,
+        "Report external revert",
+        "Confirm you have ALREADY reverted this worker outside ganja.",
+    )
+    .await;
 }
 
 #[tokio::test]

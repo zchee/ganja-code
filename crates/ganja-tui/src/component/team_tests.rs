@@ -109,7 +109,12 @@ fn message_and_shutdown_on_a_hosted_row_match_a_local_rows_effects() {
             assert_eq!(dialog.submit(), None, "hosted Shutdown needs confirmation");
             dialog.move_selection(1);
         }
-        assert_eq!(dialog.submit(), Some(Effect::Shutdown("member".into())));
+        let expected = if backend == MemberBackend::Cloud {
+            Effect::ConfirmedShutdown("member".into())
+        } else {
+            Effect::Shutdown("member".into())
+        };
+        assert_eq!(dialog.submit(), Some(expected));
     }
 }
 
@@ -140,7 +145,7 @@ fn a_hosted_shutdown_requires_a_visible_confirmation() {
         assert_eq!(dialog.click(AREA, 8, line as u16), None, "click only highlights");
     }
     assert!(dialog.selection_visible(AREA));
-    assert_eq!(dialog.submit(), Some(Effect::Shutdown("hosted".into())));
+    assert_eq!(dialog.submit(), Some(Effect::ConfirmedShutdown("hosted".into())));
     assert_eq!(dialog.submit(), None, "repeated Enter cannot send twice");
 }
 
@@ -463,6 +468,30 @@ fn a_short_action_window_follows_selection_and_maps_the_drawn_row() {
 }
 
 #[test]
+fn a_clipped_target_prevents_retirement_and_reporting_an_external_revert() {
+    let name = "w".repeat(64);
+    for (index, action) in [(3, CloudAction::Retire), (4, CloudAction::ReportRevert)] {
+        let area = Rect::new(0, 0, 68, 20);
+        let mut dialog = Team::new(vec![row(&name, MemberBackend::Cloud, &[])], Vec::new());
+        dialog.submit();
+        dialog.move_selection(index);
+        assert_eq!(dialog.submit(), None);
+        dialog.move_selection(1);
+        let layout = dialog.visible_layout(area, &Theme::default());
+        let width = usize::from(layout.popup.width - 2);
+        assert!(name.width() > width);
+        assert!(super::MARKER.width() + action.label().width() <= width);
+        let screen = rendered(&dialog, area);
+        for line in action.confirmation() {
+            assert!(screen.contains(line), "{screen}");
+        }
+        assert!(!layout.rows.iter().any(|row| row.option == Some(1)), "{screen}");
+        dialog.clamp_selection(area);
+        assert_eq!(dialog.submit(), None, "Enter cannot dispatch {action:?}");
+    }
+}
+
+#[test]
 fn short_confirmations_keep_the_target_visible_before_offering_consent() {
     for action in [CloudAction::Retire, CloudAction::ReportRevert] {
         for notice in [false, true] {
@@ -484,8 +513,8 @@ fn short_confirmations_keep_the_target_visible_before_offering_consent() {
                     "{action:?}, body {body}, notice {notice}:\n{screen}"
                 );
                 assert_eq!(screen.contains("hosted"), body >= 2, "{screen}");
-                assert_eq!(screen.contains(action.label()), body >= 3, "{screen}");
-                assert_eq!(layout.rows.iter().any(|row| row.option == Some(1)), body >= 3);
+                assert!(!screen.contains(action.label()), "{screen}");
+                assert!(!layout.rows.iter().any(|row| row.option == Some(1)), "{screen}");
                 if body >= 2 {
                     assert!(layout.rows[0].line.to_string().contains("hosted"), "{screen}");
                 }
@@ -529,7 +558,7 @@ fn a_long_confirmation_target_yields_to_the_omission_cue() {
         assert!(name.starts_with("a-very"), "{name}");
         assert!(name.ends_with('\u{2026}'), "{name}");
         assert_eq!(name.width(), usize::from(layout.popup.width - 2));
-        assert!(layout.rows.iter().any(|row| row.option == Some(1)));
+        assert!(!layout.rows.iter().any(|row| row.option == Some(1)));
     }
 }
 

@@ -47,6 +47,7 @@ impl Fixture {
         };
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
         let lent = Lent {
+            allocation_id: 1,
             lead_inbox: PathBuf::from("/unused/lead.json"),
             cancel: tokio_util::sync::CancellationToken::new(),
             dialogs: None,

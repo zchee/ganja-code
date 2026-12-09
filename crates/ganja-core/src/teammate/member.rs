@@ -208,9 +208,11 @@ impl MemberPostbox {
     /// registry registers under, so it needs no file to be known — and it is
     /// listed first, once, whatever the file says, which is the invariant the
     /// tool's last rung reads (`ganja-tool`'s [`Peer::lead`]).
-    fn peers(&self, file: Option<&TeamFile>) -> Vec<Peer> {
-        let mut peers =
-            vec![Peer { name: LEAD.to_owned(), description: Some(LEADS.to_owned()), lead: true }];
+    fn peers(&self, file: Option<&TeamFile>) -> Vec<postbox::Recipient> {
+        let mut peers = vec![postbox::Recipient {
+            peer: Peer { name: LEAD.to_owned(), description: Some(LEADS.to_owned()), lead: true },
+            hosted: false,
+        }];
         let Some(file) = file else {
             return peers;
         };
@@ -221,13 +223,15 @@ impl MemberPostbox {
                 // Not in its own roster: there is nothing to say to yourself
                 // that a turn cannot say directly.
                 .filter(|member| !member.name.eq_ignore_ascii_case(self.sender.as_str()))
-                .map(|member| Peer {
-                    name: member.name.clone(),
-                    // The backend word here is Claude's own (`tmux`,
-                    // `in-process`), because a TeamFile carries only Claude's
-                    // vocabulary — where the lead's roster speaks ganja's.
-                    description: Some(postbox::peer_description(member.surface().backend_type())),
-                    lead: false,
+                .map(|member| postbox::Recipient {
+                    hosted: member.backend_type.as_deref() == Some("cloud"),
+                    peer: Peer {
+                        name: member.name.clone(),
+                        description: Some(postbox::peer_description(
+                            member.surface().backend_type(),
+                        )),
+                        lead: false,
+                    },
                 }),
         );
 
@@ -236,8 +240,10 @@ impl MemberPostbox {
 
     /// The member `name` names, matched as the team's own names are: case
     /// insensitively, with the canonical spelling coming back off the roster.
-    fn recipient(&self, file: Option<&TeamFile>, name: &str) -> Option<Peer> {
-        self.peers(file).into_iter().find(|peer| peer.name.eq_ignore_ascii_case(name))
+    fn recipient(&self, file: Option<&TeamFile>, name: &str) -> Option<postbox::Recipient> {
+        self.peers(file)
+            .into_iter()
+            .find(|recipient| recipient.peer.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -271,7 +277,7 @@ impl team::Postbox for MemberPostbox {
     }
 
     fn roster(&self) -> Vec<Peer> {
-        self.peers(self.read_team().as_ref())
+        self.peers(self.read_team().as_ref()).into_iter().map(|recipient| recipient.peer).collect()
     }
 }
 

@@ -140,6 +140,28 @@ impl CloudControl {
         self.0.phase()
     }
 
+    /// Records the owner's confirmed shutdown without waiting for the current turn.
+    ///
+    /// Returns the request id used for approval after the current turn finishes.
+    /// The owner can still retire the worker without waiting for the turn; if
+    /// retirement wins, the member exits without approving this request.
+    /// Refuses if another owner action is running or the member is already stopping.
+    /// A turn or suspend whose admission races confirmation may still start;
+    /// the inbox loop starts neither once it observes the request.
+    pub fn request_shutdown(&self) -> Result<String, ControlAdmissionError> {
+        let task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Err(ControlAdmissionError::Busy);
+        }
+        if !self.0.active() {
+            return Err(ControlAdmissionError::Cancelled);
+        }
+        let id = ganja_protocol::uuidv7();
+        self.0.shutdown_id.set(id.clone()).map_err(|_| ControlAdmissionError::Cancelled)?;
+        self.0.shutdown_wake.notify_one();
+        Ok(id)
+    }
+
     /// Admits one member-owned action without waiting for lifecycle I/O.
     ///
     /// Remote work is bounded by the configured budgets: launch and resume each
@@ -168,14 +190,17 @@ impl CloudControl {
     /// the member's cleanup joins the task before deleting the worker.
     ///
     /// # Errors
-    /// Returns a typed refusal when another action is unfinished, shutdown has
-    /// started, or there is no asynchronous runtime to own the task.
+    /// Returns a typed refusal if another action is unfinished, cleanup has
+    /// started, or no asynchronous runtime can own the task. While a confirmed
+    /// shutdown waits for a turn, only [`ControlAction::Retire`] is admitted.
     pub fn admit(&self, action: ControlAction) -> Result<ControlOperation, ControlAdmissionError> {
         let mut task = self.0.control_task.try_lock().map_err(|_| ControlAdmissionError::Busy)?;
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
             return Err(ControlAdmissionError::Busy);
         }
-        if self.0.lent.cancel.is_cancelled() {
+        if self.0.lent.cancel.is_cancelled()
+            || (action != ControlAction::Retire && self.0.shutdown_id.get().is_some())
+        {
             return Err(ControlAdmissionError::Cancelled);
         }
         let runtime = tokio::runtime::Handle::try_current()
@@ -341,6 +366,8 @@ pub struct CloudMember {
     gate: Arc<WorkerGate>,
     transition: AsyncMutex<()>,
     control_task: AsyncMutex<Option<JoinHandle<()>>>,
+    shutdown_id: std::sync::OnceLock<String>,
+    shutdown_wake: tokio::sync::Notify,
     phase: Mutex<PhaseVersion>,
     session: Mutex<Option<SessionId>>,
     recent: Mutex<VecDeque<String>>,
@@ -359,6 +386,10 @@ pub struct CloudMember {
     outbound: Lane,
     notifications: Mutex<VecDeque<Receipt>>,
     final_observed: AtomicBool,
+    #[cfg(test)]
+    outbound_at_exit: Mutex<Option<oneshot::Sender<u64>>>,
+    #[cfg(test)]
+    pruned_barrier: Mutex<Option<(String, Arc<tokio::sync::Barrier>)>>,
     #[cfg(test)]
     seal_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -442,6 +473,8 @@ impl CloudMember {
             gate,
             transition: AsyncMutex::new(()),
             control_task: AsyncMutex::new(None),
+            shutdown_id: std::sync::OnceLock::new(),
+            shutdown_wake: tokio::sync::Notify::new(),
             phase: Mutex::new(PhaseVersion {
                 phase: Phase::Creating,
                 epoch: PhaseEpoch(0),
@@ -464,6 +497,10 @@ impl CloudMember {
             outbound: Lane::new(),
             notifications: Mutex::new(VecDeque::new()),
             final_observed: AtomicBool::new(false),
+            #[cfg(test)]
+            outbound_at_exit: Mutex::new(None),
+            #[cfg(test)]
+            pruned_barrier: Mutex::new(None),
             #[cfg(test)]
             seal_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -730,7 +767,7 @@ impl CloudMember {
             }
             ControlAction::Retire => {
                 self.lent.cancel.cancel();
-                self.cleanup_locked().await;
+                self.cleanup_locked(None).await;
                 if self.phase() == Phase::Gone {
                     ControlOutcome::Completed
                 } else {
@@ -922,17 +959,26 @@ impl CloudMember {
         let _transition = tokio::select! {
             biased;
             () = self.lent.cancel.cancelled() => return,
+            () = self.confirmed_shutdown() => return,
             transition = self.transition.lock() => transition,
         };
-        if !self.active() || self.phase_epoch() != epoch {
+        if self.shutdown_id.get().is_some() || !self.active() || self.phase_epoch() != epoch {
             return;
         }
         self.set_phase(Phase::Quiescing);
         self.gate.close();
-        if let Some(events) = &self.events
-            && timeout(delivery::OBSERVATION, events.hold()).await.is_err()
-        {
-            self.barrier_failed.store(true, Ordering::SeqCst);
+        if let Some(events) = &self.events {
+            let held = tokio::select! {
+                biased;
+                () = self.confirmed_shutdown() => return,
+                result = timeout(delivery::OBSERVATION, events.hold()) => result,
+            };
+            if held.is_err() {
+                self.barrier_failed.store(true, Ordering::SeqCst);
+            }
+        }
+        if self.shutdown_id.get().is_some() {
+            return;
         }
         if self.barrier_failed.load(Ordering::SeqCst) {
             self.reopen();
@@ -942,7 +988,15 @@ impl CloudMember {
             .await;
             return;
         }
-        if self.gate.drain_rest(self.runtime.deadlines.quiesce).await == Drain::Deferred {
+        let drain = tokio::select! {
+            biased;
+            () = self.confirmed_shutdown() => return,
+            result = self.gate.drain_rest(self.runtime.deadlines.quiesce) => result,
+        };
+        if self.shutdown_id.get().is_some() {
+            return;
+        }
+        if drain == Drain::Deferred {
             self.set_phase(Phase::SuspendDeferred);
             self.reopen();
             self.mail("a request to the worker is still outstanding; suspend deferred".to_owned())
@@ -952,6 +1006,9 @@ impl CloudMember {
         if self.gate.state().uncertain {
             self.reopen();
             self.report_uncertainty().await;
+            return;
+        }
+        if self.shutdown_id.get().is_some() {
             return;
         }
         self.set_phase(Phase::Suspending);
@@ -997,11 +1054,11 @@ impl CloudMember {
     }
 
     async fn cleanup(&self) {
-        self.cleanup_work().await;
+        self.cleanup_work(None).await;
         self.observe_final().await;
     }
 
-    async fn cleanup_work(&self) {
+    async fn cleanup_work(&self, shutdown_request: Option<&str>) {
         self.lent.cancel.cancel();
         {
             let mut task = self.control_task.lock().await;
@@ -1012,10 +1069,10 @@ impl CloudMember {
             *task = None;
         }
         let _transition = self.transition.lock().await;
-        self.cleanup_locked().await;
+        self.cleanup_locked(shutdown_request).await;
     }
 
-    async fn cleanup_locked(&self) {
+    async fn cleanup_locked(&self, shutdown_request: Option<&str>) {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1044,12 +1101,27 @@ impl CloudMember {
             ))
             .await;
         }
+        // Retirement can seal outbound as soon as the lead sees the exit.
+        if let Some(request_id) = shutdown_request {
+            self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
+                request_id: request_id.to_owned(),
+                from: self.spec.name.as_str().to_owned(),
+                timestamp: record::now_iso8601(),
+                pane_id: None,
+                backend_type: Some("cloud".to_owned()),
+            }));
+        }
         self.announce_exit();
     }
 
     fn announce_exit(&self) {
         if !self.exited.swap(true, Ordering::SeqCst) {
+            #[cfg(test)]
+            if let Some(witness) = self.outbound_at_exit.lock().expect("exit witness").take() {
+                let _ = witness.send(self.outbound.last_sequence());
+            }
             let _ = self.lent.exits.send(Exited {
+                allocation_id: Some(self.lent.allocation_id),
                 name: self.spec.name.as_str().to_owned(),
                 cli: None,
                 backend: MemberBackend::Cloud,
@@ -1135,18 +1207,31 @@ impl CloudMember {
         }
     }
 
+    async fn confirmed_shutdown(&self) {
+        while self.shutdown_id.get().is_none() {
+            self.shutdown_wake.notified().await;
+        }
+    }
+
     async fn observe_io(
         &self,
         payload: Payload,
         mut debt: Option<&mut Option<PhaseEpoch>>,
     ) -> Option<Value> {
+        if self.shutdown_id.get().is_some() {
+            return None;
+        }
         let mut receipt = self.inbound.submit(payload).ok()?;
         loop {
             let observation = tokio::select! {
                 biased;
                 () = self.lent.cancel.cancelled() => return None,
+                () = self.confirmed_shutdown() => return None,
                 observation = receipt.observe(delivery::OBSERVATION) => observation,
             };
+            if self.shutdown_id.get().is_some() {
+                return None;
+            }
             match observation {
                 Observation::Final(value) => return Some(value),
                 Observation::PendingQueued | Observation::Late => {
@@ -1216,6 +1301,12 @@ impl CloudMember {
         reason: Option<FinishReason>,
         text: String,
     ) -> Result<(), &'static str> {
+        // Only worker-authored text needs disambiguation from the member's own frames.
+        let text = if Frame::reserved_kind(&text).is_some() {
+            format!("Worker reply:\n{text}")
+        } else {
+            text
+        };
         let result = self.result_payload(text).prepare();
         let idle = self.idle_payload(reason).map(Payload::prepare);
         #[cfg(test)]
@@ -1599,25 +1690,15 @@ impl CloudMember {
     }
 
     async fn run_inbox(&self) {
-        while self.active() {
+        'inbox: while self.active() {
+            if self.shutdown_id.get().is_some() {
+                break;
+            }
             let mut snapshot = self.read_inbox(None).await;
             let mut debt = None;
             let mut carried = false;
             'snapshots: while let Some(messages) = snapshot {
                 if !self.active() {
-                    return;
-                }
-                if let Some((_, message, request)) = runner::shutdown_ahead(&messages) {
-                    self.cleanup_work().await;
-                    self.enqueue(Payload::prune(self.spec.inbox(), std::slice::from_ref(message)));
-                    self.frame(&Frame::ShutdownApproved(ganja_protocol::team::ShutdownApproved {
-                        request_id: request.request_id,
-                        from: self.spec.name.as_str().to_owned(),
-                        timestamp: record::now_iso8601(),
-                        pane_id: None,
-                        backend_type: Some("cloud".to_owned()),
-                    }));
-                    self.observe_final().await;
                     return;
                 }
                 let mut queued_turns = messages.iter().filter(|row| starts_turn(row)).count();
@@ -1641,10 +1722,31 @@ impl CloudMember {
                     ) {
                         break 'snapshots;
                     }
+                    #[cfg(test)]
+                    {
+                        let barrier = self
+                            .pruned_barrier
+                            .lock()
+                            .expect("prune barrier")
+                            .take_if(|(text, _)| *text == message.text);
+                        if let Some((_, barrier)) = barrier {
+                            barrier.wait().await;
+                            barrier.wait().await;
+                        }
+                    }
                     if !self.active() {
                         return;
                     }
+                    if self.shutdown_id.get().is_some() {
+                        break 'inbox;
+                    }
                     if !starts_turn {
+                        if Frame::reserved_kind(&message.text) == Some("shutdown_request") {
+                            self.remember(
+                                "ignored inbox shutdown request; owner confirmation required"
+                                    .to_owned(),
+                            );
+                        }
                         continue;
                     }
                     queued_turns -= 1;
@@ -1681,10 +1783,23 @@ impl CloudMember {
                 snapshot = self.read_inbox(Some(&mut debt)).await;
                 carried = true;
             }
+            if self.shutdown_id.get().is_some() {
+                break;
+            }
             if let Some(epoch) = debt {
                 self.quiesce(epoch).await;
             }
-            tokio::select! { () = self.lent.cancel.cancelled() => break, () = tokio::time::sleep(runner::POLL) => {} }
+            tokio::select! {
+                () = self.lent.cancel.cancelled() => return,
+                () = self.confirmed_shutdown() => {},
+                () = tokio::time::sleep(runner::POLL) => {},
+            }
+        }
+        if self.active()
+            && let Some(request) = self.shutdown_id.get()
+        {
+            self.cleanup_work(Some(request)).await;
+            self.observe_final().await;
         }
     }
 }

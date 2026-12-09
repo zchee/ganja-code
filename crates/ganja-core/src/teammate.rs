@@ -960,6 +960,8 @@ pub trait Spawned: fmt::Debug + Send + Sync {
 /// of them missing.
 #[derive(Clone, Debug)]
 pub struct Lent {
+    /// Identifies this launch even when a later attempt reuses its member name.
+    pub allocation_id: usize,
     /// Where this member answers.
     pub lead_inbox: PathBuf,
     /// A child of the registry's own token, so one cancel ends every member
@@ -1004,6 +1006,8 @@ pub struct Lent {
 /// value for, so the one kind of member that could post one was a shim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exited {
+    /// The launch that ended; local panes report only their name.
+    pub allocation_id: Option<usize>,
     /// Which member.
     pub name: String,
     /// Which CLI it ran, and [`None`] for a `ganja` or `claude` pane, which
@@ -1616,6 +1620,7 @@ pub enum SpawnError {
 
 /// Owns an allocation until it is registered or its complete rollback has finished.
 struct PendingSpawn {
+    allocation_id: usize,
     registry: Arc<TeammateRegistry>,
     spec: SpawnSpec,
     spawned: Arc<dyn Spawned>,
@@ -1690,6 +1695,7 @@ impl PendingSpawn {
                 members.insert(
                     self.spec.name.as_str().to_owned(),
                     Arc::new(Member {
+                        allocation_id: self.allocation_id,
                         name: self.spec.name.clone(),
                         agent_id: self.spec.agent_id(),
                         backend: kind,
@@ -1866,6 +1872,7 @@ impl fmt::Debug for TeammateRegistry {
 /// ring, the liveness and the loop that used to sit here belong to whatever
 /// the backend spawned, and are read through it.
 struct Member {
+    allocation_id: usize,
     name: MemberName,
     agent_id: String,
     backend: MemberBackend,
@@ -1939,7 +1946,12 @@ impl TeammateRegistry {
     /// attached, the exit channel, and a [`Weak`](std::sync::Weak) back to
     /// here for the one thing a postbox needs.
     fn lend(self: &Arc<Self>) -> Lent {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let allocation_id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("allocation identifiers exhausted");
         Lent {
+            allocation_id,
             lead_inbox: self.lead_inbox(),
             cancel: self.cancel.child_token(),
             dialogs: self.dialog_surface(),
@@ -2098,8 +2110,8 @@ impl TeammateRegistry {
     /// The lead is always the first row and is always the only row with
     /// [`MemberView::is_lead`] set — the invariant `ganja-tool`'s roster
     /// depends on, held here rather than re-checked per call. A teammate that
-    /// has shut itself down is not listed: its record on disk is the lead's to
-    /// retire when it reads the `shutdown_approved`.
+    /// has shut itself down is not listed. The lead removes a hosted member's
+    /// record on the exit notice for its allocation, not on approval mail.
     #[must_use]
     pub fn view(&self) -> TeamView {
         let mut members = vec![MemberView {
@@ -2198,6 +2210,46 @@ impl TeammateRegistry {
     /// back.
     pub async fn retire(&self, teammate: &str) -> Result<bool, SpawnError> {
         Ok(!self.retire_all(&[teammate.to_owned()]).await?.is_empty())
+    }
+
+    /// Matches lifecycle notifications under the same lock that removes the member.
+    /// Name-only notifications remain valid for local panes, including external panes.
+    async fn retire_notice(
+        &self,
+        name: &str,
+        allocation: Option<usize>,
+        hosted_exit: bool,
+    ) -> bool {
+        let removed = {
+            let mut members = self.members();
+            let current = members.get(name);
+            let matches = match allocation {
+                Some(id) => current.is_some_and(|member| member.allocation_id == id),
+                None => {
+                    !hosted_exit
+                        && !current.is_some_and(|member| member.backend == MemberBackend::Cloud)
+                }
+            };
+            if !matches {
+                tracing::debug!(
+                    name,
+                    ?allocation,
+                    "ignoring lifecycle notification for a different or unconfirmed allocation"
+                );
+                return false;
+            }
+            members.remove(name)
+        };
+        if let Some(member) = &removed {
+            member.spawned.kill().await;
+        }
+        match self.unrecord(name).await {
+            Ok(unrecorded) => removed.is_some() || unrecorded,
+            Err(error) => {
+                tracing::warn!(teammate = name, %error, "could not remove the teammate's record from the team file");
+                removed.is_some()
+            }
+        }
     }
 
     /// [`TeammateRegistry::retire`] over a whole sweep: every surface ended,
@@ -2511,7 +2563,9 @@ impl TeammateRegistry {
                 }
             }
         };
-        let spawned = match backend.spawn(&spec, self.lend()).await {
+        let lent = self.lend();
+        let allocation_id = lent.allocation_id;
+        let spawned = match backend.spawn(&spec, lent).await {
             Ok(spawned) => spawned,
             Err(unsupported) => {
                 unseed_inbox(spec.inbox(), seeded, spec.name.as_str()).await;
@@ -2521,8 +2575,14 @@ impl TeammateRegistry {
         };
         let cancelled = self.cancel.child_token();
         let guard = cancelled.clone().drop_guard();
-        let pending =
-            PendingSpawn { registry: Arc::clone(self), spec, spawned, seeded, recording: None };
+        let pending = PendingSpawn {
+            allocation_id,
+            registry: Arc::clone(self),
+            spec,
+            spawned,
+            seeded,
+            recording: None,
+        };
         let (finished, result) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(
             async move {

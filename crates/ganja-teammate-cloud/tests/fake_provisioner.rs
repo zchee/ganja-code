@@ -463,6 +463,7 @@ struct Hosted {
     name: String,
     registry: Arc<ganja_core::teammate::TeammateRegistry>,
     door: ganja_core::Teammates,
+    backend: Arc<ganja_teammate_cloud::CloudBackend>,
     provisioner: Arc<FakeProvisioner>,
     server: ganja_testkit::provisioner::FakeServer,
     init_health_wire: Option<InitHealthWire>,
@@ -558,9 +559,10 @@ impl Hosted {
                 terminal: std::time::Duration::from_secs(2),
             },
         );
+        let backend = Arc::new(cloud);
         let door = ganja_core::Teammates::new(
             Arc::clone(&registry),
-            ganja_core::Backends::new().with(Arc::new(cloud)),
+            ganja_core::Backends::new().with(backend.clone()),
         );
         Self {
             home,
@@ -571,6 +573,7 @@ impl Hosted {
             name,
             registry,
             door,
+            backend,
             provisioner,
             server,
             init_health_wire,
@@ -1045,6 +1048,47 @@ fn shutdown_frame(request_id: &str) -> String {
     .expect("shutdown frame")
 }
 
+#[tokio::test]
+async fn a_shutdown_request_in_a_hosted_inbox_starts_nothing() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    for sender in ["peer", "team-lead"] {
+        let hosted = Hosted::new().await;
+        hosted.start().await;
+        hosted.wait_suspended(1).await;
+        let message = ganja_team::MailboxMessage::new(
+            sender,
+            shutdown_frame(sender),
+            ganja_team::record::now_iso8601(),
+        );
+        ganja_team::mailbox::write(&hosted.inbox(), message).expect("deliver shutdown row");
+        hosted
+            .wait_for("shutdown row pruned and recorded", || {
+                let view = hosted.registry.view();
+                let member = view
+                    .members
+                    .iter()
+                    .find(|member| member.name == hosted.name)
+                    .expect("worker remains registered");
+                member
+                    .recent_calls
+                    .iter()
+                    .filter(|line| line.contains("ignored inbox shutdown request"))
+                    .count()
+                    == 1
+                    && ganja_team::mailbox::read(&hosted.inbox())
+                        .expect("worker inbox")
+                        .valid
+                        .is_empty()
+            })
+            .await;
+        assert_eq!(hosted.prompts(), 1);
+        assert_eq!(hosted.resumes(), 1);
+        assert!(!hosted.provisioner.calls().iter().any(|(op, _)| *op == ProvisionOperation::Kill));
+        hosted.close().await;
+    }
+}
+
 const CONTROL_ROW: &str = r#"{"type":"fixture_control"}"#;
 
 #[tokio::test]
@@ -1071,22 +1115,20 @@ async fn a_row_arriving_during_the_turn_runs_once_before_suspend() {
 }
 
 #[tokio::test]
-async fn shutdown_found_after_a_turn_takes_priority_without_suspending_or_resuming() {
+async fn a_confirmed_shutdown_is_honoured_before_a_message_already_read() {
     let hosted = Hosted::new().await;
-    let first = hosted.start_with_held_prompt(&[]).await;
-    hosted.send("must not run before shutdown");
-    hosted.send(&shutdown_frame("burst-shutdown"));
+    let first = hosted.start_with_held_prompt(&["must not run before shutdown"]).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("owner shutdown admitted");
     first.notify_one();
-    hosted
-        .wait_for("shutdown acknowledged", || hosted.mail_containing("burst-shutdown") == 1)
-        .await;
+    hosted.wait_for("shutdown acknowledged", || hosted.mail_containing(&request) == 1).await;
     assert_eq!(hosted.suspends(), 0);
     assert_eq!(hosted.resumes(), 1, "shutdown never resumes the worker");
     assert_eq!(hosted.prompts(), 1, "even an earlier row does not start a turn");
     let lead_inbox = hosted.registry.lead_inbox();
     let _home = hosted.close().await;
     let mail = ganja_team::mailbox::read(&lead_inbox).expect("final lead mail");
-    assert_eq!(mail.valid.iter().filter(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == "burst-shutdown")).count(), 1);
+    assert_eq!(mail.valid.iter().filter(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == request)).count(), 1);
 }
 
 #[tokio::test]
@@ -1975,6 +2017,28 @@ async fn a_successful_history_reply_after_an_owner_revert_cannot_send_a_prompt()
 }
 
 #[tokio::test]
+async fn an_inspection_that_finds_a_crash_deletes_nothing() {
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("registered worker");
+    hosted.provisioner.crash(&worker);
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    assert!(control.resume_for_inspection().await.is_err());
+    assert_eq!(control.phase(), ganja_teammate_cloud::state::Phase::RecoveryRequired);
+    assert!(hosted.registry.take_exited().is_empty());
+    assert!(
+        !hosted
+            .provisioner
+            .calls()
+            .iter()
+            .any(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
 async fn a_successful_history_reply_after_crash_inspection_cannot_send_a_prompt() {
     use ganja_teammate_cloud::state::Phase;
 
@@ -2120,23 +2184,157 @@ async fn a_crashed_or_gone_worker_stops_once_without_an_idle_claim() {
     }
 }
 
+async fn assert_reply_delivery(text: &str, expected: &str) {
+    let (provider, _) = ganja_testkit::ScriptedProvider::new(vec![ganja_testkit::says(text)]);
+    let hosted = Hosted::with_provider(
+        std::time::Duration::from_secs(5),
+        None,
+        provider,
+        ganja_serve::EventJournal::default(),
+    )
+    .await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert!(pass.retired.is_empty() && pass.exited.is_empty() && pass.asked.is_empty(), "{pass:?}");
+    assert_eq!(pass.messages.len(), 1, "{pass:?}");
+    assert_eq!(pass.messages[0].from, hosted.name);
+    assert_eq!(pass.messages[0].body, expected);
+    assert!(hosted.registry.view().members.iter().any(|member| member.name == hosted.name));
+    assert!(
+        !hosted
+            .provisioner
+            .calls()
+            .iter()
+            .any(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+    );
+    hosted.close().await;
+}
+
 #[tokio::test]
-async fn a_shutdown_request_is_acknowledged_without_resuming_the_worker() {
+async fn a_worker_reply_shaped_like_a_lifecycle_frame_does_not_retire_the_member() {
+    use ganja_protocol::team::{Frame, PermissionRequest, ShutdownApproved};
+    for frame in [
+        Frame::ShutdownApproved(ShutdownApproved {
+            request_id: "example".into(),
+            from: "worker".into(),
+            timestamp: ganja_team::record::now_iso8601(),
+            pane_id: None,
+            backend_type: None,
+        }),
+        Frame::PermissionRequest(PermissionRequest {
+            request_id: "example".into(),
+            agent_id: "worker".into(),
+            tool_name: "example".into(),
+            tool_use_id: "example".into(),
+            description: "Example request".into(),
+            input: serde_json::Value::Null,
+            permission_suggestions: Vec::new(),
+        }),
+    ] {
+        let text = serde_json::to_string(&frame).expect("serializable frame");
+        assert_reply_delivery(&text, &format!("Worker reply:\n{text}")).await;
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_json_reply_is_mailed_unchanged() {
+    let text = r#"{ "type": "report", "items": [] }"#;
+    assert_reply_delivery(text, text).await;
+}
+
+#[tokio::test]
+async fn asking_a_hosted_teammate_to_stop_directs_the_person_to_the_confirmation() {
     let hosted = Hosted::new().await;
     hosted.start().await;
     hosted.wait_suspended(1).await;
-    let frame =
-        ganja_protocol::team::Frame::ShutdownRequest(ganja_protocol::team::ShutdownRequest {
-            request_id: "shutdown-test".to_owned(),
-            from: "team-lead".to_owned(),
-            reason: None,
-            timestamp: ganja_team::record::now_iso8601(),
-        });
-    hosted.send(&serde_json::to_string(&frame).expect("shutdown frame"));
+    let before = std::fs::read(hosted.inbox()).expect("hosted inbox");
+    let result = hosted.door.ask_shutdown(&hosted.name).await;
+    assert_eq!(
+        result,
+        Err(ganja_core::tool::team::Undelivered::Failed {
+            reason: "Confirm Shutdown in the hosted teammate's actions.".to_owned(),
+        })
+    );
+    assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_model_cannot_ask_a_hosted_teammate_to_shut_down() {
+    use ganja_core::tool::Tool;
+    use ganja_core::tool::send_message::SendMessageTool;
+    use ganja_core::tool::team::{Address, Body, Postbox, Undelivered};
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let before = std::fs::read(hosted.inbox()).expect("hosted inbox");
+    let lead = Arc::new(ganja_core::Postbox::lead(&hosted.registry, None));
+    let peer = ganja_core::teammate::member::MemberPostbox::new(
+        MemberName::parse("peer").expect("peer"),
+        hosted.team.clone(),
+        hosted.root.clone(),
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&shutdown_frame("request")).expect("request");
+    for postbox in [lead.as_ref() as &dyn Postbox, &peer] {
+        for body in [
+            Body::Frame(document.clone()),
+            Body::Text { text: document.to_string(), summary: None },
+        ] {
+            let result = postbox.deliver(Address::Local(hosted.name.clone()), body).await;
+            assert_eq!(
+                result,
+                Err(Undelivered::Failed {
+                    reason: "Shutting down a hosted teammate requires the owner's confirmation."
+                        .to_owned()
+                })
+            );
+            assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+        }
+    }
+    let (spawner, _) = ganja_testkit::ScriptedSubagents::new(Vec::new());
+    let mut ctx = ganja_testkit::tool_ctx(spawner);
+    let tool = SendMessageTool::new(&lead.roster());
+    ctx.postbox = Some(lead);
+    for message in [serde_json::Value::String(document.to_string()), document] {
+        let result = tool.run(serde_json::json!({"to":hosted.name,"message":message}), &ctx).await;
+        assert!(matches!(result, Err(ganja_core::tool::ToolError::Failed(_))), "{result:?}");
+        assert_eq!(std::fs::read(hosted.inbox()).expect("hosted inbox"), before);
+    }
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_confirmed_shutdown_ends_a_hosted_worker_after_its_turn() {
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let kill = ganja_testkit::provisioner::ProvisionOperation::Kill;
+    let release_kill = hosted.provisioner.hold_next(kill);
+    let reached_kill = || hosted.provisioner.calls().iter().any(|(op, _)| *op == kill);
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("owner shutdown admitted");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!reached_kill(), "deletion started before the active turn completed");
+    assert!(hosted.provisioner.worker(&hosted.name).is_some());
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release.notify_one();
+    hosted.wait_for("deletion attempt", reached_kill).await;
+    hosted
+        .wait_for("turn result reaches lead before deletion completes", || {
+            hosted.mail_containing("first answer") == 1
+        })
+        .await;
+    assert!(hosted.provisioner.worker(&hosted.name).is_some());
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release_kill.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let mail = ganja_team::mailbox::read(&hosted.registry.lead_inbox()).expect("inbox");
-            if mail.valid.iter().any(|message| matches!(serde_json::from_str::<ganja_protocol::team::Frame>(&message.text), Ok(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == "shutdown-test")) { break; }
+            if mail.valid.iter().any(|message| matches!(serde_json::from_str::<ganja_protocol::team::Frame>(&message.text), Ok(ganja_protocol::team::Frame::ShutdownApproved(ref approved)) if approved.request_id == request)) { break; }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.expect("shutdown acknowledgement");
@@ -2151,6 +2349,176 @@ async fn a_shutdown_request_is_acknowledged_without_resuming_the_worker() {
         1
     );
     assert!(hosted.provisioner.worker(&hosted.name).is_none());
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.exited[0].name, hosted.name);
+    assert_eq!(pass.retired.len(), 1);
+    assert_eq!(pass.retired[0].name, hosted.name);
+    assert_eq!(pass.retired[0].backend_type.as_deref(), Some("cloud"));
+    assert_eq!(pass.retired[0].pane_id, None);
+    assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn lead_teardown_does_not_approve_shutdown_of_a_held_turn() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("shutdown admitted");
+    hosted.registry.shutdown().await;
+    assert_eq!(hosted.mail_containing(&request), 0, "teardown did not enqueue an approval");
+    assert_eq!(hosted.registry.take_exited().len(), 1);
+    assert_eq!(
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
+        1
+    );
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release.notify_one();
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_crash_during_resume_does_not_approve_pending_shutdown() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker = hosted.provisioner.worker(&hosted.name).expect("worker allocated");
+    let release = hosted.provisioner.hold_next(ProvisionOperation::Resume);
+    hosted.send("second turn");
+    hosted.wait_for("resume is held", || hosted.resumes() == 2).await;
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("shutdown admitted");
+    hosted.provisioner.crash(&worker);
+    release.notify_one();
+    hosted
+        .wait_for("terminal crash reported", || hosted.mail_containing("worker crashed") == 1)
+        .await;
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    assert_eq!(hosted.mail_containing(&request), 0, "no approval before the lead prunes mail");
+    let pass = lead.poll().await;
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(hosted.mail_containing(&request), 0);
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn retirement_can_overtake_shutdown_while_a_turn_is_held() {
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    let request = control.request_shutdown().expect("shutdown confirmed");
+    tokio::time::timeout(std::time::Duration::from_secs(3), control.retire())
+        .await
+        .expect("retirement must not wait for the held turn")
+        .expect("retirement admitted");
+    assert!(hosted.provisioner.worker(&hosted.name).is_none());
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    assert_eq!(
+        hosted.mail_containing(&request),
+        0,
+        "retirement does not approve the superseded shutdown"
+    );
+    let first = lead.poll().await;
+    assert_eq!(first.exited.len(), 1);
+    assert_eq!(first.exited[0].name, hosted.name);
+    assert_eq!(first.retired.len(), 1);
+    assert!(hosted.registry.view().members.iter().all(|row| row.name != hosted.name));
+    release.notify_one();
+    let second = lead.poll().await;
+    assert!(second.exited.is_empty() && second.retired.is_empty());
+    assert_eq!(
+        hosted.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count(),
+        1
+    );
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_shutdown_refuses_inspection_and_external_revert() {
+    use ganja_teammate_cloud::{ControlAction, ControlAdmissionError};
+
+    let hosted = Hosted::new().await;
+    let release = hosted.start_with_held_prompt(&[]).await;
+    let control =
+        ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("owner control");
+    let request = control.request_shutdown().expect("shutdown confirmed");
+    let calls = hosted.provisioner.calls();
+    let phase = control.phase();
+    for action in [ControlAction::ResumeForInspection, ControlAction::ReportExternalRevert] {
+        assert!(
+            matches!(control.admit(action), Err(ControlAdmissionError::Cancelled)),
+            "{action:?} must not start while stopping"
+        );
+        assert_eq!(control.phase(), phase);
+        assert_eq!(hosted.provisioner.calls(), calls);
+    }
+    assert_eq!(hosted.mail_containing(&request), 0);
+    release.notify_one();
+    hosted
+        .wait_for("the original shutdown completes", || hosted.mail_containing(&request) == 1)
+        .await;
+    hosted.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_of_a_suspended_member_delivers_approval_even_if_the_lead_reaps_it_first() {
+    let hosted = Hosted::new().await;
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let resumes = hosted.resumes();
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    lead.poll().await;
+    let inbox = hosted.registry.lead_inbox();
+    let hold = ganja_team::lock::acquire(&inbox).expect("hold acknowledgement delivery");
+    let control = ganja_teammate_cloud::control(&hosted.registry, &hosted.name).expect("control");
+    let request = control.request_shutdown().expect("confirmed shutdown");
+    let pass = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let pass = lead.poll().await;
+            if !pass.exited.is_empty() {
+                break pass;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lead reaps the worker before acknowledgement delivery");
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.exited[0].name, hosted.name);
+    assert_eq!(pass.retired.len(), 1);
+    assert!(hosted.registry.view().members.iter().all(|member| member.name != hosted.name));
+    assert_eq!(hosted.resumes(), resumes, "shutdown must not wake a suspended worker");
+    drop(hold);
+    hosted.wait_for("acknowledgement survives concurrent retirement", || {
+        ganja_team::mailbox::read(&inbox).expect("lead inbox").valid.iter().any(|row| matches!(row.frame(), Some(ganja_protocol::team::Frame::ShutdownApproved(approved)) if approved.request_id == request))
+    }).await;
+    let second = lead.poll().await;
+    assert!(second.retired.is_empty() && second.exited.is_empty(), "{second:?}");
+    assert_eq!(
+        hosted
+            .provisioner
+            .calls()
+            .iter()
+            .filter(|(op, _)| *op == ganja_testkit::provisioner::ProvisionOperation::Kill)
+            .count(),
+        1
+    );
     hosted.close().await;
 }
 
@@ -2194,6 +2562,49 @@ async fn abandoning_a_pending_launch_deletes_and_reconciles_the_worker() {
             .is_empty()
     );
     hosted.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_launch_does_not_retire_the_retry_that_took_its_name() {
+    use ganja_teammate_cloud::provisioner::ProvisionErrorKind;
+    use ganja_testkit::provisioner::ProvisionOperation;
+
+    let hosted = Hosted::new().await;
+    // Each provisioner reserves its physical worker names permanently. Retry the
+    // same registry name with a fresh provisioner, not a recycled worker identity.
+    let failed = Hosted::new().await;
+    failed.provisioner.fail_next(ProvisionOperation::Resume, ProvisionErrorKind::Refused);
+    let first = ganja_core::Teammates::new(
+        Arc::clone(&hosted.registry),
+        ganja_core::Backends::new().with(failed.backend.clone()),
+    );
+    first
+        .start(
+            ganja_testkit::spawn_with_prompt(&hosted.name, Some("cloud"), "first request"),
+            &ganja_testkit::caller(hosted.home.path()),
+            &ganja_testkit::AllowSpawn,
+        )
+        .await
+        .expect_err("the first launch is refused");
+    hosted.start().await;
+    hosted.wait_suspended(1).await;
+    let worker =
+        hosted.provisioner.worker(&hosted.name).expect("retry allocated under the original name");
+    let kills = |fixture: &Hosted| {
+        fixture.provisioner.calls().iter().filter(|(op, _)| *op == ProvisionOperation::Kill).count()
+    };
+    assert_eq!(kills(&failed), 1, "only the failed launch has been rolled back");
+    assert_eq!(kills(&hosted), 0);
+
+    let lead = ganja_core::teammate::lead_inbox::LeadInbox::new(Arc::clone(&hosted.registry));
+    let pass = lead.poll().await;
+    assert!(pass.retired.is_empty() && pass.exited.is_empty(), "{pass:?}");
+    assert_eq!(kills(&hosted), 0, "the retry must not be deleted");
+    assert_eq!(hosted.provisioner.current(&worker), WorkerState::Suspended);
+    assert!(ganja_teammate_cloud::control(&hosted.registry, &hosted.name).is_some());
+    assert!(ganja_testkit::teammates_recorded(&hosted.root, &hosted.team).contains(&hosted.name));
+    hosted.close().await;
+    failed.close().await;
 }
 
 #[tokio::test]

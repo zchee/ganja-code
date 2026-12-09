@@ -67,6 +67,7 @@ async fn a_plain_message_is_carried_out_and_stays_until_it_is_delivered() {
 async fn a_control_frame_is_acted_on_and_never_handed_out_to_be_queued() {
     let home = tempfile::tempdir().expect("a temporary home");
     let registry = registry(home.path());
+    register_member(&registry, home.path(), "w1", MemberBackend::InProcess).await;
     let inbox = registry.lead_inbox();
     write_frame(
         &inbox,
@@ -499,12 +500,12 @@ async fn a_shutdown_approved_takes_the_member_out_of_the_roster_and_the_team_fil
 /// member. `owns_inbox` mirrors the real one so no stray prompt lands under
 /// the ganja root and the assertions below count only what they meant to.
 #[derive(Debug)]
-struct AsClaude;
+struct RosterBackend(MemberBackend);
 
 #[async_trait::async_trait]
-impl TeammateBackend for AsClaude {
+impl TeammateBackend for RosterBackend {
     fn backend(&self) -> MemberBackend {
-        MemberBackend::Claude
+        self.0
     }
 
     fn owns_inbox(&self) -> bool {
@@ -519,7 +520,7 @@ impl TeammateBackend for AsClaude {
     }
 
     async fn spawn(&self, _spec: &SpawnSpec, _lent: Lent) -> Result<Arc<dyn Spawned>, Unsupported> {
-        Ok(Arc::new(AsPane))
+        Ok(Arc::new(AsPane::default()))
     }
 
     fn delivery(&self) -> Delivery {
@@ -527,9 +528,11 @@ impl TeammateBackend for AsClaude {
     }
 }
 
-/// What [`AsClaude`] hands back: a pane on the roster that nothing runs.
-#[derive(Debug)]
-struct AsPane;
+/// A surface with no external process, independent of its registered backend.
+#[derive(Debug, Default)]
+struct AsPane {
+    killed: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl Spawned for AsPane {
@@ -542,24 +545,35 @@ impl Spawned for AsPane {
     }
 
     fn alive(&self) -> bool {
-        true
+        !self.killed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn recent(&self) -> Vec<String> {
         Vec::new()
     }
 
-    async fn kill(&self) {}
+    async fn kill(&self) {
+        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Puts a claude-backed `w1` in the roster.
 async fn claude_member(registry: &Arc<TeammateRegistry>, cwd: &std::path::Path) {
+    register_member(registry, cwd, "w1", MemberBackend::Claude).await;
+}
+
+async fn register_member(
+    registry: &Arc<TeammateRegistry>,
+    cwd: &std::path::Path,
+    name: &str,
+    backend: MemberBackend,
+) {
     registry
         .spawn(
-            Arc::new(AsClaude),
+            Arc::new(RosterBackend(backend)),
             SpawnRequest {
-                name: "w1".to_owned(),
-                backend: MemberBackend::Claude,
+                name: name.to_owned(),
+                backend,
                 agent_type: "general".to_owned(),
                 model: "recorder-model".to_owned(),
                 color: None,
@@ -570,6 +584,78 @@ async fn claude_member(registry: &Arc<TeammateRegistry>, cwd: &std::path::Path) 
         )
         .await
         .expect("the claude-backed member is registered");
+}
+
+fn report_hosted_exit(registry: &TeammateRegistry, allocation_id: Option<usize>) {
+    registry
+        .exits
+        .send(MemberExited {
+            allocation_id,
+            name: "w1".to_owned(),
+            cli: None,
+            backend: MemberBackend::Cloud,
+            pane_id: String::new(),
+            pane: PaneFate::Closed,
+            last_words: None,
+        })
+        .expect("the exit receiver is alive");
+}
+
+async fn assert_ignored_hosted_notice(report: impl FnOnce(&TeammateRegistry, usize)) {
+    let home = tempfile::tempdir().expect("temporary teams directory");
+    let registry = registry(home.path());
+    register_member(&registry, home.path(), "w1", MemberBackend::Cloud).await;
+    let allocation = registry.members()["w1"].allocation_id;
+    let view = registry.view();
+    let path = registry.root().config_path(registry.team());
+    let record = std::fs::read(&path).expect("registered team");
+    let lead = LeadInbox::new(Arc::clone(&registry));
+
+    report(&registry, allocation);
+    let pass = lead.poll().await;
+    assert!(pass.retired.is_empty() && pass.exited.is_empty(), "{pass:?}");
+    assert_eq!(registry.members()["w1"].allocation_id, allocation);
+    assert_eq!(registry.view(), view);
+    assert_eq!(std::fs::read(&path).expect("registered team"), record);
+
+    report_hosted_exit(&registry, Some(allocation));
+    let pass = lead.poll().await;
+    assert_eq!(pass.retired.len(), 1);
+    assert_eq!(pass.exited.len(), 1);
+    assert_eq!(pass.exited[0].allocation_id, Some(allocation));
+    assert_eq!(pass.retired[0].backend_type.as_deref(), Some("cloud"));
+    assert_eq!(pass.retired[0].pane_id, None);
+    assert!(!registry.members().contains_key("w1"));
+    assert_eq!(registry.view().members.len(), 1);
+    assert!(ganja_testkit::teammates_recorded(registry.root(), registry.team()).is_empty());
+}
+
+#[tokio::test]
+async fn a_notice_with_another_allocation_id_leaves_a_hosted_member() {
+    assert_ignored_hosted_notice(|registry, id| report_hosted_exit(registry, Some(id - 1))).await;
+}
+
+#[tokio::test]
+async fn a_notice_without_an_id_leaves_a_hosted_member() {
+    assert_ignored_hosted_notice(|registry, _| report_hosted_exit(registry, None)).await;
+}
+
+#[tokio::test]
+async fn an_approval_mail_from_a_hosted_member_retires_nothing() {
+    assert_ignored_hosted_notice(|registry, _| {
+        write_frame(
+            &registry.lead_inbox(),
+            "w1",
+            &Frame::ShutdownApproved(ShutdownApproved {
+                request_id: "confirmed".to_owned(),
+                from: "w1".to_owned(),
+                timestamp: record::now_iso8601(),
+                pane_id: None,
+                backend_type: None,
+            }),
+        );
+    })
+    .await;
 }
 
 /// One idle frame, as a `claude` pane's harness would write it.
@@ -748,7 +834,70 @@ fn a_delivered_entry_derives_the_identity_it_will_be_pruned_by() {
     );
 }
 
-/// **D541.** An exit retires under the `backendType` the roster already holds
+/// A failed team-file edit must not publish a retirement unless a live handle was removed.
+#[tokio::test]
+async fn an_unreadable_team_file_only_reports_removal_of_a_live_handle() {
+    for exit_notice in [false, true] {
+        for (persisted, live) in [(false, false), (true, false), (true, true)] {
+            let home = tempfile::tempdir().expect("team home");
+            let registry = registry(home.path());
+            register_member(&registry, home.path(), "other", MemberBackend::Ganja).await;
+            let handle = if persisted {
+                register_member(&registry, home.path(), "worker", MemberBackend::Ganja).await;
+                let mut members = registry.members();
+                if live { members.get("worker").cloned() } else { members.remove("worker") }
+            } else {
+                None
+            };
+            let path = registry.root().config_path(registry.team());
+            let mut bytes = std::fs::read(&path).expect("persisted team");
+            bytes.push(b'!');
+            std::fs::write(&path, &bytes)
+                .expect("make the document malformed without losing its rows");
+            if exit_notice {
+                registry
+                    .lend()
+                    .exits
+                    .send(MemberExited {
+                        allocation_id: None,
+                        name: "worker".into(),
+                        cli: None,
+                        backend: MemberBackend::Ganja,
+                        pane_id: "%17".into(),
+                        pane: PaneFate::Closed,
+                        last_words: None,
+                    })
+                    .expect("send exit");
+            } else {
+                write_frame(
+                    &registry.lead_inbox(),
+                    "worker",
+                    &Frame::ShutdownApproved(ShutdownApproved {
+                        request_id: "confirmed".into(),
+                        from: "worker".into(),
+                        timestamp: record::now_iso8601(),
+                        pane_id: None,
+                        backend_type: None,
+                    }),
+                );
+            }
+            let pass = LeadInbox::new(Arc::clone(&registry)).poll().await;
+            assert_eq!(
+                pass.retired.len(),
+                usize::from(live),
+                "exit={exit_notice}, persisted={persisted}, live={live}: {pass:?}"
+            );
+            assert_eq!(pass.exited.len(), usize::from(live && exit_notice));
+            assert!(!registry.members().contains_key("worker"));
+            if let Some(handle) = handle {
+                assert_eq!(handle.spawned.alive(), !live);
+            }
+            assert_eq!(std::fs::read(path).expect("unchanged file"), bytes);
+        }
+    }
+}
+
+/// An exit retires under the `backendType` the roster already holds
 /// for that member, and the field the surface is rebuilt from is what says
 /// which: a `ganja` pane posts no CLI and comes back a
 /// [`Surface::Pane`] — `tmux`, the word its own record was written with and
@@ -768,8 +917,10 @@ async fn an_exit_retires_under_the_backend_type_its_own_surface_records() {
         ("w1", None, MemberBackend::Ganja, "%7"),
         ("w2", Some(ShimCli::Codex), MemberBackend::Codex, "%8"),
     ] {
+        register_member(&registry, home.path(), name, backend).await;
         exits
             .send(MemberExited {
+                allocation_id: None,
                 name: name.to_owned(),
                 cli,
                 backend,

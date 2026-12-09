@@ -2972,7 +2972,7 @@ impl App {
         let Some(dialog) = &mut self.team_dialog else {
             return;
         };
-        if key.code == KeyCode::Enter && !dialog.selection_visible(self.team_area) {
+        if key.code == KeyCode::Enter && !dialog.can_submit(self.team_area) {
             return;
         }
         match drive_two_step(dialog, key) {
@@ -3012,7 +3012,26 @@ impl App {
             // grammar: which members there are is the registry's answer, and a
             // parser that had to know would be holding half a roster.
             command::Team::Shutdown { member } => match member {
-                Some(member) => self.ask_shutdown(&member).await,
+                Some(member) => {
+                    let hosted = self.team_roster().and_then(|view| {
+                        let row =
+                            view.members.iter().find(|row| row.name == member).or_else(|| {
+                                view.members
+                                    .iter()
+                                    .find(|row| row.name.eq_ignore_ascii_case(&member))
+                            })?;
+                        (row.backend == ganja_protocol::MemberBackend::Cloud)
+                            .then(|| row.name.clone())
+                    });
+                    if let Some(name) = hosted {
+                        self.open_team();
+                        if let Some(dialog) = &mut self.team_dialog {
+                            dialog.confirm_shutdown(name);
+                        }
+                    } else {
+                        self.ask_shutdown(&member).await;
+                    }
+                }
                 None => self.ask_whole_team_to_stop().await,
             },
             // A refusal is about the **words**, and a session leading no team
@@ -3220,8 +3239,8 @@ impl App {
 
             return;
         };
-        let outcomes = teammates.ask_whole_team_to_stop().await;
-        if outcomes.is_empty() {
+        let (outcomes, hosted) = teammates.ask_whole_team_to_stop().await;
+        if outcomes.is_empty() && hosted.is_empty() {
             self.tell_team(NOBODY_TO_STOP.to_owned());
 
             return;
@@ -3234,12 +3253,19 @@ impl App {
             .iter()
             .find_map(|(member, sent)| sent.as_ref().err().map(|why| said(member, Err(why))));
         let total = outcomes.len();
-        self.tell_team(match refused {
+        let mut notice = match refused {
             None => format!("asked {total} teammates to stop"),
             Some(refusal) => {
                 format!("asked {asked} of {total} teammates to stop{NOTICE_SEPARATOR}{refusal}")
             }
-        });
+        };
+        if !hosted.is_empty() {
+            notice.push_str(&format!(
+                "{NOTICE_SEPARATOR}confirm shutdown separately for: {}",
+                hosted.join(", ")
+            ));
+        }
+        self.tell_team(notice);
     }
 
     /// Runs what the `/teammate` dialog decided.
@@ -3267,6 +3293,27 @@ impl App {
                 self.tell_team(said.await);
             }
             team::Effect::Shutdown(member) => self.ask_shutdown(&member).await,
+            team::Effect::ConfirmedShutdown(member) => {
+                let Some(teammates) = self.engine.teammates() else {
+                    self.tell_team(NO_TEAM.to_owned());
+                    return;
+                };
+                let registry = teammates.registry();
+                if self.cloud_controls.iter().any(|pending| {
+                    pending.member == member && Arc::ptr_eq(registry, &pending.registry)
+                }) {
+                    self.tell_team("an owner action is already running for this member".to_owned());
+                    return;
+                }
+                let notice = match ganja_teammate_cloud::control(registry, &member) {
+                    Some(control) => match control.request_shutdown() {
+                        Ok(_) => format!("asked {member} to shut down"),
+                        Err(error) => format!("{member}: {error}"),
+                    },
+                    None => format!("{member}: hosted controls are unavailable"),
+                };
+                self.tell_team(notice);
+            }
             team::Effect::Cloud { member, action } => self.start_cloud_control(member, action),
         }
     }
@@ -4036,6 +4083,9 @@ impl App {
                 .areas(area);
 
                 self.team_area = transcript;
+                if let Some(dialog) = &mut self.team_dialog {
+                    dialog.clamp_selection(transcript);
+                }
                 let buffer = frame.buffer_mut();
                 // The theme's surface goes down first and everything is drawn
                 // over it, which is how a theme reaches the cells no component
@@ -4223,6 +4273,14 @@ impl App {
 
     async fn handle_terminal(&mut self, event: TermEvent) -> Result<()> {
         match event {
+            TermEvent::Resize(_, _) if self.team_dialog.is_some() => {
+                // No action may use hit targets from the previous frame.
+                self.team_area = Rect::default();
+                if let Some(dialog) = &mut self.team_dialog {
+                    dialog.clamp_selection(self.team_area);
+                }
+                self.dirty = true;
+            }
             TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.handle_key(key).await?
             }
