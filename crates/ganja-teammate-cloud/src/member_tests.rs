@@ -892,6 +892,465 @@ async fn a_cancelled_inbox_leaves_pending_shutdown_to_teardown_without_approving
     assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
 }
 
+async fn advance_watch_interval() {
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_suspended_outside_ganja_is_reported_on_the_second_matching_read() {
+    let mut fixture = Fixture::new().await;
+    fixture.enable_watch();
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let member = &fixture.member;
+    let before = member.outbound.last_sequence();
+    let generation = member.phase.lock().expect("phase").history.generation;
+    let invalidations = fixture.source.invalidations.load(Ordering::SeqCst);
+    let tasks = Arc::clone(member).start();
+    tokio::task::yield_now().await;
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Idle);
+    assert_eq!(member.outbound.last_sequence(), before);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), invalidations);
+    advance_watch_interval().await;
+    assert_eq!(member.phase(), Phase::Suspended);
+    assert_eq!(member.outbound.last_sequence(), before + 1);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation + 1);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), invalidations + 1);
+    member.lent.cancel.cancel();
+    for task in tasks {
+        task.await.expect("member task");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_retirement_can_act_after_the_watch_finds_the_worker_gone() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let control = CloudControl(Arc::clone(member));
+    *fixture.provisioner.state.lock().expect("state") = WorkerState::Gone;
+    Arc::clone(member).watch().await;
+    assert!(!member.alive());
+    assert!(!member.lent.cancel.is_cancelled());
+    let before = fixture.provisioner.calls.lock().expect("calls").len();
+    let mut outcomes = Vec::new();
+    for action in [ControlAction::ReportExternalRevert, ControlAction::ResumeForInspection] {
+        let mut operation = control.admit(action).expect("action admitted for dispatch");
+        outcomes.push((operation.wait().await, control.phase()));
+    }
+    assert_eq!(outcomes, [(ControlOutcome::Cancelled, Phase::Gone); 2]);
+    assert_eq!(fixture.provisioner.calls.lock().expect("calls").len(), before);
+    control.retire().await.expect("retire the allocation");
+    assert_eq!(&fixture.provisioner.calls.lock().expect("calls")[before..], &["kill", "state"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_barrier_that_times_out_is_recorded() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    member.claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None).await;
+    assert!(member.barrier_failed.load(Ordering::SeqCst));
+    let epoch = member.set_phase(Phase::Idle);
+    let before = member.outbound.last_sequence();
+    member.quiesce(epoch).await;
+    assert_eq!(fixture.suspends(), 0);
+    assert_eq!(member.outbound.last_sequence(), before + 1, "quiesce must submit the refusal");
+    member.outbound.watch_sequence(before + 1).settled().await;
+    let mail = mailbox::read(&member.lent.lead_inbox).expect("lead inbox");
+    assert!(mail.valid.iter().any(|row| row.text.contains("event barrier is unconfirmed")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_action_completes_within_bwatch_of_its_own_bound() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    *fixture.source.hold_release.lock().expect("event hold") = Some(Arc::new(Notify::new()));
+    let claim = tokio::spawn({
+        let member = Arc::clone(member);
+        async move {
+            member
+                .claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None)
+                .await;
+        }
+    });
+    fixture.source.hold_started.notified().await;
+    let before = Instant::now();
+    let control = CloudControl(Arc::clone(member));
+    let mut action = control.admit(ControlAction::Retire).expect("retirement admitted");
+    let watch_deadline = before + 2 * delivery::OBSERVATION;
+    let action_bound = member.runtime.deadlines.cleanup + delivery::OBSERVATION;
+    timeout_at(watch_deadline, claim)
+        .await
+        .expect("watch released the transition lock within its own budget")
+        .expect("claim joined");
+    assert_eq!(
+        timeout_at(watch_deadline + action_bound, action.wait())
+            .await
+            .expect("outcome within retirement and watch budgets"),
+        ControlOutcome::Completed
+    );
+    assert!(before.elapsed() >= delivery::OBSERVATION, "retirement waited for the claim");
+    assert_eq!(member.phase(), Phase::Gone);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_suspension_claim_preserves_the_epoch_of_an_owner_revert() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let sampled_epoch = member.phase_epoch();
+    let state = fixture.provisioner.state(&fixture.worker).await.expect("worker state");
+    let observation =
+        WatchObservation::contradiction(member.phase(), state).expect("contradiction");
+
+    CloudControl(Arc::clone(member)).report_external_revert().await;
+    let reverted_epoch = member.phase_epoch();
+    assert_ne!(sampled_epoch, reverted_epoch);
+    assert_eq!(member.phase(), Phase::Suspended);
+
+    member.claim_observation(sampled_epoch, observation, &mut None).await;
+    assert_eq!(member.phase_epoch(), reverted_epoch);
+    assert_eq!(member.phase(), Phase::Suspended);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_closes_admission_before_the_phase_is_visible() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let admitted = member.gate.admit(Door::Rest).expect("admitted before suspension");
+    let observer = tokio::spawn({
+        let member = Arc::clone(member);
+        async move {
+            while member.phase() != Phase::Suspended {
+                tokio::task::yield_now().await;
+            }
+            assert!(member.gate.admit(Door::Rest).is_none());
+        }
+    });
+    member.claim_observation(member.phase_epoch(), WatchObservation::Suspended, &mut None).await;
+    observer.await.expect("phase observer");
+    assert_eq!(member.gate.state().rest, 1);
+    admitted.finish(AttemptOutcome::Serve);
+    assert_eq!(member.gate.state().rest, 0);
+    assert!(!member.gate.state().uncertain);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_advisory_sampled_before_retirement_cannot_publish_afterwards() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    let state = fixture.provisioner.state(&fixture.worker).await.expect("worker state");
+    let observation = WatchObservation::contradiction(member.phase(), state).expect("advisory");
+    assert_eq!(observation, WatchObservation::AdvisoryRunning);
+
+    let sequence = member.outbound.last_sequence();
+    let (witness, at_exit) = oneshot::channel();
+    *member.outbound_at_exit.lock().expect("exit witness") = Some(witness);
+    CloudControl(Arc::clone(member)).retire().await.expect("retire the worker");
+    assert_eq!(at_exit.await.expect("exit was announced"), sequence);
+    let retired_epoch = member.phase_epoch();
+    let recent = member.recent();
+    let mut advised = None;
+    member.claim_observation(epoch, observation, &mut advised).await;
+    assert_eq!(advised, None);
+    assert_eq!(member.phase(), Phase::Gone);
+    assert_eq!(member.phase_epoch(), retired_epoch);
+    assert_eq!(member.recent(), recent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_report_for_a_suspended_worker_is_advisory() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    let generation = member.phase.lock().expect("phase").history.generation;
+    let before = member.outbound.last_sequence();
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    for _ in 0..4 {
+        advance_watch_interval().await;
+    }
+    assert_eq!(member.phase(), Phase::Suspended);
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.phase.lock().expect("phase").history.generation, generation);
+    assert_eq!(member.outbound.last_sequence(), before + 1);
+    assert_eq!(member.recent().iter().filter(|line| line.contains("reported running")).count(), 1);
+    assert_eq!(fixture.source.invalidations.load(Ordering::SeqCst), 0);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticks_missed_while_the_runtime_was_busy_are_not_replayed() {
+    let fixture = Fixture::new().await;
+    let watch = tokio::spawn(Arc::clone(&fixture.member).watch());
+    tokio::task::yield_now().await;
+    tokio::time::advance(WATCH_INTERVAL * 5).await;
+    tokio::task::yield_now().await;
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume", "state"]);
+    advance_watch_interval().await;
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume", "state", "state"]);
+    fixture.member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_refuses_even_a_current_suspension_claim() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let phase = member.phase();
+    let epoch = member.phase_epoch();
+    let recent = member.recent();
+    member.lent.cancel.cancel();
+    member.claim_observation(epoch, WatchObservation::Suspended, &mut None).await;
+    assert_eq!(member.phase(), phase);
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.recent(), recent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watch_stops_with_the_member() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    member.terminal_failure(Phase::Gone, "worker is gone").await;
+    let stopped = Instant::now();
+    watch.await.expect("watch stopped");
+    assert_eq!(Instant::now(), stopped, "did not wait for the next tick");
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_watch_interrupts_its_tick_and_its_state_read() {
+    for during_read in [false, true] {
+        let fixture = Fixture::new().await;
+        let member = &fixture.member;
+        let provisioner = &fixture.provisioner;
+        let held = Arc::new(Notify::new());
+        if during_read {
+            provisioner.holds.lock().expect("holds").insert("state", Arc::clone(&held));
+        }
+        let mut watching = Box::pin(Arc::clone(member).watch());
+        assert!(futures::poll!(&mut watching).is_pending());
+        let task = tokio::spawn(watching);
+        if during_read {
+            advance_watch_interval().await;
+        }
+        let before = provisioner.calls.lock().expect("calls").clone();
+        assert_eq!(before.iter().filter(|&&op| op == "state").count(), usize::from(during_read));
+        let cancelled = Instant::now();
+        member.lent.cancel.cancel();
+        task.await.expect("watch stopped");
+        assert_eq!(Instant::now(), cancelled, "cancellation must not wait for a timer");
+        assert_eq!(Arc::strong_count(&held), 1, "no state read remains held");
+        assert_eq!(*provisioner.calls.lock().expect("calls"), before);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_watch_read_is_delayed_but_not_beyond_one_interval() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let provisioner = &fixture.provisioner;
+    let start = Instant::now();
+    let mut watch = Box::pin(Arc::clone(member).watch());
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert_eq!(Instant::now(), start);
+    assert!(!provisioner.calls.lock().expect("calls").contains(&"state"));
+    let task = tokio::spawn(watch);
+    while !provisioner.calls.lock().expect("calls").contains(&"state") {
+        provisioner.called.notified().await;
+    }
+    // Every randomized offset adds one millisecond, even when the hash remainder is zero.
+    assert!((Duration::from_millis(1)..=WATCH_INTERVAL).contains(&start.elapsed()));
+    member.lent.cancel.cancel();
+    task.await.expect("watch stopped");
+}
+
+#[derive(Clone, Copy)]
+enum StreakInterruption {
+    Failure,
+    Timeout,
+    Transitioning,
+    Consistent,
+    BusyTransition,
+    NewEpoch,
+}
+
+async fn assert_fresh_pair_required(interruption: StreakInterruption) {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let provisioner = &fixture.provisioner;
+    provisioner.owner_recover(&fixture.worker);
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    // The first tick is staggered. Wait on actual reads, not multiples of a
+    // period measured from test startup: a timeout can cross another tick.
+    let wait_for_reads = async |count: usize| {
+        timeout(WATCH_INTERVAL * 2, async {
+            while provisioner
+                .calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .filter(|&&op| op == "state")
+                .count()
+                < count
+            {
+                provisioner.called.notified().await;
+            }
+        })
+        .await
+        .expect("watch state read");
+    };
+    wait_for_reads(1).await;
+    assert_eq!(member.phase(), Phase::Idle);
+    let mut transition = None;
+    match interruption {
+        StreakInterruption::Failure => {
+            provisioner.failures.lock().expect("failures").insert("state", "read refused");
+        }
+        StreakInterruption::Timeout => {
+            provisioner.holds.lock().expect("holds").insert("state", Arc::new(Notify::new()));
+        }
+        StreakInterruption::Transitioning => {
+            *provisioner.state.lock().expect("state") = WorkerState::Transitioning;
+        }
+        StreakInterruption::Consistent => {
+            *provisioner.state.lock().expect("state") = WorkerState::Running;
+        }
+        StreakInterruption::BusyTransition => transition = Some(member.transition.lock().await),
+        StreakInterruption::NewEpoch => {
+            member.set_phase(Phase::Idle);
+        }
+    }
+    wait_for_reads(2).await;
+    drop(transition);
+    assert_eq!(member.phase(), Phase::Idle);
+    provisioner.owner_recover(&fixture.worker);
+    wait_for_reads(3).await;
+    if !matches!(interruption, StreakInterruption::NewEpoch) {
+        assert_eq!(member.phase(), Phase::Idle, "one fresh sample is insufficient");
+        wait_for_reads(4).await;
+    }
+    assert_eq!(member.phase(), Phase::Suspended);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Failure).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_read_requires_two_fresh_observations() {
+    assert_fresh_pair_required(StreakInterruption::Timeout).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transitioning_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Transitioning).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consistent_read_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::Consistent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_transition_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::BusyTransition).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_epoch_resets_the_observation_streak() {
+    assert_fresh_pair_required(StreakInterruption::NewEpoch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consistent_suspended_sample_preserves_the_epoch_and_uncertainty_latch() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let epoch = member.set_phase(Phase::Suspended);
+    fixture.provisioner.owner_recover(&fixture.worker);
+    let gate_before = member.gate.state();
+    assert!(!gate_before.uncertain);
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    for _ in 0..3 {
+        advance_watch_interval().await;
+    }
+    assert_eq!(member.phase_epoch(), epoch);
+    assert_eq!(member.gate.state(), gate_before);
+    member.lent.cancel.cancel();
+    watch.await.expect("watch stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiesce_resume_and_cleanup_during_a_held_read_are_unaffected() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let hold = Arc::new(Notify::new());
+    fixture.provisioner.holds.lock().expect("holds").insert("state", Arc::clone(&hold));
+    let watch = tokio::spawn(Arc::clone(member).watch());
+    tokio::task::yield_now().await;
+    advance_watch_interval().await;
+    assert!(Arc::strong_count(&hold) > 1);
+    member.quiesce_current().await;
+    assert_eq!(member.phase(), Phase::Suspended);
+    member.resume().await.1.expect("resume while watch is reading");
+    assert_eq!(member.phase(), Phase::Idle);
+    assert!(Arc::strong_count(&hold) > 1, "watch has not returned");
+    Spawned::kill(member.as_ref()).await;
+    watch.await.expect("watch joined");
+    assert_eq!(member.phase(), Phase::Gone);
+    assert_eq!(Arc::strong_count(&hold), 1);
+    assert_eq!(
+        &*fixture.provisioner.calls.lock().expect("calls"),
+        &["resume", "state", "suspend", "resume", "kill", "state"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_watch_makes_no_state_call() {
+    let fixture = Fixture::new().await;
+    let member = &fixture.member;
+    let tasks = Arc::clone(member).start();
+    assert_eq!(tasks.len(), 1, "only the inbox task");
+    for _ in 0..4 {
+        advance_watch_interval().await;
+    }
+    member.lent.cancel.cancel();
+    for task in tasks {
+        task.await.expect("member task");
+    }
+    assert_eq!(&*fixture.provisioner.calls.lock().expect("calls"), &["resume"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_cleanup_does_not_approve_shutdown_for_a_worker_already_found_gone() {
+    let mut fixture = Fixture::new().await;
+    let (sender, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    Arc::get_mut(&mut fixture.member).expect("unique member").lent.exits = sender;
+    let member = &fixture.member;
+    let request = CloudControl(Arc::clone(member)).request_shutdown().expect("owner shutdown");
+    member.terminal_failure(Phase::Gone, "worker is gone").await;
+    let before = member.outbound.last_sequence();
+    member.cleanup_work(Some(&request)).await;
+    assert_eq!(member.outbound.last_sequence(), before, "no approval for {request}");
+    let calls = fixture.provisioner.calls.lock().expect("calls");
+    assert_eq!(calls.iter().filter(|&&op| op == "kill").count(), 1);
+    assert_eq!(
+        exits.try_recv().expect("worker exit").allocation_id,
+        Some(member.lent.allocation_id)
+    );
+    assert_eq!(exits.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+}
+
 #[tokio::test]
 async fn graceful_shutdown_submits_approval_before_publishing_its_exit() {
     let fixture = Fixture::new().await;
@@ -1317,6 +1776,7 @@ impl Fixture {
         provisioner.resume(&worker).await.expect("running worker");
         let runtime = Arc::new(Runtime {
             config: ganja_core::config::CloudConfig {
+                liveness_watch: false,
                 provisioner: "fake".to_owned(),
                 username: "ganja".to_owned(),
                 no_reply_email: "worker@example.invalid".to_owned(),
@@ -1379,6 +1839,11 @@ impl Fixture {
         member.gate.open_rest();
         source.connect().await.expect("connect");
         Self { _home: home, member, source, provisioner, worker }
+    }
+
+    fn enable_watch(&mut self) {
+        let member = Arc::get_mut(&mut self.member).expect("unique member before startup");
+        Arc::get_mut(&mut member.runtime).expect("unique runtime").config.liveness_watch = true;
     }
 
     fn script_terminal_turn(&self) -> MessageId {

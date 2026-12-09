@@ -40,6 +40,7 @@ async fn an_unconfigured_lead_keeps_local_backends_without_cloud_io() {
 fn configured() -> Config {
     Config {
         cloud: Some(CloudConfig {
+            liveness_watch: false,
             provisioner: "substrate".to_owned(),
             username: "ganja".to_owned(),
             no_reply_email: "worker@example.invalid".to_owned(),

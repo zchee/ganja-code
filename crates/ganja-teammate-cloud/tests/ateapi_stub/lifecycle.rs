@@ -15,8 +15,8 @@ use ganja_teammate_cloud::provisioner::substrate::identity::AteapiIdentity;
 use ganja_teammate_cloud::provisioner::substrate::settings::Settings;
 use ganja_teammate_cloud::provisioner::substrate::tunnel::{Tunnel, TunnelIo};
 use ganja_teammate_cloud::provisioner::{
-    Author, Bootstrap, ProvisionError, ProvisionErrorKind, Provisioner, SuspendOutcome, WorkerSpec,
-    WorkerState,
+    Author, Bootstrap, ProvisionError, ProvisionErrorKind, Provisioner, Resumed, SuspendOutcome,
+    Worker, WorkerSpec, WorkerState,
 };
 use secrecy::SecretString;
 use tokio::net::TcpListener;
@@ -42,6 +42,8 @@ struct ControlState {
     template_ready: bool,
     deny_policy: bool,
     deny_delete: bool,
+    confirmation_after_delete: Option<Actor>,
+    deleted_reads: BTreeMap<String, std::collections::VecDeque<Option<Actor>>>,
     create_status: Option<tonic::Code>,
     wrong_created_identity: bool,
     wrong_read_identity: bool,
@@ -175,6 +177,11 @@ impl Service<http::Request<Body>> for ControlStub {
             "/substrate.ateapi.v1.Control/GetActor" => {
                 method!(GetActorRequest, Actor, "get", |state, request| {
                     let name = request.actor.expect("actor reference").name;
+                    if let Some(reply) =
+                        state.deleted_reads.get_mut(&name).and_then(|reads| reads.pop_front())
+                    {
+                        return reply.ok_or_else(|| Status::not_found(ERROR_CANARY));
+                    }
                     let mut actor = state
                         .actors
                         .get(&name)
@@ -232,6 +239,10 @@ impl Service<http::Request<Body>> for ControlStub {
                     }
                     state.actors.remove(&name);
                     state.policies.remove(&name);
+                    if let Some(reply) = state.confirmation_after_delete.take() {
+                        // The delete reconciles its own RPC first; the member then asks for state.
+                        state.deleted_reads.insert(name, [None, Some(reply)].into());
+                    }
                     Ok(())
                 })
             }
@@ -959,6 +970,262 @@ async fn cancelling_policy_installation_deletes_the_created_actor_by_uid() {
     assert_eq!(state.calls.iter().filter(|call| **call == "delete").count(), 1);
     assert_eq!(state.retired.len(), 1, "cancelled policy retires local resources");
     release.notify_one();
+}
+
+struct AllocatedMember {
+    _home: tempfile::TempDir,
+    registry: Arc<ganja_core::teammate::TeammateRegistry>,
+    member: Arc<dyn ganja_core::teammate::Spawned>,
+    control: ganja_teammate_cloud::CloudControl,
+    exits: tokio::sync::mpsc::UnboundedReceiver<ganja_core::teammate::Exited>,
+}
+
+#[derive(Debug)]
+struct ObservedReads {
+    inner: SubstrateProvisioner,
+    completed: tokio::sync::mpsc::UnboundedSender<Result<WorkerState, ProvisionError>>,
+}
+
+#[async_trait]
+impl Provisioner for ObservedReads {
+    async fn spawn(&self, spec: &WorkerSpec) -> Result<Worker, ProvisionError> {
+        self.inner.spawn(spec).await
+    }
+
+    async fn resume(&self, worker: &Worker) -> Result<Resumed, ProvisionError> {
+        self.inner.resume(worker).await
+    }
+
+    async fn suspend(&self, worker: &Worker) -> Result<SuspendOutcome, ProvisionError> {
+        self.inner.suspend(worker).await
+    }
+
+    async fn state(&self, worker: &Worker) -> Result<WorkerState, ProvisionError> {
+        let result = self.inner.state(worker).await;
+        self.completed.send(result.clone()).expect("state observer");
+        result
+    }
+
+    async fn kill(&self, worker: &Worker) -> Result<(), ProvisionError> {
+        self.inner.kill(worker).await
+    }
+
+    fn describe(&self, worker: &Worker) -> String {
+        self.inner.describe(worker)
+    }
+}
+
+async fn allocate_member(provisioner: impl Provisioner + 'static) -> AllocatedMember {
+    use ganja_core::config::{CloudBootstrap, CloudConfig};
+    use ganja_core::teammate::{Lent, SpawnSpec, TeammateBackend, TeammateRegistry};
+    use ganja_team::{TeamName, TeamsRoot};
+    use ganja_teammate_cloud::{CloudBackend, control};
+
+    let home = tempfile::tempdir().expect("member home");
+    let root = TeamsRoot::new(home.path().join("teams"));
+    let team = TeamName::parse("state-test").expect("team name");
+    let registry =
+        Arc::new(TeammateRegistry::new(root.clone(), team.clone(), "lead-session", home.path()));
+    let worker = spec();
+    let config = CloudConfig {
+        provisioner: "substrate".into(),
+        username: "ganja".into(),
+        git_host: worker.git_host,
+        no_reply_email: worker.bootstrap.author.email,
+        liveness_watch: true,
+        bootstrap: CloudBootstrap {
+            repository: worker.bootstrap.repository,
+            reference: worker.bootstrap.reference,
+            branch_prefix: "workers".into(),
+        },
+    };
+    let backend = CloudBackend::configured(
+        config,
+        Arc::new(provisioner),
+        Some(SecretString::from("synthetic-worker-password")),
+        Default::default(),
+    );
+    let spawn = SpawnSpec {
+        name: worker.name,
+        team,
+        lead: worker.lead,
+        root,
+        backend: ganja_protocol::MemberBackend::Cloud,
+        agent_type: "general".into(),
+        model: "fake".into(),
+        color: "blue".into(),
+        prompt: String::new(),
+        cwd: home.path().to_owned(),
+        plan_mode_required: false,
+        parent_session_id: "lead-session".into(),
+    };
+    let (sender, exits) = tokio::sync::mpsc::unbounded_channel();
+    let lent = Lent {
+        allocation_id: 1,
+        lead_inbox: registry.lead_inbox(),
+        cancel: Default::default(),
+        dialogs: None,
+        exits: sender,
+        registry: Arc::downgrade(&registry),
+    };
+    let member = backend.spawn(&spawn, lent).await.expect("allocated member");
+    let control = control(&registry, spawn.name.as_str()).expect("registered control");
+    AllocatedMember { _home: home, registry, member, control, exits }
+}
+
+fn unidentified_actor(empty_id: bool) -> Actor {
+    Actor { metadata: empty_id.then(ResourceMetadata::default), ..Default::default() }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_actor_reads_without_an_id_end_nothing() {
+    use std::time::Duration;
+
+    use ganja_teammate_cloud::state::Phase;
+
+    let _clock = super::inhibit_clock_auto_advance().await;
+    for empty_id in [false, true] {
+        let (_kube, stub, provisioner) = fixture().await;
+        let (completed, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let mut allocated = allocate_member(ObservedReads { inner: provisioner, completed }).await;
+        allocated.control.report_external_revert().await;
+        assert_eq!(allocated.control.phase(), Phase::Suspended);
+        let (before, saved) = {
+            let mut state = stub.state.lock().expect("control lock");
+            let before = state.calls.len();
+            let actor = state.actors.values_mut().next().expect("allocated actor");
+            (before, std::mem::replace(&mut actor.metadata, unidentified_actor(empty_id).metadata))
+        };
+        let tasks = Arc::clone(&allocated.member).start();
+        tokio::task::yield_now().await;
+        // Keep the clock still until the client has classified each reply.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let error = super::watchdog("watch receives actor lookup", results.recv())
+                .await
+                .expect("watch result")
+                .expect_err("unidentified actor");
+            assert_ne!(error.kind, ProvisionErrorKind::Gone);
+        }
+        assert!(allocated.member.alive());
+        assert_eq!(allocated.control.phase(), Phase::Suspended);
+        assert_eq!(
+            allocated.exits.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        {
+            let mut state = stub.state.lock().expect("control lock");
+            assert_eq!(&state.calls[before..], &["get", "get", "get"]);
+            assert!(state.retired.is_empty());
+            state.actors.values_mut().next().expect("retained actor").metadata = saved;
+        }
+        allocated.member.kill().await;
+        for task in tasks {
+            task.await.expect("member task");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_inspection_given_a_read_without_an_id_reports_a_failed_lookup() {
+    use ganja_teammate_cloud::{ControlAction, ControlOutcome};
+    for empty_id in [false, true] {
+        let (_kube, stub, provisioner) = fixture().await;
+        let mut allocated = allocate_member(provisioner).await;
+        let phase = allocated.control.phase();
+        let (before, metadata) = {
+            let mut state = stub.state.lock().expect("control lock");
+            let before = state.calls.len();
+            let actor = state.actors.values_mut().next().expect("allocated actor");
+            (before, std::mem::replace(&mut actor.metadata, unidentified_actor(empty_id).metadata))
+        };
+        let mut operation = allocated
+            .control
+            .admit(ControlAction::ResumeForInspection)
+            .expect("inspection admitted");
+        assert_eq!(operation.wait().await, ControlOutcome::Unsupported);
+        assert_eq!(allocated.control.phase(), phase);
+        assert!(allocated.member.alive());
+        assert_eq!(
+            allocated.exits.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        {
+            let mut state = stub.state.lock().expect("control lock");
+            assert_eq!(&state.calls[before..], &["get"]);
+            state.actors.values_mut().next().expect("retained actor").metadata = metadata;
+        }
+        allocated.member.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn a_retire_whose_confirming_read_has_no_id_reports_deletion_unconfirmed() {
+    use ganja_teammate_cloud::{ControlAction, ControlOutcome};
+    for empty_id in [false, true] {
+        let (_kube, stub, provisioner) = fixture().await;
+        let mut allocated = allocate_member(provisioner).await;
+        let before = {
+            let mut state = stub.state.lock().expect("control lock");
+            state.confirmation_after_delete = Some(unidentified_actor(empty_id));
+            state.calls.len()
+        };
+        let mut operation =
+            allocated.control.admit(ControlAction::Retire).expect("retire admitted");
+        assert_eq!(operation.wait().await, ControlOutcome::UnconfirmedDeletion);
+        assert_eq!(
+            allocated.control.phase(),
+            ganja_teammate_cloud::state::Phase::CleanupUnconfirmed
+        );
+        assert!(!allocated.member.alive());
+        assert_eq!(allocated.exits.try_recv().expect("exit notice").allocation_id, Some(1));
+        let mail =
+            ganja_team::mailbox::read(&allocated.registry.lead_inbox()).expect("owner inbox");
+        assert_eq!(
+            mail.valid
+                .iter()
+                .filter(|row| row.text.contains("worker deletion is unconfirmed"))
+                .count(),
+            1
+        );
+        let state = stub.state.lock().expect("control lock");
+        assert!(state.actors.is_empty(), "delete succeeded");
+        assert_eq!(&state.calls[before..], &["delete", "get", "get"]);
+        assert!(state.deleted_reads.values().all(|replies| replies.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn a_state_reply_without_an_actor_id_is_not_evidence_of_deletion() {
+    let (_kube, control, provisioner) = fixture().await;
+    let worker = provisioner.spawn(&spec()).await.expect("spawn");
+    for omit_metadata in [false, true] {
+        {
+            let mut state = control.state.lock().expect("state lock");
+            let actor = state.actors.values_mut().next().expect("actor");
+            if omit_metadata {
+                actor.metadata = None;
+            } else {
+                actor.metadata.as_mut().expect("metadata").uid.clear();
+            }
+        }
+        let error = provisioner.state(&worker).await.expect_err("unidentified actor");
+        assert_ne!(error.kind, ProvisionErrorKind::Gone);
+    }
+}
+
+#[tokio::test]
+async fn a_not_found_answer_and_a_different_id_are_still_gone() {
+    let (_kube, control, provisioner) = fixture().await;
+    let worker = provisioner.spawn(&spec()).await.expect("spawn");
+    {
+        let mut state = control.state.lock().expect("state lock");
+        let actor = state.actors.values_mut().next().expect("actor");
+        actor.metadata.as_mut().expect("metadata").uid = uuid::Uuid::now_v7().to_string();
+    }
+    assert_eq!(provisioner.state(&worker).await.expect("replacement"), WorkerState::Gone);
+    control.state.lock().expect("state lock").actors.clear();
+    assert_eq!(provisioner.state(&worker).await.expect("not found"), WorkerState::Gone);
 }
 
 #[tokio::test]

@@ -392,6 +392,7 @@ async fn credential_content_is_absent_from_runtime_errors_mail_and_logs() {
     let registry = Arc::new(TeammateRegistry::new(root.clone(), team.clone(), "lead", home.path()));
     let cloud = CloudBackend::configured(
         ganja_core::config::CloudConfig {
+            liveness_watch: false,
             provisioner: "fake".to_owned(),
             username: TOKEN.to_owned(),
             no_reply_email: "worker@example.invalid".to_owned(),
