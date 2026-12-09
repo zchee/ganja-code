@@ -260,7 +260,7 @@ jsonc-parser = "0.34.0"
 # resolver for refs on disk; the schemas have neither, only local
 # `#/$defs/...` refs, so they are off and nothing here gains a network
 # dependency.
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 # `killpg`, so cancelling a shell command takes its whole process group with
 # it without shelling out to `kill(1)`; and `O_NOFOLLOW | O_NONBLOCK`, so the
 # team task store opens a document it can judge on the descriptor rather
