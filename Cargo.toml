@@ -132,7 +132,7 @@ axum = "0.8.9"
 # Dev-only HTTPS git fixtures exercise the worker against a real TLS listener.
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 # Local router-identity CSRs and self-signed certificates for HTTPS fixtures.
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 # The mailbox lock's retry schedule, and only that. Claude holds the inbox
 # through npm proper-lockfile with `{retries: 10, minTimeout: 5, maxTimeout:
 # 100}` — npm `retry`'s factor-2, no-jitter ladder of 5, 10, 20, 40, 80 and
@@ -141,7 +141,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 # protocol. `std-blocking-sleep` is what makes it `BlockingRetryable`:
 # `ganja-team` is synchronous on purpose, and the engine wraps its waits in
 # `spawn_blocking` instead of dragging an async runtime under the file I/O.
-backon = { version = "1.6.0", default-features = false, features = [
+backon = { version = "1.7.0", default-features = false, features = [
     "std",
     "std-blocking-sleep",
 ] }
@@ -190,7 +190,7 @@ futures = "0.3.34"
 # Each is raw bytes rendered as base64url, so the operating system's entropy is
 # the whole requirement: a userspace generator would be state to seed, reseed
 # and reason about for thirty-two bytes drawn once per login.
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 # The `Matcher` trait `grep-regex`'s `RegexMatcher` implements — already in
 # the dependency graph transitively through `grep-regex`/`grep-searcher`,
 # named directly here because `bash_output`'s line filter matches against an
@@ -208,7 +208,7 @@ htmd = "0.5.6"
 # between the two speaks `http::Request`/`http::Response`. `Settings::base_from`
 # also refuses a base URL `http::Uri` does not parse. Already in the lock
 # beneath hyper and reqwest.
-http = "1.5.0"
+http = "1.6.0"
 # Parse only the proxy headers; actor response bodies stay as byte streams.
 httparse = "1.10.1"
 # Adapts Kubernetes port-forward streams to tonic's hyper IO contract.
@@ -216,7 +216,7 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 # Typed Kubernetes resources and in-process port-forwarding; no controller runtime.
 k8s-openapi = { version = "0.29.0", features = ["v1_37"] }
 # Match reqwest's AWS-LC choice so the workspace has one rustls provider.
-kube = { version = "5.2.0", default-features = false, features = ["client", "config", "rustls-tls", "aws-lc-rs", "ws"] }
+kube = { version = "5.3.0", default-features = false, features = ["client", "config", "rustls-tls", "aws-lc-rs", "ws"] }
 # `Retry-After` can be an IMF-fixdate; the exact-purpose parser for it,
 # zero-dependency and already in the lock through hyper. The one form it may
 # not share with the hand parser it replaces — a leap-second `:60` — is
@@ -242,7 +242,7 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 # is enumerated in its commit so a future major is a grep-sized migration.
 # The lock still carries jiff 0.2 for kube and k8s-openapi; both must move
 # to jiff 1 before the older version can be removed.
-jiff = "1.0.3"
+jiff = "1.1.0"
 # The JSONC dialect ganja's own config has left, kept for the two readers that
 # still meet a file written in it: `config::legacy`, which is how `ganja config
 # migrate` reads what it converts, and `import.rs`, which reads upstream
@@ -252,7 +252,7 @@ jiff = "1.0.3"
 # written in, which is what a translation of `permission` rules needs.
 # Nothing writes this dialect any more, and the `cst` feature left with the
 # last writer — `mcp add` edits TOML through toml_edit now.
-jsonc-parser = "0.34.0"
+jsonc-parser = "0.34.2"
 # Compiles and validates the in-repo config schema against Draft 2020-12
 # in the drift test (crates/ganja-core/tests/config_schema.rs), and the cloud
 # settings schema in its fixture test — dev-only. Default features add a
@@ -365,7 +365,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 # four JSON-RPC methods the CLI it spawns dials it with, hand-rolled in
 # `ganja-provider`, which this dependency does not reach: `rmcp` is
 # `ganja-core`'s alone.
-rmcp = { version = "3.12.0", default-features = false, features = [
+rmcp = { version = "3.12.1", default-features = false, features = [
     "client",
     # Spawns and speaks to a config-named local server as a child process.
     "transport-child-process",
@@ -389,7 +389,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 # Router CONNECT has a distinct mutual-TLS identity from the ateapi bearer,
 # but uses the same AWS-LC rustls provider as reqwest throughout the workspace.
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # Connect the router's TLS stream with the workspace's single crypto provider.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Verify the issued router certificate's key, SPIFFE URI and lifetime.
@@ -516,7 +516,7 @@ uuid = { version = "1.29.3", default-features = false, features = ["v7", "std"] 
 # it", so a binary exec-only for another owner died at spawn with EACCES
 # instead of the documented refusal sentence. Unix dependency list is libc
 # alone.
-which = "8.0.6"
+which = "8.0.7"
 # Owner-only DACLs on the two secret-bearing surfaces whose unix modes are
 # already enforced — the credential store and spilled tool output: create
 # handles sealed via `SetSecurityInfo` before the first secret byte, the
