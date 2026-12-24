@@ -1248,23 +1248,157 @@ fn deeply_nested_template_contents_do_not_overflow_the_stack() {
     assert_eq!(super::strip_tags(&html), "");
 }
 
-/// What the model reads back as code must be the page's own bytes; what it
-/// reads as prose carries the backslashes CommonMark needs to say the same
-/// thing. A converter that started escaping inside code, or stopped escaping a
-/// character reference in prose, changes one of the two.
+/// What the model reads back as code must be the page's own text; what it
+/// reads as prose carries the backslashes a markdown reader needs to say the
+/// same thing. A converter that started escaping inside code, or stopped
+/// escaping a character reference in prose, changes one of the two.
 #[test]
-fn markdown_escapes_prose_and_link_destinations_and_leaves_the_text_of_code_bare() {
+fn markdown_escapes_prose_and_leaves_the_text_of_code_bare() {
     let html = "<p>Call f(&amp;self) with $HOME, not &amp;copy; and not ~x~.</p>\
-                <p>See <a href=\"https://example.com/q?a=1&amp;b=2\">the query</a>.</p>\
                 <p><code>f(&amp;self) $HOME ~x~</code></p>\
                 <pre><code>let home = &amp;env[\"$HOME\"];</code></pre>";
 
     assert_eq!(
         super::to_markdown(html),
         "Call f(\\&self) with \\$HOME, not \\&copy; and not \\~x\\~.\n\n\
-         See [the query](https://example.com/q?a=1\\&b=2).\n\n\
          `f(&self) $HOME ~x~`\n\n\
          ```\nlet home = &env[\"$HOME\"];\n```"
+    );
+}
+
+/// A URL is what the model hands back to a tool, so its query string has to
+/// survive the conversion as it was, with no backslash a server would be sent.
+#[test]
+fn a_link_and_an_image_keep_the_query_string_the_page_gave_them() {
+    let html = "<p><a href=\"https://example.com/q?a=1&amp;b=2&amp;c=$x~y\">the query</a> \
+                <img src=\"https://example.com/i.png?w=1&amp;h=2\" alt=\"a chart\"></p>";
+
+    assert_eq!(
+        super::to_markdown(html),
+        "[the query](https://example.com/q?a=1&b=2&c=$x~y) \
+         ![a chart](https://example.com/i.png?w=1&h=2)"
+    );
+}
+
+/// Upstream's rule for a link: parentheses in the destination are escaped so
+/// the link still closes where it should, and a quote in the title likewise.
+#[test]
+fn a_links_destination_escapes_only_its_parentheses_and_its_title_only_its_quotes() {
+    let html = "<a href=\"https://en.wikipedia.org/wiki/Rust_(language)?a=1&amp;b=2\" \
+                title=\"the &quot;Rust&quot; page\">Rust</a>";
+
+    assert_eq!(
+        super::to_markdown(html),
+        "[Rust](https://en.wikipedia.org/wiki/Rust_\\(language\\)?a=1&b=2 \"the \\\"Rust\\\" page\")"
+    );
+}
+
+/// A page wraps a whole card in one link: a heading, then a line about it.
+/// The heading stays a heading and the line stays its own, where a converter
+/// that reads a link's content as inline runs them together into `Version 12
+/// released`.
+#[test]
+fn a_link_around_a_heading_and_a_line_keeps_them_apart() {
+    assert_eq!(
+        super::to_markdown("<a href=\"/x\"><h3>Version 1</h3>2 released</a>"),
+        "[### Version 1\n\n2 released](/x)"
+    );
+    assert_eq!(
+        super::to_markdown("<a href=\"/x\"><div>Card title</div><div>Card body</div></a>"),
+        "[Card title\n\nCard body](/x)"
+    );
+}
+
+/// The whitespace a page left at the edge of a link's text still separates the
+/// link from what is beside it: a space from the next word, and a line break
+/// from the next line.
+#[test]
+fn whitespace_at_the_edge_of_a_links_text_moves_outside_the_brackets() {
+    assert_eq!(super::to_markdown("<p>a<a href=\"/x\"> t </a>b</p>"), "a [t](/x) b");
+    assert_eq!(super::to_markdown("<p>a<a href=\"/x\">t</a>b</p>"), "a[t](/x)b");
+    assert_eq!(super::to_markdown("<a href=\"/x\"> <i></i> </a>"), "[](/x)");
+    assert_eq!(
+        super::to_markdown("<p><a href=\"/1\">One<br></a><a href=\"/2\">Two<br></a>end</p>"),
+        "[One](/1)  \n[Two](/2)  \nend"
+    );
+}
+
+/// A code listing that links each of its lines is still a listing: the line
+/// breaks and the indentation are the code, not padding around a link.
+#[test]
+fn a_link_inside_a_code_block_keeps_the_codes_line_breaks_and_indentation() {
+    let html = "<pre><code><a href=\"#L1\">let a = 1;\n</a><a href=\"#L2\">    let b = 2;\n</a></code></pre>";
+
+    assert_eq!(super::to_markdown(html), "```\n[let a = 1;](#L1)\n    [let b = 2;](#L2)\n```");
+    // A blank line that is a link of its own is still a blank line.
+    assert_eq!(
+        super::to_markdown("<pre><code>a\n<a href=\"#L2\">\n</a>b</code></pre>"),
+        "```\na\n\n[](#L2)b\n```"
+    );
+}
+
+/// Whitespace is moved by the character, so the kinds wider than a byte — a
+/// no-break space, an ideographic one — move whole.
+#[test]
+fn wide_whitespace_at_the_edge_of_a_links_text_moves_whole() {
+    assert_eq!(
+        super::to_markdown("<p>a<a href=\"/x\">&nbsp;t\u{3000}</a>b</p>"),
+        "a\u{a0}[t](/x)\u{3000}b"
+    );
+}
+
+/// Where markdown has no heading to write — in a table cell, inside emphasis —
+/// the heading's words are still not the next words' prefix.
+#[test]
+fn a_heading_where_markdown_has_none_is_still_kept_apart_from_its_neighbours() {
+    assert_eq!(
+        super::to_markdown("<table><tr><td><h3>One</h3>two</td><td>x</td></tr></table>"),
+        "One\n\ntwo\n\nx"
+    );
+    assert_eq!(super::to_markdown("<h2>Top</h2><p>under</p>"), "## Top\n\nunder");
+}
+
+/// An anchor that names no destination is not a link, and reads as its text.
+#[test]
+fn an_anchor_without_a_destination_reads_as_its_text() {
+    assert_eq!(
+        super::to_markdown("<p><a name=\"top\">Top</a> and <a href=\"\">empty</a></p>"),
+        "Top and empty"
+    );
+}
+
+/// Upstream's rule for an image: the source as given, and no image at all
+/// where there is no source to give.
+#[test]
+fn an_image_is_written_with_its_source_as_given_and_dropped_without_one() {
+    let html = "<p>a<img alt=\"no source\">b \
+                <img src=\"/i_(1).png?x=1&amp;y=2\" alt=\"one\" title=\"first\"> \
+                <img src=\"/bare.png\" title=\"\"></p>";
+
+    assert_eq!(super::to_markdown(html), "ab ![one](/i_(1).png?x=1&y=2 \"first\") ![](/bare.png)");
+}
+
+/// Markup wraps a long attribute to suit its own indentation; the line break
+/// survives as one, and the indentation after it does not.
+#[test]
+fn a_wrapped_alt_text_loses_the_indentation_it_was_wrapped_with() {
+    let html = "<img src=\"/t.svg\" alt=\"Two tables: the first\n\n        on the stack,\n   the second on the heap.\">";
+
+    assert_eq!(
+        super::to_markdown(html),
+        "![Two tables: the first\non the stack,\nthe second on the heap.](/t.svg)"
+    );
+    assert_eq!(super::clean_attribute("no break"), "no break");
+    assert_eq!(super::clean_attribute("ends with one\n  "), "ends with one\n");
+}
+
+/// A link's text is converted like any other inline content, so emphasis and
+/// code inside it survive.
+#[test]
+fn a_links_text_keeps_its_own_markup() {
+    assert_eq!(
+        super::to_markdown("<a href=\"/docs\">the <em>full</em> <code>&amp;str</code> docs</a>"),
+        "[the *full* `&str` docs](/docs)"
     );
 }
 
@@ -1376,7 +1510,7 @@ fn the_heaviest_shapes_nested_to_the_cap_convert_on_a_two_mebibyte_stack() {
 
                 // Through the converter itself rather than `to_markdown`, whose
                 // fallback would hide a fixture that had cleared the cap.
-                htmd::HtmlToMarkdown::builder().options(options).build().convert(&html)
+                super::converter(options).convert(&html)
             })
             .expect("the bounded-stack webfetch test thread starts")
             .join()

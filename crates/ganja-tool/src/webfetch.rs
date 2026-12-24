@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use htmd::element_handler::{Context, ContextKind, Element, HandlerResult, Handlers};
 use htmd::node::{Node, Tree};
 use htmd::options::{NestingDepthLimit, Options};
 use schemars::JsonSchema;
@@ -973,10 +974,8 @@ fn accept(format: Format) -> &'static str {
 /// page that *says* `&copy;` would otherwise come back as `©`. The text of a
 /// code span or a fenced block is not escaped.
 ///
-/// The same rule reaches a link's or an image's destination, and there it has
-/// a cost this tool has not yet paid for: `?a=1&b=2` is written `?a=1\&b=2`,
-/// which a markdown reader takes back to the same URL, but a model that copies
-/// the destination as written into its next fetch asks the server for `a=1\`.
+/// A link's or an image's destination is the exception, and is written here
+/// rather than by htmd: see [`link`].
 fn to_markdown(html: &str) -> String {
     // `Error` rather than `Omit`: a page cut off at the cap would read as the
     // whole page, and the text rendering has all of it. The converter makes
@@ -990,8 +989,7 @@ fn to_markdown(html: &str) -> String {
         nesting_depth_limit: NestingDepthLimit::Error(MAX_NESTING),
         ..Options::default()
     };
-    let converter =
-        htmd::HtmlToMarkdown::builder().options(options).skip_tags(SKIPPED.to_vec()).build();
+    let converter = converter(options);
     let Some(tree) = parse(&converter, html) else {
         return String::new();
     };
@@ -1005,6 +1003,138 @@ fn to_markdown(html: &str) -> String {
 
         text_of(&tree, html.len())
     })
+}
+
+/// The markdown converter [`to_markdown`] runs, with `options` for everything
+/// this module does not decide for itself.
+fn converter(options: Options) -> htmd::HtmlToMarkdown {
+    htmd::HtmlToMarkdown::builder()
+        .options(options)
+        .skip_tags(SKIPPED.to_vec())
+        .add_handler(vec!["a"], link)
+        .add_handler(vec!["img"], image)
+        .add_handler(vec!["h1", "h2", "h3", "h4", "h5", "h6"], heading)
+        .build()
+}
+
+/// An `<a>`, written the way upstream writes one.
+///
+/// Spec: turndown 7.2.0's `inlineLink` rule, which is what upstream's
+/// `webfetch.ts` converts with. The destination is the `href` with its
+/// parentheses backslash-escaped, so the link still closes where it should,
+/// and nothing else touched.
+///
+/// htmd's own handler is not used because of what it does to that
+/// destination: it escapes `&` as well, so `?a=1&b=2` comes out as
+/// `?a=1\&b=2`. A markdown reader takes that back to the same URL, but the
+/// reader here is a model, and a model that copies the destination as written
+/// into its next fetch asks the server for `a=1\`: a different page, with
+/// nothing to say that it is. A URL is the one part of a page the model hands
+/// back to a tool, so it is the part escaped least.
+fn link(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
+    // turndown's rule fires only for an `<a>` with a non-empty `href`; any
+    // other is converted as whatever it wraps.
+    let Some(href) = element.node.attr("href").filter(|href| !href.is_empty()) else {
+        return Some(handlers.walk_children(element.node, element.context));
+    };
+    // Walked as a place a block may begin, which a link's content is not to a
+    // markdown reader but is to this one: pages wrap a whole card — a heading,
+    // then a line about it — in one `<a>`, and htmd writes a heading in an
+    // inline context as its bare text, run straight into what follows it.
+    // Upstream keeps the heading a heading.
+    let content = handlers.walk_children_content(
+        element.node,
+        Context { kind: ContextKind::Block, ..element.context },
+    );
+    // Whitespace at either edge of the content goes outside the brackets,
+    // where it does the same separating — a space from the next word, a line
+    // break a `<br>` asked for, the blank lines around a block — without
+    // being part of the link's text. Moved rather than dropped, so a code
+    // listing that links each of its lines keeps its lines and its
+    // indentation. The one thing dropped is the whitespace that is all a link
+    // has outside code: an icon's link has no text for it to be the edge of.
+    let label = content.trim();
+    let (before, after) = if label.is_empty() && !element.context.literal {
+        ("", "")
+    } else {
+        // Both cuts fall where `trim` stopped, which is on a character.
+        let leading = content.len() - content.trim_start().len();
+        (&content[..leading], &content[leading + label.len()..])
+    };
+    let title =
+        element.node.attr("title").map(|title| clean_attribute(&title).replace('"', "\\\""));
+    let destination = href.replace('(', "\\(").replace(')', "\\)");
+
+    Some([before, &inline("[", label, &destination, title.as_deref()), after].concat().into())
+}
+
+/// A heading, kept apart from its neighbours where htmd would run it into
+/// them.
+///
+/// htmd writes a heading in an inline context — a table cell's, an `<em>`'s —
+/// as its bare text, on the grounds that markdown has no heading there. That
+/// is so, but it also has no separator, and `<td><h3>One</h3>two</td>` comes
+/// out as `Onetwo`: two words the page kept apart, read by the model as one.
+/// The level is still lost there, as htmd means it to be; the boundary is not.
+fn heading(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
+    let written = handlers.fallback(element)?;
+    if element.context.kind == ContextKind::Block || written.content.is_empty() {
+        return Some(written);
+    }
+
+    Some(HandlerResult { content: ["\n\n", &written.content, "\n\n"].concat(), ..written })
+}
+
+/// An `<img>`, written the way upstream writes one.
+///
+/// Spec: turndown 7.2.0's `image` rule. The `src` is written exactly as the
+/// page gave it, parentheses included, for the reason [`link`] gives, and an
+/// image without one is nothing a reader could follow, so it is dropped.
+fn image(_: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
+    let src = element.node.attr("src").filter(|src| !src.is_empty())?;
+    let alt = element.node.attr("alt").map(|alt| clean_attribute(&alt)).unwrap_or_default();
+    let title = element.node.attr("title").map(|title| clean_attribute(&title));
+
+    Some(inline("![", &alt, &src, title.as_deref()).into())
+}
+
+/// `open`, then `label](destination "title")`, the title only if there is one.
+fn inline(open: &str, label: &str, destination: &str, title: Option<&str>) -> String {
+    let title = title.filter(|title| !title.is_empty());
+    let mut markdown = String::with_capacity(
+        open.len() + label.len() + destination.len() + title.map_or(0, |title| title.len() + 3) + 3,
+    );
+    markdown.push_str(open);
+    markdown.push_str(label);
+    markdown.push_str("](");
+    markdown.push_str(destination);
+    if let Some(title) = title {
+        markdown.push_str(" \"");
+        markdown.push_str(title);
+        markdown.push('"');
+    }
+    markdown.push(')');
+
+    markdown
+}
+
+/// An attribute's value with each run of line breaks, and the whitespace that
+/// follows them, folded into one line break.
+///
+/// Spec: turndown's `cleanAttribute`, which is `/(\n+\s*)+/g` replaced by
+/// `\n`. Markup wraps a long `alt` or `title` to suit its own indentation, and
+/// that indentation is not part of what the attribute says.
+fn clean_attribute(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('\n') {
+        cleaned.push_str(&rest[..at]);
+        cleaned.push('\n');
+        rest = rest[at..].trim_start();
+    }
+    cleaned.push_str(rest);
+
+    cleaned
 }
 
 /// `html` as the tree `converter` would walk, or nothing if it will not parse.
