@@ -13,14 +13,14 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use markup5ever_rcdom::{Node, NodeData};
+use htmd::node::{Node, Tree};
+use htmd::options::{NestingDepthLimit, Options};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -97,31 +97,38 @@ const BLOCK: [&str; 38] = [
     "ul",
 ];
 
-/// The deepest chain of nodes [`to_markdown`] hands to htmd's converter.
+/// The deepest chain of elements [`to_markdown`] lets htmd's converter walk.
 ///
 /// That converter walks a tree by recursion: `walk_node` descends through
-/// `walk_children` and back into `walk_node`, a frame pair per level, and an
-/// element handler that re-walks its own subtree — a table's, a list's — adds
-/// frames on top of that (htmd 0.5.5, `src/dom_walker.rs:16` and `:237`). It
-/// carries no depth guard, and nobody has asked it for one: its tracker at
-/// <https://github.com/letmutex/htmd/issues> held fourteen issues on
-/// 2026-09-01, none of them about recursion or stack depth. The bound
-/// therefore belongs to this caller, because the page is not this caller's:
-/// `webfetch` fetches a URL a *model* chose after reading pages a stranger may
-/// have written, so how deeply the document nests is an attacker's to decide,
-/// and a stack that runs out ends the **process** rather than the call — the
-/// one failure a tool result cannot carry back to the model.
+/// `walk_children` and back into `walk_node`, and an element handler that
+/// re-walks its own subtree, as a table's does, adds frames on top of that
+/// (htmd 0.8.1, `src/dom_walker.rs`). It can be told where to stop, but left
+/// alone it is not: its `nesting_depth_limit` defaults to `Unlimited`. The
+/// bound therefore belongs to this caller, because the page is not this
+/// caller's: `webfetch` fetches a URL a *model* chose after reading pages a
+/// stranger may have written, so how deeply the document nests is an
+/// attacker's to decide, and a stack that runs out ends the **process** rather
+/// than the call — the one failure a tool result cannot carry back to the
+/// model.
 ///
-/// The number is measured rather than argued. On the 2 MiB stack a
-/// `spawn_blocking` thread gets, the walker survives a chain of 324 nodes of
-/// nested `<div>` and dies at 356, survives 260 of `<ul><li>` and dies at 324,
-/// and survives 244 of nested `<table>` and dies at 260 — the heaviest of the
-/// three, because that handler re-walks what it buffers. So the ceiling is not
-/// one number but a range ending near 250, and a cap has to sit under the
-/// worst of it rather than the best. 128 is half that worst case and still
-/// several times deeper than prose reaches; markup that nests past it was far
-/// likelier built to nest than written to be read. Being wrong in this
-/// direction costs the page's formatting, not the page.
+/// The number is measured rather than argued, in the unit htmd's limit counts:
+/// how many elements deep the deepest one sits, the `<html>` and `<body>` the
+/// parser wraps a page in included, and text not at all. On the 2 MiB stack a
+/// `spawn_blocking` thread gets, an unoptimized build of htmd 0.8.1 under this
+/// workspace's rustflags walks nested `<div>`s to a depth of 570 and dies at
+/// 571, nested `<table><tr><td>` to 519 and dies at 523, `<ul><li>` to 495 and
+/// dies at 497, `<pre><code>` to 427 and dies at 429, and nested `<code>` to
+/// 391 and dies at 392 — the heaviest of the shapes tried, which were those
+/// and `<ol><li>`, `<blockquote>`, `<dl><dd>`, `<details>`, `<figure>`,
+/// `<h2><b>` and the inline elements. An optimized build walks that heaviest
+/// shape to 1,145. So the ceiling is not one number but a range starting near
+/// 390, and a cap has to sit under the worst of it rather than the best. 128
+/// is a third of that worst case and still several times deeper than prose
+/// reaches; markup that nests past it was far likelier built to nest than
+/// written to be read. Being wrong in this direction costs the page's
+/// formatting, not the page.
+///
+/// The cap bounds how deep the walker goes, not how long it works.
 const MAX_NESTING: usize = 128;
 
 /// Most redirects one fetch will follow, which is reqwest's own default. Spelled
@@ -950,65 +957,67 @@ fn accept(format: Format) -> &'static str {
 /// because a renderer gave up would be a worse answer than the page's words in
 /// plain text, and the model asked for the page rather than for markdown. A
 /// document nested past [`MAX_NESTING`] takes that same arm, and takes it for
-/// the same reason: [`strip_tags`] reaches every word of the page through an
-/// explicit worklist rather than the call stack, so it answers at any depth,
+/// the same reason: the text rendering reaches every word of the page through
+/// an explicit worklist rather than the call stack, so it answers at any depth,
 /// and refusing the call outright would cost the model the page over a
-/// formatting choice it did not make. That arm parses a second time, which is
-/// the price of leaving the ordinary path exactly as it was.
+/// formatting choice it did not make. Both renderings read the one parse: the
+/// parser is itself quadratic on a deep chain of blocks, so a second pass over
+/// the very page that was refused for its depth would double the slowest part
+/// of the call.
+///
+/// Prose is escaped more than upstream's turndown escapes it (deviation:
+/// webfetch-markdown-escapes-more-than-turndown). Turndown leaves `&`, `$`
+/// and `~` in running text bare; htmd backslash-escapes them, because a
+/// markdown reader takes `&copy;` for a character reference, and readers with
+/// the math and strikethrough extensions take `$…$` and `~…~` for those, so a
+/// page that *says* `&copy;` would otherwise come back as `©`. The text of a
+/// code span or a fenced block is not escaped.
+///
+/// The same rule reaches a link's or an image's destination, and there it has
+/// a cost this tool has not yet paid for: `?a=1&b=2` is written `?a=1\&b=2`,
+/// which a markdown reader takes back to the same URL, but a model that copies
+/// the destination as written into its next fetch asks the server for `a=1\`.
 fn to_markdown(html: &str) -> String {
-    let converter = htmd::HtmlToMarkdown::builder().skip_tags(SKIPPED.to_vec()).build();
-    // `convert` is these two halves called back to back, and splitting them is
-    // what puts the depth check between the parse and the recursive walk. The
-    // check reads the parsed tree rather than the bytes because a scan for
+    // `Error` rather than `Omit`: a page cut off at the cap would read as the
+    // whole page, and the text rendering has all of it. The converter makes
+    // the check before its recursive walk, over the parsed tree and with a
+    // stack of its own. The tree and not the bytes, because a scan for
     // `<`/`</` disagrees with the parser exactly where it would matter: a
     // `</div>` inside an attribute value, or a `<div>` inside a `<script>`, is
     // text to html5ever and a tag to a scanner, so a counter over the source
     // is something the very document that overflows the walker can walk past.
-    let tree = match converter.html_to_tree(html) {
-        Ok(tree) => tree,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "the page would not convert to markdown; handing over its text instead"
-            );
-
-            return strip_tags(html);
-        }
+    let options = Options {
+        nesting_depth_limit: NestingDepthLimit::Error(MAX_NESTING),
+        ..Options::default()
     };
-    let depth = nesting_depth(&tree);
-    // Rendered while the tree is still owned here, so the walk and the drop
-    // stay in the order the borrow demands.
-    let rendered = (depth <= MAX_NESTING).then(|| converter.tree_to_markdown(&tree));
-    drop_tree_iteratively(tree);
+    let converter =
+        htmd::HtmlToMarkdown::builder().options(options).skip_tags(SKIPPED.to_vec()).build();
+    let Some(tree) = parse(&converter, html) else {
+        return String::new();
+    };
 
-    rendered.unwrap_or_else(|| {
+    converter.convert(&tree).unwrap_or_else(|error| {
         tracing::warn!(
-            depth,
+            %error,
             cap = MAX_NESTING,
-            "the page nests deeper than the markdown converter may recurse over; handing over \
-             its text instead"
+            "the page would not convert to markdown; handing over its text instead"
         );
 
-        strip_tags(html)
+        text_of(&tree, html.len())
     })
 }
 
-/// The longest chain of nodes in `tree`, counted the way htmd's walker
-/// descends it — every node and not only every element, since that walker
-/// recurses into each child whatever kind of node it is.
+/// `html` as the tree `converter` would walk, or nothing if it will not parse.
 ///
-/// Iterative for the reason [`MAX_NESTING`] exists at all: a recursive
-/// measurement would overflow on exactly the documents worth measuring.
-fn nesting_depth(tree: &Rc<Node>) -> usize {
-    let mut deepest = 0;
-    let mut work = vec![(Rc::clone(tree), 0_usize)];
-
-    while let Some((node, depth)) = work.pop() {
-        deepest = deepest.max(depth);
-        work.extend(node.children.borrow().iter().map(|child| (Rc::clone(child), depth + 1)));
-    }
-
-    deepest
+/// The parser is handed the whole string at once and has nothing to fail at;
+/// the `Result` is the sink API's shape rather than a case that arises. Saying
+/// nothing still beats panicking inside a tool call, or handing the model the
+/// page's markup as if it were prose.
+fn parse(converter: &htmd::HtmlToMarkdown, html: &str) -> Option<Tree> {
+    converter
+        .html_to_tree(html)
+        .inspect_err(|error| tracing::warn!(%error, "the page would not parse"))
+        .ok()
 }
 
 /// The text a reader would see in `html`.
@@ -1029,84 +1038,72 @@ fn nesting_depth(tree: &Rc<Node>) -> usize {
 /// verbatim: whatever escaping a plain-text reading did would be escaping for
 /// a syntax it does not have.
 fn strip_tags(html: &str) -> String {
-    let mut text = String::with_capacity(html.len() / 2);
+    parse(&htmd::HtmlToMarkdown::new(), html).map_or_else(String::new, |tree| {
+        // The tree is an arena — one `Vec` of nodes that name each other by
+        // index — so dropping it here is a loop over that `Vec`, and no
+        // deeper on the call stack for a deeper page.
+        text_of(&tree, html.len())
+    })
+}
 
-    match htmd::HtmlToMarkdown::new().html_to_tree(html) {
-        Ok(tree) => {
-            push_text(&tree, &mut text);
-            drop_tree_iteratively(tree);
-        }
-        // The parser is handed the whole string at once and has nothing to
-        // fail at; the `Result` is the sink API's shape rather than a case
-        // that arises. Saying nothing still beats panicking inside a tool
-        // call, or handing the model the page's markup as if it were prose.
-        Err(error) => tracing::warn!(%error, "the page would not parse"),
-    }
+/// The text a reader would see in `tree`, which was parsed from `source_len`
+/// bytes of markup.
+fn text_of(tree: &Tree, source_len: usize) -> String {
+    let mut text = String::with_capacity(source_len / 2);
+    push_text(tree.root(), &mut text);
 
     text.trim().to_owned()
 }
 
-/// Appends the text under `node`, minus what [`SKIPPED`] drops.
-fn push_text(node: &Rc<Node>, out: &mut String) {
-    enum Work {
-        Enter(Rc<Node>),
+/// Appends the text under `root`, minus what [`SKIPPED`] drops.
+///
+/// A `<template>`'s contents are not its children — the parser keeps them in a
+/// fragment of their own — so they are never reached, which is also what a
+/// reader of the page sees of them.
+fn push_text(root: Node<'_>, out: &mut String) {
+    enum Work<'a> {
+        Enter(Node<'a>),
         EndBlock,
     }
 
-    // Children go on the stack reversed, so popping visits them in order.
-    fn enter_children(work: &mut Vec<Work>, node: &Rc<Node>) {
-        work.extend(node.children.borrow().iter().rev().map(|child| Work::Enter(Rc::clone(child))));
+    // Children go on the stack last to first, so popping visits them in order.
+    fn enter_children<'a>(work: &mut Vec<Work<'a>>, node: &Node<'a>) {
+        work.extend(std::iter::successors(node.last_child(), Node::prev_sibling).map(Work::Enter));
     }
 
-    let mut work = vec![Work::Enter(Rc::clone(node))];
+    let mut work = vec![Work::Enter(root)];
     while let Some(item) = work.pop() {
         let Work::Enter(node) = item else {
             end_block(out);
             continue;
         };
 
-        match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-            NodeData::Element { name, .. } => {
-                let tag = &*name.local;
-                if SKIPPED.contains(&tag) {
-                    continue;
-                }
-                // A line break is one line break, not the blank line a block
-                // earns; markup that lays out an address or a verse with `<br>`
-                // would otherwise come back double-spaced.
-                if tag == "br" {
-                    out.push('\n');
-                    continue;
-                }
-
-                if BLOCK.contains(&tag) {
-                    end_block(out);
-                    work.push(Work::EndBlock);
-                }
-                enter_children(&mut work, &node);
-            }
+        if let Some(contents) = node.text() {
+            out.push_str(&contents);
+            continue;
+        }
+        let Some(tag) = node.tag_name() else {
             // A document, a doctype, a comment, a processing instruction:
             // nothing a reader sees, though a document's children are the page.
-            _ => enter_children(&mut work, &node),
+            enter_children(&mut work, &node);
+            continue;
+        };
+        if SKIPPED.contains(&tag) {
+            continue;
         }
-    }
-}
+        // A line break is one line break, not the blank line a block earns;
+        // markup that lays out an address or a verse with `<br>` would
+        // otherwise come back double-spaced.
+        if tag == "br" {
+            out.push('\n');
+            continue;
+        }
 
-/// Detaches every owning tree edge before each node is dropped, so teardown
-/// consumes heap worklist space rather than one call stack frame per level.
-///
-/// This cannot cover [`to_markdown`], whose converter builds and drops its tree
-/// entirely inside `convert`, beyond this module's reach.
-fn drop_tree_iteratively(root: Rc<Node>) {
-    let mut work = vec![root];
-    while let Some(node) = work.pop() {
-        work.extend(std::mem::take(&mut *node.children.borrow_mut()));
-        if let NodeData::Element { template_contents, .. } = &node.data
-            && let Some(contents) = template_contents.borrow_mut().take()
-        {
-            work.push(contents);
+        if BLOCK.contains(&tag) {
+            end_block(out);
+            work.push(Work::EndBlock);
         }
+        enter_children(&mut work, &node);
     }
 }
 

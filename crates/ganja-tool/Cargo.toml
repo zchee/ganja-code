@@ -39,19 +39,16 @@ ignore.workspace = true
 jiff.workspace = true
 # `webfetch`'s markdown format is a real conversion of the page's markup, the
 # way upstream's turndown call is, rather than the tag-stripped text that stood
-# in for one until the crate landed.
+# in for one until the crate landed. Its text format walks the parse tree htmd
+# hands back rather than htmd's rendering of it: that rendering markdown-escapes
+# every text node and offers no way not to, which in a plain-text answer is a
+# backslash the page never had.
 htmd.workspace = true
 # The TypeSafe SDK takes a custom transport as a `tower_service::Service` over
 # `http` requests; this and `tower-service` below are what the adapter handing
 # it `reqwest` is written in, and `Settings::base_from` refuses a base URL
 # `http::Uri` does not parse.
 http.workspace = true
-# `webfetch`'s text format walks the parse tree htmd hands back rather than
-# htmd's rendering of it: that rendering markdown-escapes every text node and
-# offers no way not to, which in a plain-text answer is a backslash the page
-# never had. Reaching the tree needs `NodeData`, which htmd re-exports no more
-# of than `Node`. Not a new vendor — htmd already resolves this exact version.
-markup5ever_rcdom.workspace = true
 # The stale-read watcher subscribes to the platform's own filesystem
 # notifications — FSEvents, inotify, ReadDirectoryChangesW — instead of polling
 # the files a session has read, which on a large checkout would be a stat storm

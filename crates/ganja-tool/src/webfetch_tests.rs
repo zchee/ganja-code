@@ -1239,13 +1239,33 @@ fn deeply_nested_inline_elements_fit_a_two_mebibyte_thread_stack() {
     assert_eq!(rendered, "text");
 }
 
-/// A deep template-contents chain is detached without rendering its text.
+/// A deep template-contents chain is dropped without rendering its text.
 #[test]
 fn deeply_nested_template_contents_do_not_overflow_the_stack() {
     const DEPTH: usize = 10_000;
     let html = format!("{}text{}", "<template>".repeat(DEPTH), "</template>".repeat(DEPTH));
 
     assert_eq!(super::strip_tags(&html), "");
+}
+
+/// What the model reads back as code must be the page's own bytes; what it
+/// reads as prose carries the backslashes CommonMark needs to say the same
+/// thing. A converter that started escaping inside code, or stopped escaping a
+/// character reference in prose, changes one of the two.
+#[test]
+fn markdown_escapes_prose_and_link_destinations_and_leaves_the_text_of_code_bare() {
+    let html = "<p>Call f(&amp;self) with $HOME, not &amp;copy; and not ~x~.</p>\
+                <p>See <a href=\"https://example.com/q?a=1&amp;b=2\">the query</a>.</p>\
+                <p><code>f(&amp;self) $HOME ~x~</code></p>\
+                <pre><code>let home = &amp;env[\"$HOME\"];</code></pre>";
+
+    assert_eq!(
+        super::to_markdown(html),
+        "Call f(\\&self) with \\$HOME, not \\&copy; and not \\~x\\~.\n\n\
+         See [the query](https://example.com/q?a=1\\&b=2).\n\n\
+         `f(&self) $HOME ~x~`\n\n\
+         ```\nlet home = &env[\"$HOME\"];\n```"
+    );
 }
 
 /// A `<div>` chain of `chain` levels wrapped around one heading.
@@ -1257,25 +1277,39 @@ fn nested_divs(chain: usize) -> String {
     format!("{}<h1>Deep</h1>{}", "<div>".repeat(chain), "</div>".repeat(chain))
 }
 
-/// The depth the guard would measure for `html`, through the guard's own scan.
+/// The deepest chain of elements in `html`, counted the way htmd's limit
+/// counts it: elements only, from the document down.
 ///
-/// html5ever wraps what it parses in a document, an `<html>` and a `<body>`, so
-/// a fixture's chain is shorter than the depth the walker descends. Measuring
-/// rather than restating that arithmetic keeps these tests honest if the parser
-/// ever wraps differently.
+/// html5ever wraps what it parses in an `<html>` and a `<body>`, so a fixture
+/// nests deeper than the chain it was built from. Measuring rather than
+/// restating that arithmetic keeps these tests honest if the parser ever wraps
+/// differently.
 fn measured_depth(html: &str) -> usize {
-    let tree = htmd::HtmlToMarkdown::new().html_to_tree(html).expect("the fixture parses");
-    let depth = super::nesting_depth(&tree);
-    super::drop_tree_iteratively(tree);
+    use htmd::node::NodeType;
 
-    depth
+    let tree = htmd::HtmlToMarkdown::new().html_to_tree(html).expect("the fixture parses");
+    let mut deepest = 0;
+    let mut work = vec![(tree.root(), 0_usize)];
+    while let Some((node, above)) = work.pop() {
+        let depth = above + usize::from(node.node_type() == NodeType::Element);
+        deepest = deepest.max(depth);
+        work.extend(
+            std::iter::successors(node.first_child(), htmd::node::Node::next_sibling)
+                .map(|child| (child, depth)),
+        );
+    }
+
+    deepest
 }
 
-/// The scan counts every node the walker descends through, so ten more levels
-/// of markup are ten more levels of depth whatever the parser wrapped them in.
-#[test]
-fn the_depth_scan_grows_one_for_one_with_the_chain_it_measures() {
-    assert_eq!(measured_depth(&nested_divs(20)) - measured_depth(&nested_divs(10)), 10);
+/// The `<div>` chain whose heading sits exactly `depth` elements down.
+fn nested_divs_reaching(depth: usize) -> String {
+    let wrapping = measured_depth(&nested_divs(0));
+    let html = nested_divs(depth - wrapping);
+
+    assert_eq!(measured_depth(&html), depth, "the fixture nests exactly as deep as asked");
+
+    html
 }
 
 /// A document the walker can safely descend is still converted by it.
@@ -1300,16 +1334,70 @@ fn a_document_nested_past_the_cap_is_rendered_as_text_rather_than_walked() {
     assert_eq!(super::to_markdown(&html), "Deep");
 }
 
+/// The cap is the last depth the walker is handed, and one element more is the
+/// first it is not.
+#[test]
+fn the_cap_is_the_deepest_element_the_markdown_walker_reaches() {
+    assert_eq!(super::to_markdown(&nested_divs_reaching(super::MAX_NESTING)), "# Deep");
+    assert_eq!(super::to_markdown(&nested_divs_reaching(super::MAX_NESTING + 1)), "Deep");
+}
+
+/// The cap is only a guard while the walker fits the stack at the cap. Each of
+/// these shapes costs the walker more stack per level than a `<div>` does —
+/// nested `<code>` the most of any measured — so a converter whose frames grew
+/// until the cap no longer held would end this test's process here, where it
+/// is a failed test, rather than in a session.
+#[test]
+fn the_heaviest_shapes_nested_to_the_cap_convert_on_a_two_mebibyte_stack() {
+    const SHAPES: [(&str, &str); 5] = [
+        ("<code>", "</code>"),
+        ("<pre><code>", "</code></pre>"),
+        ("<table><tr><td>", "</td></tr></table>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<blockquote>", "</blockquote>"),
+    ];
+
+    for (open, close) in SHAPES {
+        let rendered = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                // The deepest chain of this shape that still sits under the cap.
+                let html = (1..=super::MAX_NESTING)
+                    .rev()
+                    .map(|chain| format!("{}Deep{}", open.repeat(chain), close.repeat(chain)))
+                    .find(|html| measured_depth(html) <= super::MAX_NESTING)
+                    .expect("one level of any shape sits under the cap");
+                let options = htmd::options::Options {
+                    nesting_depth_limit: htmd::options::NestingDepthLimit::Error(
+                        super::MAX_NESTING,
+                    ),
+                    ..htmd::options::Options::default()
+                };
+
+                // Through the converter itself rather than `to_markdown`, whose
+                // fallback would hide a fixture that had cleared the cap.
+                htmd::HtmlToMarkdown::builder().options(options).build().convert(&html)
+            })
+            .expect("the bounded-stack webfetch test thread starts")
+            .join()
+            .expect("the bounded-stack webfetch test thread returns");
+
+        assert!(
+            rendered.is_ok_and(|markdown| markdown.contains("Deep")),
+            "a chain of {open} nested to the cap is walked rather than refused"
+        );
+    }
+}
+
 /// A passing result proves the guard rather than the stack decides what htmd's
 /// recursive walker is handed. Without it this fixture ends the **process**: a
 /// stack overflow is not an unwind, so no test failure could report it.
 ///
-/// Sixteen times the cap, which is roughly six times the shallowest depth the
-/// walker was measured to die at, and no deeper: html5ever is itself quadratic
-/// on a nested-`<div>` chain — it rescans the whole open-element stack for each
-/// open tag — so the 100,000-level fixture the neighbouring `strip_tags` tests
-/// use never finishes parsing here, and would be measuring that parser rather
-/// than this guard.
+/// Sixteen times the cap, which is over three times the depth the walker was
+/// measured to die at on this very shape, and no deeper: html5ever is itself
+/// quadratic on a nested-`<div>` chain — it rescans the whole open-element
+/// stack for each open tag — so a 100,000-level `<div>` fixture spends tens of
+/// seconds parsing, and would be measuring that parser rather than this guard.
 #[test]
 fn a_document_deep_enough_to_overflow_the_walker_answers_on_a_two_mebibyte_stack() {
     let rendered = std::thread::Builder::new()
@@ -1320,4 +1408,23 @@ fn a_document_deep_enough_to_overflow_the_walker_answers_on_a_two_mebibyte_stack
         .expect("the bounded-stack webfetch test thread returns");
 
     assert_eq!(rendered, "Deep");
+}
+
+/// The cap is checked before the walk and without recursion of its own: a page
+/// nested a hundred thousand levels deep is measured, refused and handed over
+/// as text on the same small stack that could not have walked it.
+#[test]
+fn a_hundred_thousand_levels_of_nesting_are_refused_by_the_cap_on_a_two_mebibyte_stack() {
+    let rendered = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let html = format!("{}text{}", "<i>".repeat(100_000), "</i>".repeat(100_000));
+
+            super::to_markdown(&html)
+        })
+        .expect("the bounded-stack webfetch test thread starts")
+        .join()
+        .expect("the bounded-stack webfetch test thread returns");
+
+    assert_eq!(rendered, "text");
 }

@@ -89,15 +89,8 @@
       matchCurrentVersion: '<1.0.0',
       groupName: null,
     },
-    // Lockstep families move as one PR or not at all usefully: webfetch
-    // walks the DOM beneath htmd through the rcdom types it re-exports only
-    // partially (the root manifest's own comment on markup5ever_rcdom), and
-    // the ripgrep and ratatui sets version together upstream.
-    {
-      matchManagers: ['cargo'],
-      matchPackageNames: ['htmd', 'html5ever', 'markup5ever', 'markup5ever_rcdom'],
-      groupName: 'html5ever family',
-    },
+    // Lockstep families move as one PR or not at all usefully: the ripgrep
+    // and ratatui sets version together upstream.
     {
       matchManagers: ['cargo'],
       matchPackageNames: ['grep-matcher', 'grep-regex', 'grep-searcher', 'ignore'],
