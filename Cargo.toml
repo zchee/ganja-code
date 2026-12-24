@@ -202,7 +202,11 @@ grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 # webfetch's markdown format is a real HTML→markdown conversion (upstream
 # uses turndown); before this the markdown answer was tag-stripped text.
-htmd = "0.5.6"
+# Its text format walks the same parse through `htmd::node`, the crate's own
+# view of the tree, so the DOM behind it (ego-tree by default) is htmd's to
+# choose and nothing here names an html5ever type whose version would have
+# to move in step with this one.
+htmd = "0.8.1"
 # The request and response types of the TypeSafe SDK's transport seam: the
 # `evaluate` client hands the SDK its own reqwest client, and the adapter
 # between the two speaks `http::Request`/`http::Response`. `Settings::base_from`
@@ -269,15 +273,6 @@ libc = "0.2.192"
 # The LSP wire types the diagnostics client speaks to rust-analyzer and
 # gopls, so requests and notifications are typed instead of hand-built JSON.
 lsp-types = "0.97.0"
-# The DOM beneath htmd, surfaced for webfetch's text mode: htmd itself
-# markdown-escapes every text node with no way to turn it off, which would
-# write backslashes into filenames the model then reads as real — so the
-# text path walks html5ever's own tree instead, through the rcdom types htmd
-# re-exports only partially. Already in the lock beneath htmd; declaring it
-# adds no vendor, only the right to name `NodeData`. The version must track
-# htmd's own `^0.38` requirement — bumping it ahead (0.39) splits the crate
-# into two versions and the shared `Node` type stops unifying (E0308).
-markup5ever_rcdom = "0.38.0"
 # The command palette and @-file mention rank candidates in-process with the
 # same matcher helix uses, instead of hand-rolling a scorer.
 nucleo-matcher = "0.3.1"
